@@ -7,6 +7,8 @@ struct IdentitySheet: View {
     private let publicKeyLine = IdentityKeychain.shared.publicKeyLine
     private let fingerprint = IdentityKeychain.shared.fingerprint
     private let enrolledHost = RelayClientCertificateStore.shared.enrolledHost
+    private let hasIdentity = RelayClientCertificateStore.shared.hasActiveIdentity
+    private let enrollmentError = RelayClientCertificateStore.shared.lastEnrollmentError
 
     var body: some View {
         NavigationStack {
@@ -47,12 +49,22 @@ struct IdentitySheet: View {
                 Section {
                     if let enrolledHost {
                         LabeledContent("mTLS Relay Host", value: enrolledHost)
-                        Label("Client certificate enrolled", systemImage: "checkmark.shield.fill")
-                            .foregroundStyle(.green)
+                        if hasIdentity {
+                            Label("Keychain SecIdentity active", systemImage: "checkmark.shield.fill")
+                                .foregroundStyle(.green)
+                        } else {
+                            Label("Certificate stored; Keychain identity unavailable", systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                        }
                     } else {
                         Text("Not enrolled (not required for Direct LAN or non-mTLS dev centers).")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
+                    }
+                    if let enrollmentError {
+                        Text(enrollmentError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
                     }
                 } header: {
                     Text("Public Center mTLS Certificate")

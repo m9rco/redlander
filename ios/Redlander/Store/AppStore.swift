@@ -39,8 +39,7 @@ final class AppStore: ObservableObject {
 
     init() {
         loadHosts()
-        IdentityKeychain.shared.exportPublicKeyForDevelopment()
-        RelayClientCertificateStore.shared.processEnrollmentIfPresent()
+        refreshDeviceIdentityAndBootstrap()
 
         Task { [weak self] in
             guard let self else { return }
@@ -61,6 +60,50 @@ final class AppStore: ObservableObject {
                 }
             )
         }
+    }
+
+    func refreshDeviceIdentityAndBootstrap() {
+        IdentityKeychain.shared.exportPublicKey()
+        RelayClientCertificateStore.shared.prepareAndProcessEnrollment()
+        importBootstrapHostIfPresent()
+    }
+
+    /// Imports optional public host profile pushed via `devicectl` (`Documents/redlander-bootstrap-host.json`).
+    private func importBootstrapHostIfPresent() {
+        guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            return
+        }
+        let file = docs.appendingPathComponent("redlander-bootstrap-host.json")
+        guard FileManager.default.fileExists(atPath: file.path),
+              let data = try? Data(contentsOf: file)
+        else {
+            return
+        }
+        struct BootstrapHost: Decodable {
+            let name: String
+            let user: String
+            let pin: String
+            let center: String
+            let port: Int
+            let host_id: String
+            let insecure_ws: Bool?
+        }
+        guard let item = try? JSONDecoder().decode(BootstrapHost.self, from: data) else {
+            return
+        }
+        let profile = HostProfile(
+            name: item.name,
+            user: item.user,
+            pin: item.pin,
+            mode: .center(
+                host: item.center,
+                port: item.port,
+                hostId: item.host_id,
+                insecureWS: item.insecure_ws ?? false
+            )
+        )
+        addOrUpdateHost(profile)
+        try? FileManager.default.removeItem(at: file)
     }
 
     // MARK: - Persistence

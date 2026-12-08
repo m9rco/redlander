@@ -1,73 +1,121 @@
 #!/usr/bin/env python3
-"""Minimal P-256 mTLS device CA and certificate issuer for Redlander public centers."""
+"""Issue per-device P-256 mTLS certificates and nginx allowlist entries using OpenSSL 3+."""
+import argparse
 import os
+import re
+import secrets
+import shutil
 import subprocess
-import sys
+import tempfile
 from pathlib import Path
 
 
-def run(cmd):
-    subprocess.run(cmd, check=True)
+def openssl(*args):
+    return subprocess.run(["openssl", *args], check=True, stdout=subprocess.PIPE).stdout
 
 
-def init_ca(ca_dir: Path):
-    ca_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(ca_dir, 0o700)
-    key = ca_dir / "device-ca.key"
-    cert = ca_dir / "device-ca.pem"
-    if key.exists() or cert.exists():
-        sys.exit(f"CA already exists in {ca_dir}")
-    run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(key)])
-    os.chmod(key, 0o600)
-    run([
-        "openssl", "req", "-new", "-x509", "-key", str(key),
-        "-out", str(cert), "-days", "3650",
-        "-subj", "/CN=Redlander Device CA",
-        "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
-        "-addext", "keyUsage=critical,keyCertSign,cRLSign",
-    ])
-    print(f"Created CA certificate: {cert}")
+def init_ca(directory: Path):
+    directory.mkdir(parents=True, mode=0o700, exist_ok=False)
+    try:
+        openssl(
+            "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+            "-nodes", "-sha256", "-days", "3650",
+            "-subj", "/CN=Redlander Device CA",
+            "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            "-keyout", str(directory / "device-ca.key"),
+            "-out", str(directory / "device-ca.pem"),
+        )
+        os.chmod(directory / "device-ca.key", 0o600)
+        print(f"Initialized Redlander Device CA in {directory}")
+    except BaseException:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
 
 
-def issue_cert(ca_dir: Path, name: str, out_prefix: Path):
-    ca_key = ca_dir / "device-ca.key"
-    ca_cert = ca_dir / "device-ca.pem"
-    dev_key = out_prefix.with_suffix(".key")
-    dev_csr = out_prefix.with_suffix(".csr")
-    dev_pem = out_prefix.with_suffix(".pem")
-    dev_cer = out_prefix.with_suffix(".cer")
-    ext_file = out_prefix.with_suffix(".ext")
+def valid_label(value: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+        raise argparse.ArgumentTypeError("use 1 to 64 letters, digits, underscores or hyphens")
+    return value
 
-    run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(dev_key)])
-    os.chmod(dev_key, 0o600)
-    run(["openssl", "req", "-new", "-key", str(dev_key), "-out", str(dev_csr), "-subj", f"/CN={name}"])
-    ext_file.write_text("extendedKeyUsage=clientAuth\nkeyUsage=digitalSignature\n")
-    run([
-        "openssl", "x509", "-req", "-in", str(dev_csr),
-        "-CA", str(ca_cert), "-CAkey", str(ca_key), "-CAcreateserial",
-        "-out", str(dev_pem), "-days", "365", "-extfile", str(ext_file),
-    ])
-    run(["openssl", "x509", "-in", str(dev_pem), "-outform", "DER", "-out", str(dev_cer)])
-    dev_csr.unlink(missing_ok=True)
-    ext_file.unlink(missing_ok=True)
-    serial = subprocess.check_output(
-        ["openssl", "x509", "-in", str(dev_pem), "-noout", "-serial"], text=True
-    ).strip().split("=")[-1]
-    print(f"Issued device cert: {dev_cer}")
-    print(f"Add to /etc/nginx/redlander/authorized-devices.map:\n  SUCCESS:{serial} 1;")
+
+def issue(ca_dir: Path, label: str, public_key: Path, output: Path):
+    """Sign a device-generated P-256 public key (SPKI PEM); private key stays on device."""
+    openssl("pkey", "-pubin", "-in", str(public_key), "-pubcheck", "-noout")
+    serial = format((1 << 126) | secrets.randbits(126), "X")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp_str:
+        tmp = Path(tmp_str)
+        ext = tmp / "ext.cnf"
+        ext.write_text(
+            "basicConstraints=critical,CA:FALSE\n"
+            "keyUsage=critical,digitalSignature\n"
+            "extendedKeyUsage=clientAuth\n"
+            "authorityKeyIdentifier=keyid:always\n"
+        )
+        cert_pem = tmp / "cert.pem"
+        openssl(
+            "x509", "-new", "-force_pubkey", str(public_key),
+            "-subj", f"/CN={label}",
+            "-CA", str(ca_dir / "device-ca.pem"),
+            "-CAkey", str(ca_dir / "device-ca.key"),
+            "-set_serial", f"0x{serial}",
+            "-days", "365", "-sha256",
+            "-extfile", str(ext),
+            "-out", str(cert_pem),
+        )
+        openssl("verify", "-purpose", "sslclient", "-CAfile", str(ca_dir / "device-ca.pem"), str(cert_pem))
+        cert_der = tmp / "cert.der"
+        openssl("x509", "-in", str(cert_pem), "-outform", "DER", "-out", str(cert_der))
+        if output.exists():
+            output.unlink()
+        os.link(cert_der, output)
+    print(f"Issued device certificate: {output} (serial={serial})")
+
+
+def cert_serial(cert_der: Path) -> str:
+    line = openssl("x509", "-inform", "DER", "-in", str(cert_der), "-noout", "-serial").decode().strip()
+    serial = line.split("=", 1)[1].upper()
+    if not re.fullmatch(r"[0-9A-F]+", serial):
+        raise ValueError("invalid certificate serial")
+    return serial
+
+
+def grant(cert_der: Path):
+    serial = cert_serial(cert_der)
+    # Quoted case-sensitive regex because nginx plain map entries are case-insensitive.
+    print(f'"~^SUCCESS:{serial}$" 1;')
 
 
 def main():
-    if len(sys.argv) < 3:
-        sys.exit("Usage:\n  device-cert.py init <ca-dir>\n  device-cert.py issue <ca-dir> <device-name> <out-prefix>")
-    cmd = sys.argv[1]
-    ca_dir = Path(sys.argv[2])
-    if cmd == "init":
-        init_ca(ca_dir)
-    elif cmd == "issue" and len(sys.argv) == 5:
-        issue_cert(ca_dir, sys.argv[3], Path(sys.argv[4]))
-    else:
-        sys.exit("Invalid arguments")
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    p_init = sub.add_parser("init")
+    p_init.add_argument("ca_dir", type=Path)
+
+    p_issue = sub.add_parser("issue")
+    p_issue.add_argument("ca_dir", type=Path)
+    p_issue.add_argument("label", type=valid_label)
+    p_issue.add_argument("public_key", type=Path)
+    p_issue.add_argument("output", type=Path)
+
+    p_grant = sub.add_parser("grant")
+    p_grant.add_argument("cert", type=Path)
+
+    p_serial = sub.add_parser("serial")
+    p_serial.add_argument("cert", type=Path)
+
+    args = parser.parse_args()
+    if args.action == "init":
+        init_ca(args.ca_dir)
+    elif args.action == "issue":
+        issue(args.ca_dir, args.label, args.public_key, args.output)
+    elif args.action == "grant":
+        grant(args.cert)
+    elif args.action == "serial":
+        print(cert_serial(args.cert))
 
 
 if __name__ == "__main__":
