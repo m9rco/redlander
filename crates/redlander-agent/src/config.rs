@@ -6,10 +6,11 @@ use redlander_core::crypto::{
     IdentityKey, fingerprint_from_public, format_public_key, parse_public_key,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{
     fs::{self, OpenOptions},
     io::Write,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -39,18 +40,48 @@ impl PairedHostConfig {
     }
 }
 
+/// Cross-platform user home directory (Windows: `%USERPROFILE%`; Unix: `$HOME`).
+pub fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        for var in ["USERPROFILE", "HOME"] {
+            if let Ok(v) = std::env::var(var)
+                && !v.trim().is_empty()
+            {
+                return Some(PathBuf::from(v));
+            }
+        }
+        return None;
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("HOME")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+    }
+}
+
 pub fn config_root() -> Result<PathBuf> {
     if let Ok(custom) = std::env::var("REDLANDER_CONFIG_DIR")
         && !custom.trim().is_empty()
     {
         return Ok(PathBuf::from(custom));
     }
-    let home = std::env::var("HOME").context("HOME environment variable is not set")?;
-    Ok(PathBuf::from(home).join(".config").join("redlander"))
+    let home = home_dir().context("cannot determine user home directory")?;
+    let base = if cfg!(windows) {
+        std::env::var("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| home.join("AppData").join("Roaming"))
+    } else {
+        home.join(".config")
+    };
+    Ok(base.join("redlander"))
 }
 
 pub fn ensure_private_dir(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir)?;
+    #[cfg(unix)]
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
@@ -60,11 +91,18 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
         ensure_private_dir(parent)?;
     }
     let tmp = path.with_extension("tmp");
+    #[cfg(unix)]
     let mut file = OpenOptions::new()
         .create(true)
         .truncate(true)
         .write(true)
         .mode(0o600)
+        .open(&tmp)?;
+    #[cfg(not(unix))]
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
         .open(&tmp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
@@ -176,61 +214,142 @@ pub fn load_paired_config(path: &Path) -> Result<PairedHostConfig> {
 }
 
 pub fn default_host_name() -> String {
-    if let Ok(out) = std::process::Command::new("scutil")
-        .args(["--get", "ComputerName"])
-        .output()
-        && out.status.success()
+    #[cfg(not(windows))]
     {
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if !s.is_empty() {
-            return s;
+        if let Ok(out) = std::process::Command::new("scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+            && out.status.success()
+        {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !s.is_empty() {
+                return s;
+            }
         }
+        if let Ok(out) = std::process::Command::new("hostname").arg("-s").output()
+            && out.status.success()
+        {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+        "Mac".to_owned()
     }
-    if let Ok(out) = std::process::Command::new("hostname").arg("-s").output()
-        && out.status.success()
+    #[cfg(windows)]
     {
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if !s.is_empty() {
-            return s;
+        if let Ok(name) = std::env::var("COMPUTERNAME")
+            && !name.trim().is_empty()
+        {
+            return name.trim().to_owned();
         }
+        "Windows".to_owned()
     }
-    "Mac".to_owned()
 }
 
 pub fn current_user() -> String {
-    std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .unwrap_or_else(|_| "user".to_owned())
+    #[cfg(not(windows))]
+    {
+        std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .unwrap_or_else(|_| "user".to_owned())
+    }
+    #[cfg(windows)]
+    {
+        std::env::var("USERNAME").unwrap_or_else(|_| "user".to_owned())
+    }
 }
 
-/// Build an augmented PATH so LaunchAgent background daemons find Homebrew, Volta, Cargo, and local bins.
+/// Build an augmented PATH so background daemons find Homebrew, Volta, Cargo, local bins,
+/// npm globals, and system install dirs (macOS/Linux vs Windows separators differ).
 pub fn augmented_path() -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let mut parts = vec![
-        format!("{home}/.volta/bin"),
-        format!("{home}/.local/bin"),
-        format!("{home}/.cargo/bin"),
-        format!("{home}/.gemini/antigravity/bin"),
-        "/opt/homebrew/bin".to_owned(),
-        "/usr/local/bin".to_owned(),
-        "/usr/bin".to_owned(),
-        "/bin".to_owned(),
-    ];
+    let mut parts: Vec<String> = Vec::new();
+
+    #[cfg(not(windows))]
+    {
+        let home = std::env::var("HOME").unwrap_or_default();
+        parts.extend([
+            format!("{home}/.volta/bin"),
+            format!("{home}/.local/bin"),
+            format!("{home}/.cargo/bin"),
+            format!("{home}/.gemini/antigravity/bin"),
+            "/opt/homebrew/bin".to_owned(),
+            "/usr/local/bin".to_owned(),
+            "/usr/bin".to_owned(),
+            "/bin".to_owned(),
+        ]);
+    }
+
+    #[cfg(windows)]
+    {
+        let profile = std::env::var("USERPROFILE").unwrap_or_default();
+        let appdata = std::env::var("APPDATA").unwrap_or_default();
+        let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        parts.extend([
+            format!("{profile}\\.local\\bin"),
+            format!("{profile}\\.cargo\\bin"),
+            format!("{profile}\\.volta\\bin"),
+            format!("{appdata}\\npm"),
+            format!("{local}\\Programs\\Python\\Python313\\Scripts"),
+            format!("{system_root}\\System32"),
+            system_root.clone(),
+            format!("{system_root}\\System32\\Wbem"),
+        ]);
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            parts.push(format!("{pf}\\Git\\cmd"));
+            parts.push(pf);
+        }
+    }
+
+    let sep = if cfg!(windows) { ";" } else { ":" };
     if let Ok(existing) = std::env::var("PATH") {
-        for p in existing.split(':') {
+        for p in existing.split(sep) {
             if !p.is_empty() && !parts.iter().any(|x| x == p) {
                 parts.push(p.to_owned());
             }
         }
     }
-    parts.join(":")
+    parts.join(sep)
 }
 
+#[cfg(not(windows))]
 pub fn resolve_binary(name: &str) -> Option<PathBuf> {
     for dir in augmented_path().split(':') {
         let candidate = Path::new(dir).join(name);
         if candidate.is_file() {
             return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+pub fn resolve_binary(name: &str) -> Option<PathBuf> {
+    let pathext = std::env::var("PATHEXT")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| ".EXE;.CMD;.BAT;.COM".to_owned());
+    let extensions: Vec<String> = pathext
+        .split(';')
+        .map(|e| e.trim().to_string())
+        .filter(|e| !e.is_empty())
+        .collect();
+
+    for dir in augmented_path().split(';') {
+        if dir.trim().is_empty() {
+            continue;
+        }
+        let dir = Path::new(dir);
+        for ext in &extensions {
+            let candidate = dir.join(format!("{name}{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        let plain = dir.join(name);
+        if plain.is_file() {
+            return Some(plain);
         }
     }
     None

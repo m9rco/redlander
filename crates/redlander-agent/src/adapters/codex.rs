@@ -1,6 +1,6 @@
 //! Local Codex CLI & SQLite thread store adapter.
 
-use crate::config::{augmented_path, resolve_binary};
+use crate::config::{augmented_path, home_dir, resolve_binary};
 use anyhow::{Context, Result, bail};
 use redlander_core::protocol::{
     AgentKind, AgentRuntimeInfo, AgentSession, EntryKind, SessionDetail, SessionStatus,
@@ -24,8 +24,8 @@ fn codex_home() -> Result<PathBuf> {
     {
         return Ok(PathBuf::from(v));
     }
-    let home = std::env::var("HOME").context("HOME not set")?;
-    Ok(PathBuf::from(home).join(".codex"))
+    let home = home_dir().context("HOME not set")?;
+    Ok(home.join(".codex"))
 }
 
 pub fn detect() -> AgentRuntimeInfo {

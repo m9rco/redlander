@@ -4,7 +4,7 @@ pub mod agv;
 pub mod codebuddy;
 pub mod codex;
 
-use crate::config::{current_user, default_host_name};
+use crate::config::{current_user, default_host_name, home_dir};
 use anyhow::{Result, bail};
 use redlander_core::protocol::{
     AgentKind, AgentRuntimeInfo, AgentSession, EntryKind, HostOverview, SessionCreateParams,
@@ -138,10 +138,10 @@ impl AgentManager {
                 break;
             }
         }
-        if let Ok(home) = std::env::var("HOME")
-            && seen.insert(home.clone())
+        if let Some(home) = home_dir()
+            && seen.insert(home.display().to_string())
         {
-            out.push(home);
+            out.push(home.display().to_string());
         }
         Ok(out)
     }

@@ -2,7 +2,7 @@
 
 use crate::{
     adapters::codex::{compact_title, truncate_str},
-    config::{augmented_path, resolve_binary},
+    config::{augmented_path, home_dir, resolve_binary},
 };
 use anyhow::{Context, Result, bail};
 use redlander_core::protocol::{
@@ -25,8 +25,8 @@ use tokio::{
 };
 
 fn codebuddy_home() -> Result<PathBuf> {
-    let home = std::env::var("HOME").context("HOME not set")?;
-    Ok(PathBuf::from(home).join(".codebuddy"))
+    let home = home_dir().context("HOME not set")?;
+    Ok(home.join(".codebuddy"))
 }
 
 pub fn detect() -> AgentRuntimeInfo {

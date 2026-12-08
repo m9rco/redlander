@@ -3,6 +3,7 @@
 [![CI](https://github.com/m9rco/redlander/actions/workflows/ci.yml/badge.svg)](https://github.com/m9rco/redlander/actions/workflows/ci.yml)
 ![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20%7C%20Intel-333333?logo=apple)
 ![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-333333?logo=linux)
+![Windows](https://img.shields.io/badge/Windows-x86__64%20%7C%20ARM64-333333?logo=windows)
 ![iOS](https://img.shields.io/badge/iOS-17%2B-333333?logo=apple)
 
 用 iPhone 端到端加密远程控制本机 AI Coding Agent（**Codex**、**Antigravity / AGV**、**CodeBuddy**）。
@@ -10,14 +11,14 @@
 Redlander 延续 [tmux-link](https://github.com/m9rco/tmux-link) 的经典三端架构：**内网主机出站 WSS 配对并维持备用隧道 → 零知识公网中心中继 → iPhone 接入**；同时支持**局域网直连模式**，开箱即测。与 `tmux-link` 传输终端字节流不同，Redlander 直接在手机与本机守护进程之间以结构化加密协议同步多 Agent 会话列表、实时流式输出、工具调用卡片、文件 Diff、新建任务、追问续聊与中断控制。
 
 ```text
-iPhone (Redlander.app)            Public Center (redlander-center)        Mac / Linux (redlander-agent)
+iPhone (Redlander.app)            Public Center (redlander-center)        Mac / Linux / Windows (redlander-agent)
 ┌──────────────────────┐         ┌────────────────────────────────┐      ┌──────────────────────────────┐
 │ SwiftUI 统一控制台     │ mTLS    │ 出站 WSS 配对与隧道池            │ WSS  │ 4 条出站 WSS 备用连接         │
 │ CryptoKit E2E v1     │◄═══════►│ 仅转发 E2E 密文（零知识）         │◄════►│ E2E v1 终止 & RPC 路由        │
 │ Keychain Ed25519     │         │ 监听回环，nginx mTLS 验权        │      │   ├── Codex (CLI + SQLite)   │
 │ 主机指纹 Pinning      │         └────────────────────────────────┘      │   ├── Antigravity (AGV)      │
 └──────────────────────┘                                                  │   └── CodeBuddy (CLI + JSONL)│
-        └── 亦支持局域网直连（同一套 E2E v1 加密）：ws://<mac-ip>:7890 ───►└──────────────────────────────┘
+        └── 亦支持局域网直连（同一套 E2E v1 加密）：ws://<host-ip>:7890 ───►└──────────────────────────────┘
 ```
 
 ## 核心特性
@@ -50,6 +51,13 @@ cargo build --release --bins
 ./target/release/redlander-agent sessions --limit 10
 ```
 
+Windows（PowerShell，需要 Rust + MSVC 工具链）：
+
+```powershell
+cargo build --release --bins
+.\target\release\redlander-agent.exe status
+```
+
 ### 2. 方式 A：局域网直连（立刻在 iPhone 上体验）
 
 在 Mac 上启动局域网模式（仍全程启用 Redlander E2E v1 加密与指纹校验）：
@@ -66,7 +74,7 @@ cargo build --release --bins
    - 安装二进制到 `/usr/local/bin/redlander-center`。
    - 按 `deploy/redlander-center.service` 启动中心服务（默认仅监听 `127.0.0.1:7692`）。
    - 使用 `deploy/device-cert.py` 初始化设备 CA 并为 iPhone 签发 P-256 mTLS 客户端证书，将 `deploy/nginx-redlander-map.conf`、`deploy/nginx-redlander-broker-proxy.conf` 与 `deploy/nginx-redlander.conf` 配置到 nginx HTTPS 虚拟主机并重载。
-2. **内网 Mac / Linux 配对并常驻**：
+2. **内网 Mac / Linux / Windows 配对并常驻**：
 
 ```sh
 redlander-agent pair --center center.example.com
@@ -76,6 +84,13 @@ redlander-agent pair --center center.example.com
 
 ```sh
 redlander-agent install-launchagent ~/.config/redlander/paired/center.example.com-443/host.json
+```
+
+Windows 用户可用 `install.ps1` 一键安装，并用系统服务或计划任务保持后台常驻：
+
+```powershell
+.\install.ps1 -Role agent -Connect center.example.com
+# 或下载发布 zip 后手动注册服务（参考 deploy/redlander-agent-windows.xml）
 ```
 
 ### 4. 构建并安装 iOS App

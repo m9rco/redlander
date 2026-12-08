@@ -27,7 +27,19 @@ jobs:
       - name: Live E2E encrypted RPC test
         run: ./scripts/test-e2e.sh
       - name: Shell script syntax check
-        run: sh -n install.sh && bash -n scripts/test-e2e.sh scripts/build-ios.sh deploy/antigravity/sidecar-bridge.sh
+        run: sh -n install.sh && bash -n scripts/test-e2e.sh scripts/build-ios.sh deploy/antigravity/sidecar-bridge.sh && pwsh -NoProfile -Command "[System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path install.ps1), [ref]$null, [ref]$null) | Out-Null"
+
+  windows:
+    name: Rust (Windows MSVC build)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc --bins
 
   ios:
     name: iOS (XcodeGen, SwiftUI build, CryptoKit parity)

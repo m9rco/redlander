@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Redlander Windows service (agent, paired mode).
+
+  Register as an auto-start service (run as admin, from an elevated prompt):
+    sc.exe create redlander-agent binPath= "C:\redlander\redlander-agent.exe serve-paired C:\redlander\host.json" start= auto
+    sc.exe description redlander-agent "Redlander end-to-end encrypted remote agent host"
+    sc.exe start redlander-agent
+
+  To run on LAN mode instead, replace the binPath with:
+    redlander-agent.exe serve-lan --listen 0.0.0.0:7890
+-->
+<Service>
+  <Name>redlander-agent</Name>
+  <DisplayName>Redlander Agent</DisplayName>
+  <Description>Redlander end-to-end encrypted remote control host (Codex / Antigravity / CodeBuddy)</Description>
+  <StartType>Automatic</StartType>
+  <Account>LocalSystem</Account>
+  <Path>redlander-agent.exe</Path>
+  <Arguments>serve-paired</Arguments>
+</Service>

@@ -9,7 +9,7 @@
 
 use crate::{
     adapters::codex::{compact_title, truncate_str},
-    config::{augmented_path, config_root, resolve_binary},
+    config::{augmented_path, config_root, home_dir, resolve_binary},
 };
 use anyhow::{Context, Result, bail};
 use redlander_core::protocol::{
@@ -38,8 +38,8 @@ struct AgvBridgeConfig {
 }
 
 fn agv_home() -> Result<PathBuf> {
-    let home = std::env::var("HOME").context("HOME not set")?;
-    Ok(PathBuf::from(home).join(".gemini").join("antigravity"))
+    let home = home_dir().context("HOME not set")?;
+    Ok(home.join(".gemini").join("antigravity"))
 }
 
 fn load_bridge_config() -> Option<AgvBridgeConfig> {
@@ -80,7 +80,12 @@ fn resolve_agy_cli() -> Option<PathBuf> {
 }
 
 fn has_python_sdk() -> bool {
-    std::process::Command::new("python3")
+    // macOS/Linux ship `python3`; Windows usually `python`.
+    #[cfg(windows)]
+    let python = "python";
+    #[cfg(not(windows))]
+    let python = "python3";
+    std::process::Command::new(python)
         .args(["-c", "import google.antigravity"])
         .env("PATH", augmented_path())
         .stdout(Stdio::null())
@@ -91,7 +96,10 @@ fn has_python_sdk() -> bool {
 }
 
 pub fn detect() -> AgentRuntimeInfo {
+    #[cfg(target_os = "macos")]
     let app_installed = Path::new("/Applications/Antigravity.app").exists();
+    #[cfg(not(target_os = "macos"))]
+    let app_installed = false;
     let db_exists = agv_home()
         .map(|h| h.join("conversation_summaries.db").exists())
         .unwrap_or(false);

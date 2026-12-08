@@ -4,10 +4,11 @@ use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use redlander_core::pairing::{self, HostInfo, PAIR_TTL_SECS, Reply, Request};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, File, OpenOptions},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::PathBuf,
     time::Duration,
 };
@@ -45,14 +46,23 @@ impl Broker {
             "pairing directory must be an absolute path"
         );
         fs::create_dir_all(&directory)?;
+        #[cfg(unix)]
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
 
+        #[cfg(unix)]
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
             .mode(0o600)
+            .open(directory.join("lock"))?;
+        #[cfg(not(unix))]
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
             .open(directory.join("lock"))?;
         lock.try_lock_exclusive()
             .context("pairing directory is already in use by another center process")?;
@@ -84,11 +94,18 @@ impl Broker {
 
     fn persist(&self, records: &[Record]) -> Result<()> {
         let tmp = self.directory.join("hosts.new");
+        #[cfg(unix)]
         let mut file = OpenOptions::new()
             .create(true)
             .truncate(true)
             .write(true)
             .mode(0o600)
+            .open(&tmp)?;
+        #[cfg(not(unix))]
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
             .open(&tmp)?;
         std::io::Write::write_all(&mut file, &serde_json::to_vec_pretty(records)?)?;
         file.sync_all()?;
