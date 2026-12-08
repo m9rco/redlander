@@ -1,0 +1,331 @@
+import CryptoKit
+import Foundation
+
+enum AgentClientError: LocalizedError {
+    case notConnected
+    case invalidURL
+    case rpcError(String)
+    case pairingFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .notConnected: return "Not connected to host."
+        case .invalidURL: return "Invalid host connection URL."
+        case let .rpcError(msg): return msg
+        case let .pairingFailed(msg): return msg
+        }
+    }
+}
+
+/// Manages pairing approval and live E2E encrypted JSON-RPC communication with a Redlander host.
+actor AgentClient {
+    private var stream: WebSocketByteStream?
+    private var cipher: E2ECipherState?
+    private var receiveTask: Task<Void, Never>?
+    private var pending: [String: CheckedContinuation<Data, Error>] = [:]
+    private var nextId: Int = 1
+
+    private var eventHandler: (@Sendable (SessionStreamEvent) -> Void)?
+    private var disconnectHandler: (@Sendable (String?) -> Void)?
+
+    func setHandlers(
+        onEvent: @escaping @Sendable (SessionStreamEvent) -> Void,
+        onDisconnect: @escaping @Sendable (String?) -> Void
+    ) {
+        self.eventHandler = onEvent
+        self.disconnectHandler = onDisconnect
+    }
+
+    /// Approves a pairing invite on either a public redlander-center (`/redlander/pair`) or LAN host (`/redlander/lan-pair`).
+    static func approvePairing(invite: PairingInvite) async throws -> HostProfile {
+        guard let url = invite.approveURL else {
+            throw AgentClientError.invalidURL
+        }
+        let phoneKey = IdentityKeychain.shared.publicKeyLine
+        guard !phoneKey.isEmpty else {
+            throw AgentClientError.pairingFailed("Unable to load device Ed25519 identity key.")
+        }
+
+        let ws = WebSocketByteStream(url: url)
+        defer { ws.close() }
+
+        let req = PairingApproveRequest(code: invite.code, pin: invite.pin, phone_key: phoneKey)
+        let reqData = try JSONEncoder().encode(req)
+        try await ws.writeLengthPrefixed(reqData)
+
+        let replyData = try await ws.readLengthPrefixed(maxLength: 8192)
+        let reply = try JSONDecoder().decode(PairingReply.self, from: replyData)
+        if let err = reply.error, !err.isEmpty {
+            throw AgentClientError.pairingFailed(err)
+        }
+        guard reply.approved == true else {
+            throw AgentClientError.pairingFailed("Center did not approve pairing.")
+        }
+
+        let mode: HostConnectionMode
+        switch invite.kind {
+        case let .center(host, port, insecureWS):
+            guard let hostId = reply.id, !hostId.isEmpty else {
+                throw AgentClientError.pairingFailed("Center returned empty host id.")
+            }
+            mode = .center(host: host, port: port, hostId: hostId, insecureWS: insecureWS)
+        case let .lan(wsBaseURL):
+            mode = .lan(wsBaseURL: wsBaseURL)
+        }
+
+        return HostProfile(
+            name: invite.name,
+            user: invite.user,
+            pin: invite.pin,
+            mode: mode,
+            lastConnectedAt: Date()
+        )
+    }
+
+    func connect(to host: HostProfile) async throws {
+        disconnect(notify: false)
+
+        guard let url = host.mode.directSocketURL else {
+            throw AgentClientError.invalidURL
+        }
+        let identity = try IdentityKeychain.shared.signingKey()
+        let ephemeral = Curve25519.KeyAgreement.PrivateKey()
+
+        let ws = WebSocketByteStream(url: url)
+        do {
+            let clientHello = try RedlanderCrypto.buildClientHello(
+                clientIdentity: identity,
+                clientEphemeral: ephemeral
+            )
+            try await ws.writeLengthPrefixed(clientHello)
+
+            let serverHello = try await ws.readLengthPrefixed(maxLength: RedlanderCrypto.helloLength)
+            let state = try RedlanderCrypto.completeClientHandshake(
+                serverHello: serverHello,
+                clientIdentity: identity,
+                clientEphemeral: ephemeral,
+                expectedHostPin: host.pin
+            )
+            self.stream = ws
+            self.cipher = state
+            startReceiveLoop(stream: ws, cipher: state)
+        } catch {
+            ws.close()
+            throw error
+        }
+    }
+
+    func disconnect(notify: Bool = false) {
+        receiveTask?.cancel()
+        receiveTask = nil
+        stream?.close()
+        stream = nil
+        cipher = nil
+        let waiters = pending
+        pending.removeAll()
+        for (_, cont) in waiters {
+            cont.resume(throwing: AgentClientError.notConnected)
+        }
+        if notify {
+            disconnectHandler?(nil)
+        }
+    }
+
+    private func startReceiveLoop(stream: WebSocketByteStream, cipher: E2ECipherState) {
+        receiveTask = Task { [weak self] in
+            do {
+                while !Task.isCancelled {
+                    let ciphertext = try await stream.readLengthPrefixed(
+                        maxLength: RedlanderCrypto.maxCiphertextFrame
+                    )
+                    let plaintext = try cipher.open(ciphertext)
+                    await self?.handleIncoming(plaintext)
+                }
+            } catch {
+                if !Task.isCancelled {
+                    await self?.handleStreamFailure(error)
+                }
+            }
+        }
+    }
+
+    private func handleIncoming(_ data: Data) {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let kind = obj["kind"] as? String
+        else {
+            return
+        }
+
+        if kind == "response", let id = obj["id"] as? String {
+            guard let cont = pending.removeValue(forKey: id) else { return }
+            let ok = obj["ok"] as? Bool ?? false
+            if ok {
+                if let resultObj = obj["result"],
+                   let resultData = try? JSONSerialization.data(withJSONObject: resultObj)
+                {
+                    cont.resume(returning: resultData)
+                } else {
+                    cont.resume(returning: Data("{}".utf8))
+                }
+            } else {
+                let msg = obj["error"] as? String ?? "Unknown RPC error"
+                cont.resume(throwing: AgentClientError.rpcError(msg))
+            }
+            return
+        }
+
+        if kind == "event",
+           let eventName = obj["event"] as? String,
+           eventName == "session.event",
+           let payloadObj = obj["payload"],
+           let payloadData = try? JSONSerialization.data(withJSONObject: payloadObj),
+           let streamEvent = try? JSONDecoder().decode(SessionStreamEvent.self, from: payloadData)
+        {
+            eventHandler?(streamEvent)
+        }
+    }
+
+    private func handleStreamFailure(_ error: Error) {
+        stream?.close()
+        stream = nil
+        cipher = nil
+        let waiters = pending
+        pending.removeAll()
+        for (_, cont) in waiters {
+            cont.resume(throwing: error)
+        }
+        disconnectHandler?(error.localizedDescription)
+    }
+
+    func callRaw(method: String, params: [String: Any] = [:]) async throws -> Data {
+        guard let stream, let cipher else {
+            throw AgentClientError.notConnected
+        }
+        let id = "ios-\(nextId)"
+        nextId += 1
+
+        let envelope: [String: Any] = [
+            "kind": "request",
+            "id": id,
+            "method": method,
+            "params": params,
+        ]
+        let plaintext = try JSONSerialization.data(withJSONObject: envelope)
+        let ciphertext = try cipher.seal(plaintext)
+
+        return try await withCheckedThrowingContinuation { continuation in
+            pending[id] = continuation
+            Task {
+                do {
+                    try await stream.writeLengthPrefixed(ciphertext)
+                } catch {
+                    self.failPending(id: id, error: error)
+                }
+            }
+        }
+    }
+
+    private func failPending(id: String, error: Error) {
+        if let cont = pending.removeValue(forKey: id) {
+            cont.resume(throwing: error)
+        }
+    }
+
+    // MARK: - Typed RPC Helpers
+
+    func pingLatencyMs() async throws -> Int {
+        let start = Date()
+        _ = try await callRaw(method: "ping")
+        return max(1, Int(Date().timeIntervalSince(start) * 1000))
+    }
+
+    func hostInfo() async throws -> HostOverview {
+        let data = try await callRaw(method: "host.info")
+        return try JSONDecoder().decode(HostOverview.self, from: data)
+    }
+
+    func listWorkspaces() async throws -> [String] {
+        let data = try await callRaw(method: "workspaces.list")
+        struct Resp: Decodable { let workspaces: [String] }
+        return try JSONDecoder().decode(Resp.self, from: data).workspaces
+    }
+
+    func listSessions(agent: AgentKind? = nil, limit: Int = 80) async throws -> [AgentSession] {
+        var params: [String: Any] = ["limit": limit]
+        if let agent {
+            params["agent"] = agent.rawValue
+        }
+        let data = try await callRaw(method: "sessions.list", params: params)
+        struct Resp: Decodable { let sessions: [AgentSession] }
+        return try JSONDecoder().decode(Resp.self, from: data).sessions
+    }
+
+    func getSession(agent: AgentKind, sessionId: String, limit: Int = 150) async throws -> SessionDetail {
+        let data = try await callRaw(
+            method: "session.get",
+            params: [
+                "agent": agent.rawValue,
+                "session_id": sessionId,
+                "limit": limit,
+            ]
+        )
+        return try JSONDecoder().decode(SessionDetail.self, from: data)
+    }
+
+    func subscribe(agent: AgentKind, sessionId: String) async throws {
+        _ = try await callRaw(
+            method: "session.subscribe",
+            params: ["agent": agent.rawValue, "session_id": sessionId]
+        )
+    }
+
+    func unsubscribe(agent: AgentKind, sessionId: String) async throws {
+        _ = try await callRaw(
+            method: "session.unsubscribe",
+            params: ["agent": agent.rawValue, "session_id": sessionId]
+        )
+    }
+
+    func createSession(
+        agent: AgentKind,
+        cwd: String,
+        prompt: String,
+        model: String? = nil
+    ) async throws -> SessionRunResult {
+        var params: [String: Any] = [
+            "agent": agent.rawValue,
+            "cwd": cwd,
+            "prompt": prompt,
+        ]
+        if let model, !model.isEmpty {
+            params["model"] = model
+        }
+        let data = try await callRaw(method: "session.create", params: params)
+        return try JSONDecoder().decode(SessionRunResult.self, from: data)
+    }
+
+    func sendMessage(
+        agent: AgentKind,
+        sessionId: String,
+        prompt: String,
+        cwd: String? = nil,
+        model: String? = nil
+    ) async throws -> SessionRunResult {
+        var params: [String: Any] = [
+            "agent": agent.rawValue,
+            "session_id": sessionId,
+            "prompt": prompt,
+        ]
+        if let cwd, !cwd.isEmpty { params["cwd"] = cwd }
+        if let model, !model.isEmpty { params["model"] = model }
+        let data = try await callRaw(method: "session.send", params: params)
+        return try JSONDecoder().decode(SessionRunResult.self, from: data)
+    }
+
+    func cancelRun(agent: AgentKind, sessionId: String) async throws {
+        _ = try await callRaw(
+            method: "session.cancel",
+            params: ["agent": agent.rawValue, "session_id": sessionId]
+        )
+    }
+}

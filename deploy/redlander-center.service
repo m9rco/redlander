@@ -1,0 +1,21 @@
+[Unit]
+Description=Redlander zero-knowledge WSS relay center
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=redlander
+Group=redlander
+StateDirectory=redlander
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/redlander-center --listen 127.0.0.1:7692 --pairing-dir /var/lib/redlander/paired
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/redlander
+
+[Install]
+WantedBy=multi-user.target

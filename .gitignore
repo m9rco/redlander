@@ -1,0 +1,10 @@
+/target
+.DS_Store
+ios/LocalSigning.xcconfig
+ios/Redlander.xcodeproj
+ios/build/
+ios/DerivedData/
+*.ipa
+*.xcarchive
+*.log
+.env

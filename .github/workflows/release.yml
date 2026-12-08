@@ -1,0 +1,80 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-unix:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: redlander-linux-x86_64.tar.gz
+          - os: macos-15
+            target: aarch64-apple-darwin
+            archive: redlander-macos-aarch64.tar.gz
+          - os: macos-15
+            target: x86_64-apple-darwin
+            archive: redlander-macos-x86_64.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --release --locked --target ${{ matrix.target }} --bins
+      - name: Package tarball
+        run: |
+          mkdir -p dist/pkg
+          cp target/${{ matrix.target }}/release/redlander-agent dist/pkg/
+          cp target/${{ matrix.target }}/release/redlander-center dist/pkg/
+          tar -czf dist/${{ matrix.archive }} -C dist/pkg redlander-agent redlander-center
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: dist/${{ matrix.archive }}
+
+  build-ios:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build unsigned iOS app
+        run: ./scripts/build-ios.sh device
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p dist/Payload
+          cp -R ios/DerivedData/Build/Products/Release-iphoneos/Redlander.app dist/Payload/
+          (cd dist && zip -qr Redlander-unsigned.ipa Payload)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Redlander-unsigned.ipa
+          path: dist/Redlander-unsigned.ipa
+
+  publish:
+    needs: [build-unix, build-ios]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Copy install.sh and generate SHA256SUMS
+        run: |
+          cp install.sh artifacts/install.sh
+          (cd artifacts && sha256sum redlander-*.tar.gz Redlander-unsigned.ipa > SHA256SUMS)
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

@@ -1,0 +1,2 @@
+// Personal signing settings remain local and gitignored.
+#include? "LocalSigning.xcconfig"

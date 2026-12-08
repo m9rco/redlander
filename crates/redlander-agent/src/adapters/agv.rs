@@ -1,0 +1,574 @@
+//! Local Antigravity (AGV) adapter:
+//! - Session discovery & live transcript reading via `~/.gemini/antigravity/conversation_summaries.db`
+//!   and `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl`.
+//! - Control dispatch via documented Antigravity interfaces:
+//!   1. Antigravity ConversationService / `agentapi` (when `ANTIGRAVITY_LS_ADDRESS` & `ANTIGRAVITY_CSRF_TOKEN`
+//!      are configured in environment or `~/.config/redlander/agv-bridge.json`),
+//!   2. `agy` CLI (when installed or specified via `REDLANDER_AGV_CMD`),
+//!   3. `google-antigravity` Python SDK (when installed).
+
+use crate::{
+    adapters::codex::{compact_title, truncate_str},
+    config::{augmented_path, config_root, resolve_binary},
+};
+use anyhow::{Context, Result, bail};
+use redlander_core::protocol::{
+    AgentKind, AgentRuntimeInfo, AgentSession, EntryKind, SessionDetail, SessionStatus,
+    SessionStreamEvent, TranscriptEntry,
+};
+use rusqlite::{Connection, OpenFlags};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    fs::File,
+    io::{BufRead, BufReader as StdBufReader},
+    path::{Path, PathBuf},
+    process::Stdio,
+};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Command,
+    sync::broadcast,
+};
+
+#[derive(Clone, Debug, Deserialize)]
+struct AgvBridgeConfig {
+    ls_address: String,
+    csrf_token: String,
+}
+
+fn agv_home() -> Result<PathBuf> {
+    let home = std::env::var("HOME").context("HOME not set")?;
+    Ok(PathBuf::from(home).join(".gemini").join("antigravity"))
+}
+
+fn load_bridge_config() -> Option<AgvBridgeConfig> {
+    if let (Ok(addr), Ok(token)) = (
+        std::env::var("ANTIGRAVITY_LS_ADDRESS"),
+        std::env::var("ANTIGRAVITY_CSRF_TOKEN"),
+    ) && !addr.trim().is_empty()
+        && !token.trim().is_empty()
+    {
+        return Some(AgvBridgeConfig {
+            ls_address: addr,
+            csrf_token: token,
+        });
+    }
+    if let Ok(root) = config_root() {
+        let path = root.join("agv-bridge.json");
+        if let Ok(bytes) = std::fs::read(path)
+            && let Ok(cfg) = serde_json::from_slice::<AgvBridgeConfig>(&bytes)
+            && !cfg.ls_address.trim().is_empty()
+            && !cfg.csrf_token.trim().is_empty()
+        {
+            return Some(cfg);
+        }
+    }
+    None
+}
+
+fn resolve_agy_cli() -> Option<PathBuf> {
+    if let Ok(custom) = std::env::var("REDLANDER_AGV_CMD")
+        && !custom.trim().is_empty()
+    {
+        let p = PathBuf::from(custom);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    resolve_binary("agy")
+}
+
+fn has_python_sdk() -> bool {
+    std::process::Command::new("python3")
+        .args(["-c", "import google.antigravity"])
+        .env("PATH", augmented_path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub fn detect() -> AgentRuntimeInfo {
+    let app_installed = Path::new("/Applications/Antigravity.app").exists();
+    let db_exists = agv_home()
+        .map(|h| h.join("conversation_summaries.db").exists())
+        .unwrap_or(false);
+    let bridge = load_bridge_config();
+    let agy_cli = resolve_agy_cli();
+    let py_sdk = if bridge.is_none() && agy_cli.is_none() {
+        has_python_sdk()
+    } else {
+        false
+    };
+
+    let controllable = bridge.is_some() || agy_cli.is_some() || py_sdk;
+    let detail = if bridge.is_some() {
+        Some("ConversationService / agentapi bridge active".into())
+    } else if let Some(ref cli) = agy_cli {
+        Some(format!("agy CLI: {}", cli.display()))
+    } else if py_sdk {
+        Some("google-antigravity Python SDK".into())
+    } else if app_installed || db_exists {
+        Some(
+            "Live transcript watch active; attach sidecar-bridge.sh or install agy for remote send"
+                .into(),
+        )
+    } else {
+        None
+    };
+
+    AgentRuntimeInfo {
+        agent: AgentKind::Agv,
+        display_name: "Antigravity".into(),
+        installed: app_installed || db_exists || agy_cli.is_some() || py_sdk,
+        controllable,
+        version: if app_installed {
+            Some("Antigravity.app".into())
+        } else {
+            None
+        },
+        detail,
+    }
+}
+
+fn open_ro(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
+    Ok(conn)
+}
+
+pub fn list_sessions(limit: usize) -> Result<Vec<AgentSession>> {
+    let db = agv_home()?.join("conversation_summaries.db");
+    if !db.exists() {
+        return Ok(Vec::new());
+    }
+    let runtime = detect();
+    let conn = open_ro(&db)?;
+    let mut stmt = conn.prepare(
+        "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, not_fully_idle
+         FROM conversation_summaries
+         WHERE parent_conversation_id = ''
+         ORDER BY last_modified_time DESC
+         LIMIT ?1",
+    )?;
+
+    let rows = stmt.query_map([limit as i64], |row| {
+        let id: String = row.get(0)?;
+        let title: String = row.get(1)?;
+        let preview: String = row.get(2)?;
+        let step_count: i64 = row.get(3)?;
+        let modified: String = row.get(4)?;
+        let workspace_uris: String = row.get(5)?;
+        let status_str: String = row.get(6)?;
+        let not_fully_idle: i64 = row.get(7).unwrap_or(0);
+
+        let cwd = parse_first_workspace(&workspace_uris);
+        let updated_at_ms = parse_sqlite_timestamp_ms(&modified);
+        let status = if status_str.contains("RUNNING") || not_fully_idle != 0 {
+            SessionStatus::Running
+        } else if status_str.contains("ERROR") || status_str.contains("FAILED") {
+            SessionStatus::Error
+        } else {
+            SessionStatus::Idle
+        };
+
+        let display_title = if title.trim().is_empty() {
+            if preview.trim().is_empty() {
+                id.clone()
+            } else {
+                preview.clone()
+            }
+        } else {
+            title
+        };
+
+        Ok(AgentSession {
+            id,
+            agent: AgentKind::Agv,
+            title: compact_title(&display_title, 72),
+            preview: compact_title(&preview, 140),
+            cwd,
+            status,
+            model: None,
+            updated_at_ms,
+            message_count: step_count.max(0) as usize,
+            controllable: runtime.controllable,
+            control_hint: if runtime.controllable {
+                None
+            } else {
+                Some("Run deploy/antigravity/sidecar-bridge.sh from Antigravity or install agy/google-antigravity to send messages remotely.".into())
+            },
+        })
+    })?;
+
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+fn parse_first_workspace(raw: &str) -> String {
+    if let Ok(arr) = serde_json::from_str::<Vec<String>>(raw)
+        && let Some(first) = arr.first()
+    {
+        return first.strip_prefix("file://").unwrap_or(first).to_owned();
+    }
+    String::new()
+}
+
+fn parse_sqlite_timestamp_ms(s: &str) -> i64 {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return dt.timestamp_millis();
+    }
+    // SQLite Go/Python datetime format: "2026-12-08 01:08:57.523142+00:00"
+    let normalized = s.replacen(' ', "T", 1);
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&normalized) {
+        return dt.timestamp_millis();
+    }
+    0
+}
+
+pub fn transcript_path(session_id: &str) -> Result<PathBuf> {
+    Ok(agv_home()?
+        .join("brain")
+        .join(session_id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl"))
+}
+
+pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
+    let sessions = list_sessions(200)?;
+    let runtime = detect();
+    let mut session = sessions
+        .into_iter()
+        .find(|s| s.id == session_id)
+        .unwrap_or(AgentSession {
+            id: session_id.to_owned(),
+            agent: AgentKind::Agv,
+            title: session_id.to_owned(),
+            preview: String::new(),
+            cwd: String::new(),
+            status: SessionStatus::Idle,
+            model: None,
+            updated_at_ms: 0,
+            message_count: 0,
+            controllable: runtime.controllable,
+            control_hint: None,
+        });
+
+    let path = transcript_path(session_id)?;
+    let mut entries = Vec::new();
+    if path.exists() {
+        let file = File::open(&path)?;
+        let reader = StdBufReader::new(file);
+        for line in reader.lines().map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                entries.extend(parse_agv_step(&v));
+            }
+        }
+    }
+
+    if entries.len() > limit {
+        let start = entries.len() - limit;
+        entries = entries.split_off(start);
+    }
+    session.message_count = entries.len();
+    Ok(SessionDetail { session, entries })
+}
+
+pub fn parse_agv_step(v: &Value) -> Vec<TranscriptEntry> {
+    let mut out = Vec::new();
+    let step_idx = v
+        .get("step_index")
+        .and_then(|x| x.as_i64())
+        .unwrap_or_default();
+    let ts_ms = v
+        .get("created_at")
+        .and_then(|x| x.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.timestamp_millis());
+    let model = v.get("model").and_then(|x| x.as_str()).map(str::to_owned);
+    let status = v.get("status").and_then(|x| x.as_str()).map(str::to_owned);
+
+    match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+        "USER_INPUT" => {
+            if let Some(raw) = v.get("content").and_then(|x| x.as_str()) {
+                let cleaned = clean_user_request_xml(raw);
+                if !cleaned.is_empty() {
+                    out.push(TranscriptEntry {
+                        id: format!("agv-step-{step_idx}-user"),
+                        kind: EntryKind::User,
+                        text: cleaned,
+                        tool_name: None,
+                        tool_args: None,
+                        tool_output: None,
+                        status,
+                        timestamp_ms: ts_ms,
+                        model: None,
+                    });
+                }
+            }
+        }
+        "PLANNER_RESPONSE" => {
+            if let Some(thinking) = v.get("thinking").and_then(|x| x.as_str())
+                && !thinking.trim().is_empty()
+            {
+                out.push(TranscriptEntry {
+                    id: format!("agv-step-{step_idx}-think"),
+                    kind: EntryKind::Thinking,
+                    text: truncate_str(thinking.trim(), 2000),
+                    tool_name: None,
+                    tool_args: None,
+                    tool_output: None,
+                    status: status.clone(),
+                    timestamp_ms: ts_ms,
+                    model: model.clone(),
+                });
+            }
+
+            for field in ["response", "content", "text", "message"] {
+                if let Some(resp) = v.get(field).and_then(|x| x.as_str())
+                    && !resp.trim().is_empty()
+                {
+                    out.push(TranscriptEntry {
+                        id: format!("agv-step-{step_idx}-assistant"),
+                        kind: EntryKind::Assistant,
+                        text: resp.trim().to_owned(),
+                        tool_name: None,
+                        tool_args: None,
+                        tool_output: None,
+                        status: status.clone(),
+                        timestamp_ms: ts_ms,
+                        model: model.clone(),
+                    });
+                    break;
+                }
+            }
+
+            if let Some(calls) = v.get("tool_calls").and_then(|x| x.as_array()) {
+                for (i, call) in calls.iter().enumerate() {
+                    let name = call
+                        .get("name")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("tool")
+                        .to_owned();
+                    let args = call
+                        .get("arguments")
+                        .or_else(|| call.get("args"))
+                        .map(|a| truncate_str(&a.to_string(), 1500));
+                    out.push(TranscriptEntry {
+                        id: format!("agv-step-{step_idx}-tool-{i}"),
+                        kind: EntryKind::ToolCall,
+                        text: name.clone(),
+                        tool_name: Some(name),
+                        tool_args: args,
+                        tool_output: None,
+                        status: status.clone(),
+                        timestamp_ms: ts_ms,
+                        model: model.clone(),
+                    });
+                }
+            }
+        }
+        "GENERIC" => {
+            if let Some(content) = v.get("content").and_then(|x| x.as_str()) {
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    out.push(TranscriptEntry {
+                        id: format!("agv-step-{step_idx}-result"),
+                        kind: EntryKind::ToolResult,
+                        text: compact_title(trimmed, 120),
+                        tool_name: Some("Output".into()),
+                        tool_args: None,
+                        tool_output: Some(truncate_str(trimmed, 2500)),
+                        status,
+                        timestamp_ms: ts_ms,
+                        model: None,
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn clean_user_request_xml(raw: &str) -> String {
+    if let Some(start) = raw.find("<USER_REQUEST>")
+        && let Some(end) = raw[start + 14..].find("</USER_REQUEST>")
+    {
+        return raw[start + 14..start + 14 + end].trim().to_owned();
+    }
+    raw.trim().to_owned()
+}
+
+/// Dispatch a new Antigravity conversation via ConversationService or agy CLI.
+pub async fn create_conversation(
+    prompt: &str,
+    model: Option<&str>,
+    title: Option<&str>,
+    tx: broadcast::Sender<SessionStreamEvent>,
+    run_id: String,
+) -> Result<String> {
+    if let Some(bridge) = load_bridge_config() {
+        let client = reqwest::Client::new();
+        let url = format!(
+            "http://{}/product.v1.ConversationService/CreateConversation",
+            bridge.ls_address
+        );
+        let mut body = json!({
+            "prompt": [{"text": prompt}],
+            "tags": ["redlander"]
+        });
+        if let Some(m) = model
+            && !m.trim().is_empty()
+        {
+            body["model"] = json!(m);
+        }
+        if let Some(t) = title
+            && !t.trim().is_empty()
+        {
+            body["title"] = json!(t);
+        }
+        let resp = client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("Connect-Protocol-Version", "1")
+            .header("x-antigravity-csrf-token", &bridge.csrf_token)
+            .json(&body)
+            .send()
+            .await
+            .context("failed to call Antigravity ConversationService/CreateConversation")?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("Antigravity ConversationService returned {status}: {text}");
+        }
+        let data: Value = resp.json().await?;
+        let id = data
+            .get("conversation")
+            .and_then(|c| c.get("id"))
+            .and_then(|x| x.as_str())
+            .context("missing conversation.id in CreateConversation response")?
+            .to_owned();
+
+        let _ = tx.send(SessionStreamEvent {
+            agent: AgentKind::Agv,
+            session_id: id.clone(),
+            run_id: Some(run_id),
+            event_type: "session.bound".into(),
+            entry: None,
+            delta_text: None,
+            status: Some(SessionStatus::Running),
+            error: None,
+        });
+        return Ok(id);
+    }
+
+    if let Some(cli) = resolve_agy_cli() {
+        let session_id = format!("agy-{}", uuid::Uuid::new_v4());
+        let mut child = Command::new(cli)
+            .arg(prompt)
+            .env("PATH", augmented_path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("failed to spawn agy CLI")?;
+        let sid = session_id.clone();
+        tokio::spawn(async move {
+            if let Some(stdout) = child.stdout.take() {
+                let mut r = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = r.next_line().await {
+                    let _ = tx.send(SessionStreamEvent {
+                        agent: AgentKind::Agv,
+                        session_id: sid.clone(),
+                        run_id: Some(run_id.clone()),
+                        event_type: "delta".into(),
+                        entry: None,
+                        delta_text: Some(format!("{line}\n")),
+                        status: Some(SessionStatus::Running),
+                        error: None,
+                    });
+                }
+            }
+            let _ = child.wait().await;
+            let _ = tx.send(SessionStreamEvent {
+                agent: AgentKind::Agv,
+                session_id: sid,
+                run_id: Some(run_id),
+                event_type: "completed".into(),
+                entry: None,
+                delta_text: None,
+                status: Some(SessionStatus::Idle),
+                error: None,
+            });
+        });
+        return Ok(session_id);
+    }
+
+    bail!(
+        "Antigravity remote write bridge is not attached. Start redlander-agent via deploy/antigravity/sidecar-bridge.sh (exporting ANTIGRAVITY_LS_ADDRESS & ANTIGRAVITY_CSRF_TOKEN) or install `agy` CLI."
+    );
+}
+
+/// Send a follow-up user message to an existing Antigravity conversation via `agentapi`.
+pub async fn send_message(
+    session_id: &str,
+    prompt: &str,
+    model: Option<&str>,
+    tx: broadcast::Sender<SessionStreamEvent>,
+    run_id: String,
+) -> Result<()> {
+    let Some(bridge) = load_bridge_config() else {
+        bail!(
+            "Antigravity remote write bridge is not attached. Run deploy/antigravity/sidecar-bridge.sh inside an Antigravity session to enable remote sending (live transcript viewing already works)."
+        );
+    };
+
+    let agentapi = agv_home()?.join("bin").join("agentapi");
+    anyhow::ensure!(
+        agentapi.is_file(),
+        "Antigravity agentapi helper not found at {}",
+        agentapi.display()
+    );
+
+    let mut cmd = Command::new(agentapi);
+    cmd.env("ANTIGRAVITY_LS_ADDRESS", &bridge.ls_address)
+        .env("ANTIGRAVITY_CSRF_TOKEN", &bridge.csrf_token)
+        .arg("send-message")
+        .arg("--as-user");
+    if let Some(m) = model
+        && !m.trim().is_empty()
+    {
+        cmd.arg(format!("--model={m}"));
+    }
+    cmd.arg(session_id).arg(prompt);
+
+    let out = cmd.output().await.context("failed to execute agentapi")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        bail!("agentapi send-message failed: {stderr} {stdout}");
+    }
+
+    let _ = tx.send(SessionStreamEvent {
+        agent: AgentKind::Agv,
+        session_id: session_id.to_owned(),
+        run_id: Some(run_id),
+        event_type: "status".into(),
+        entry: None,
+        delta_text: None,
+        status: Some(SessionStatus::Running),
+        error: None,
+    });
+    Ok(())
+}

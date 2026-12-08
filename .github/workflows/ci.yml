@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, tests, E2E)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Unit & broker integration tests
+        run: cargo test --workspace --locked
+      - name: Live E2E encrypted RPC test
+        run: ./scripts/test-e2e.sh
+      - name: Shell script syntax check
+        run: sh -n install.sh && bash -n scripts/test-e2e.sh scripts/build-ios.sh deploy/antigravity/sidecar-bridge.sh
+
+  ios:
+    name: iOS (XcodeGen, SwiftUI build, CryptoKit parity)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+      - name: Verify Swift CryptoKit <-> Rust E2E crypto parity
+        run: |
+          python3 - <<'PY'
+          import subprocess, tempfile, os
+          src = open("ios/Redlander/Crypto/E2ESession.swift").read()
+          harness = """
+          let clientId = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 1, count: 32))
+          let hostId = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 2, count: 32))
+          let clientEph = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(repeating: 3, count: 32))
+          let hostEph = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(repeating: 4, count: 32))
+          precondition(RedlanderCrypto.fingerprint(for: hostId.publicKey.rawRepresentation) == "SHA256:ajgD1fBZkCocba+8m6RykhL3yqwIY0zDrnaydSnwOCc")
+          let transcript = RedlanderCrypto.buildTranscript(
+              clientEphPub: clientEph.publicKey.rawRepresentation,
+              clientIdPub: clientId.publicKey.rawRepresentation,
+              hostEphPub: hostEph.publicKey.rawRepresentation,
+              hostIdPub: hostId.publicKey.rawRepresentation
+          )
+          let shared = try clientEph.sharedSecretFromKeyAgreement(with: hostEph.publicKey)
+          let (c2h, h2c) = try RedlanderCrypto.deriveSessionKeys(sharedSecret: shared, transcript: transcript)
+          precondition(c2h.withUnsafeBytes { Data($0).base64EncodedString() } == "0wGg0WFQZbbHRuqYlj2lrvMiWsuIV8fLG0oiVnh1CRM=")
+          precondition(h2c.withUnsafeBytes { Data($0).base64EncodedString() } == "IGLS+uZPFqzVg7cBgkNyUcbeDnKquN4kqPR+6Pm5M3A=")
+          let ct = try E2ECipherState(sendKey: c2h, recvKey: h2c).seal(Data("redlander-vector-v1".utf8))
+          precondition(ct.base64EncodedString() == "Lb3sziSkP8+7q+BCy1olykesLibv5+E9Wpw/SMkKUSGs/co=")
+          print("Swift CryptoKit <-> Rust parity verified!")
+          """
+          with tempfile.NamedTemporaryFile("w", suffix=".swift", delete=False) as f:
+              f.write(src + "\n" + harness)
+              p = f.name
+          try:
+              subprocess.run(["swift", p], check=True)
+          finally:
+              os.unlink(p)
+          PY
+      - name: Build unsigned iOS device app & test target
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project Redlander.xcodeproj \
+            -scheme Redlander \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            build-for-testing

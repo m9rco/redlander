@@ -1,0 +1,12 @@
+[Unit]
+Description=Redlander local AI agent remote-control daemon
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/redlander-agent serve-paired %h/.config/redlander/paired/center.example.com-443/host.json
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
