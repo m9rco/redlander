@@ -71,8 +71,13 @@ python3 "$ROOT_DIR/deploy/device-cert.py" issue "$CA_DIR" "iphone" "$TMP_DIR/dev
 GRANT_LINE="$(python3 "$ROOT_DIR/deploy/device-cert.py" grant "$CERT_OUT")"
 SERIAL="$(python3 "$ROOT_DIR/deploy/device-cert.py" serial "$CERT_OUT")"
 
-ssh -o BatchMode=yes -i "$CENTER_SSH_KEY" "${CENTER_SSH_USER}@${CENTER_HOST}" \
-  "grep -qxF '$GRANT_LINE' /etc/nginx/redlander/authorized-devices.map 2>/dev/null || echo '$GRANT_LINE' | sudo tee -a /etc/nginx/redlander/authorized-devices.map >/dev/null && sudo nginx -t && sudo systemctl reload nginx"
+printf '%s\n' "$GRANT_LINE" | ssh -o BatchMode=yes -i "$CENTER_SSH_KEY" "${CENTER_SSH_USER}@${CENTER_HOST}" '
+  set -euo pipefail
+  LINE="$(cat)"
+  grep -qxF "$LINE" /etc/nginx/redlander/authorized-devices.map 2>/dev/null || printf "%s\n" "$LINE" | sudo tee -a /etc/nginx/redlander/authorized-devices.map >/dev/null
+  sudo nginx -t
+  sudo systemctl reload nginx
+'
 
 echo "==> [6/7] Pushing mTLS enrollment manifest to iPhone..."
 python3 - "$CENTER_HOST" "$CERT_OUT" "$TMP_DIR/enrollment.json" <<'PY'
