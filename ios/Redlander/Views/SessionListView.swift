@@ -329,7 +329,7 @@ struct SessionListView: View {
             if store.isLoadingSessions && store.sessions.isEmpty {
                 HStack {
                     Spacer()
-                    ProgressView("Decrypting agent sessions…")
+                    ProgressView("Syncing agent sessions…")
                     Spacer()
                 }
                 .padding(.vertical, 24)

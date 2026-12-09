@@ -16,11 +16,14 @@ enum TransportStreamError: LocalizedError {
     }
 }
 
-/// Adapts URLSessionWebSocketTask into a length-prefixed binary byte stream compatible with redlander-core.
+/// High-throughput adapter over URLSessionWebSocketTask compatible with redlander-core.
+/// Uses an O(1) read cursor (avoiding O(N^2) Data.removeFirst shifts) and single-message binary
+/// writes up to 512 KiB for minimal syscall/framing overhead.
 final class WebSocketByteStream: NSObject, URLSessionDelegate, URLSessionWebSocketDelegate {
     private var session: URLSession!
     private var task: URLSessionWebSocketTask!
     private var buffer = Data()
+    private var readOffset: Int = 0
     private var pingTask: Task<Void, Never>?
     private let targetHost: String
 
@@ -30,6 +33,8 @@ final class WebSocketByteStream: NSObject, URLSessionDelegate, URLSessionWebSock
         let config = URLSessionConfiguration.ephemeral
         config.waitsForConnectivity = false
         config.timeoutIntervalForRequest = timeoutInterval
+        config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
         self.session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         self.task = session.webSocketTask(with: url)
         self.task.maximumMessageSize = 5 * 1024 * 1024
@@ -60,45 +65,73 @@ final class WebSocketByteStream: NSObject, URLSessionDelegate, URLSessionWebSock
         withUnsafeBytes(of: &beLen) { packet.append(contentsOf: $0) }
         packet.append(payload)
 
-        // Chunk large frames to 32 KiB binary messages matching redlander-core's byte_stream.
-        let chunkSize = 32_768
+        // Send coalesced packet in a single WebSocket binary message up to 512 KiB.
+        let chunkSize = 524_288
+        if packet.count <= chunkSize {
+            try await task.send(.data(packet))
+            return
+        }
         var offset = 0
         while offset < packet.count {
             let end = min(offset + chunkSize, packet.count)
-            let slice = Data(packet[offset..<end])
-            try await task.send(.data(slice))
+            try await task.send(.data(Data(packet[offset..<end])))
             offset = end
         }
     }
 
     func readLengthPrefixed(maxLength: Int) async throws -> Data {
-        let header = try await readExact(4)
+        try await ensureAvailable(4)
+        let base = buffer.startIndex + readOffset
         let length = Int(
-            (UInt32(header[0]) << 24)
-                | (UInt32(header[1]) << 16)
-                | (UInt32(header[2]) << 8)
-                | UInt32(header[3])
+            (UInt32(buffer[base]) << 24)
+                | (UInt32(buffer[base + 1]) << 16)
+                | (UInt32(buffer[base + 2]) << 8)
+                | UInt32(buffer[base + 3])
         )
+        readOffset += 4
         guard length >= 1 && length <= maxLength else {
             throw TransportStreamError.invalidFrameSize(length)
         }
         return try await readExact(length)
     }
 
-    private func readExact(_ count: Int) async throws -> Data {
-        while buffer.count < count {
+    private func ensureAvailable(_ count: Int) async throws {
+        while (buffer.count - readOffset) < count {
+            if readOffset > 0 && readOffset == buffer.count {
+                buffer.removeAll(keepingCapacity: buffer.count <= 262_144)
+                readOffset = 0
+            }
             let msg = try await task.receive()
             switch msg {
             case let .data(data):
-                buffer.append(data)
+                if buffer.isEmpty && readOffset == 0 {
+                    buffer = data
+                } else {
+                    buffer.append(data)
+                }
             case .string:
                 throw TransportStreamError.nonBinaryMessage
             @unknown default:
                 throw TransportStreamError.closed
             }
         }
-        let out = Data(buffer.prefix(count))
-        buffer.removeFirst(count)
+    }
+
+    private func readExact(_ count: Int) async throws -> Data {
+        try await ensureAvailable(count)
+        let start = buffer.startIndex + readOffset
+        let end = start + count
+        let out = Data(buffer[start..<end])
+        readOffset += count
+
+        // O(1) reset when fully consumed; compact only when dead prefix grows large.
+        if readOffset == buffer.count {
+            buffer.removeAll(keepingCapacity: buffer.count <= 262_144)
+            readOffset = 0
+        } else if readOffset >= 65_536 && readOffset * 2 >= buffer.count {
+            buffer = Data(buffer[(buffer.startIndex + readOffset)...])
+            readOffset = 0
+        }
         return out
     }
 

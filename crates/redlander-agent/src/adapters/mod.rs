@@ -7,9 +7,9 @@ pub mod codex;
 use crate::config::{current_user, default_host_name, home_dir};
 use anyhow::{Result, bail};
 use redlander_core::protocol::{
-    AgentKind, AgentRuntimeInfo, AgentSession, EntryKind, HostOverview, QueuedPrompt,
-    SessionCreateParams, SessionDetail, SessionRunResult, SessionSendParams, SessionStatus,
-    SessionStreamEvent, TranscriptEntry,
+    AgentKind, AgentSession, EntryKind, HostOverview, QueuedPrompt, SessionCreateParams,
+    SessionDetail, SessionRunResult, SessionSendParams, SessionStatus, SessionStreamEvent,
+    TranscriptEntry,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -26,6 +26,8 @@ pub struct AgentManager {
     active_runs: Mutex<HashMap<(AgentKind, String), oneshot::Sender<()>>>,
     prompt_queues: Mutex<HashMap<(AgentKind, String), VecDeque<QueuedPrompt>>>,
     agv_drainers: Mutex<HashSet<String>>,
+    overview_cache: Mutex<Option<(Instant, HostOverview)>>,
+    workspaces_cache: Mutex<Option<(Instant, Vec<String>)>>,
 }
 
 impl AgentManager {
@@ -43,6 +45,8 @@ impl AgentManager {
             active_runs: Mutex::new(HashMap::new()),
             prompt_queues: Mutex::new(HashMap::new()),
             agv_drainers: Mutex::new(HashSet::new()),
+            overview_cache: Mutex::new(None),
+            workspaces_cache: Mutex::new(None),
         })
     }
 
@@ -51,8 +55,16 @@ impl AgentManager {
     }
 
     pub fn host_overview(&self) -> HostOverview {
-        let agents: Vec<AgentRuntimeInfo> =
-            vec![codex::detect(), agv::detect(), codebuddy::detect()];
+        let (codex_info, agv_info, cb_info) = std::thread::scope(|s| {
+            let h1 = s.spawn(codex::detect);
+            let h2 = s.spawn(agv::detect);
+            let h3 = s.spawn(codebuddy::detect);
+            (
+                h1.join().unwrap_or_else(|_| codex::detect()),
+                h2.join().unwrap_or_else(|_| agv::detect()),
+                h3.join().unwrap_or_else(|_| codebuddy::detect()),
+            )
+        });
         HostOverview {
             host_name: default_host_name(),
             user: current_user(),
@@ -61,9 +73,62 @@ impl AgentManager {
             agent_version: env!("CARGO_PKG_VERSION").to_owned(),
             fingerprint: self.fingerprint.clone(),
             uptime_secs: self.started_at.elapsed().as_secs(),
-            agents,
+            agents: vec![codex_info, agv_info, cb_info],
             lan_endpoints: self.lan_endpoints.clone(),
         }
+    }
+
+    /// Returns a cached HostOverview (15s TTL) without blocking the Tokio runtime.
+    pub async fn host_overview_cached(&self, force_refresh: bool) -> HostOverview {
+        if !force_refresh
+            && let Some((ts, mut cached)) = self.overview_cache.lock().await.clone()
+            && ts.elapsed() < Duration::from_secs(15)
+        {
+            cached.uptime_secs = self.started_at.elapsed().as_secs();
+            return cached;
+        }
+        let fp = self.fingerprint.clone();
+        let lan = self.lan_endpoints.clone();
+        let uptime = self.started_at.elapsed().as_secs();
+        let fresh = tokio::task::spawn_blocking(move || {
+            let (codex_info, agv_info, cb_info) = std::thread::scope(|s| {
+                let h1 = s.spawn(codex::detect);
+                let h2 = s.spawn(agv::detect);
+                let h3 = s.spawn(codebuddy::detect);
+                (
+                    h1.join().unwrap_or_else(|_| codex::detect()),
+                    h2.join().unwrap_or_else(|_| agv::detect()),
+                    h3.join().unwrap_or_else(|_| codebuddy::detect()),
+                )
+            });
+            HostOverview {
+                host_name: default_host_name(),
+                user: current_user(),
+                os: std::env::consts::OS.to_owned(),
+                arch: std::env::consts::ARCH.to_owned(),
+                agent_version: env!("CARGO_PKG_VERSION").to_owned(),
+                fingerprint: fp,
+                uptime_secs: uptime,
+                agents: vec![codex_info, agv_info, cb_info],
+                lan_endpoints: lan,
+            }
+        })
+        .await
+        .unwrap_or_else(|_| self.host_overview());
+
+        *self.overview_cache.lock().await = Some((Instant::now(), fresh.clone()));
+        fresh
+    }
+
+    pub async fn session_change_signature(&self, agent: AgentKind, session_id: &str) -> u64 {
+        let sid = session_id.to_owned();
+        tokio::task::spawn_blocking(move || match agent {
+            AgentKind::Codex => codex::change_signature(&sid),
+            AgentKind::Agv => agv::change_signature(&sid),
+            AgentKind::Codebuddy => codebuddy::change_signature(&sid),
+        })
+        .await
+        .unwrap_or(0)
     }
 
     pub async fn list_sessions(
@@ -85,23 +150,40 @@ impl AgentManager {
         };
 
         let mut all = tokio::task::spawn_blocking(move || {
-            let mut out = Vec::new();
-            if (filter_agent.is_none() || filter_agent == Some(AgentKind::Codex))
-                && let Ok(list) = codex::list_sessions(limit, include_archived)
-            {
-                out.extend(list);
-            }
-            if (filter_agent.is_none() || filter_agent == Some(AgentKind::Agv))
-                && let Ok(list) = agv::list_sessions(limit)
-            {
-                out.extend(list);
-            }
-            if (filter_agent.is_none() || filter_agent == Some(AgentKind::Codebuddy))
-                && let Ok(list) = codebuddy::list_sessions(limit)
-            {
-                out.extend(list);
-            }
-            out
+            std::thread::scope(|s| {
+                let h_codex = if filter_agent.is_none() || filter_agent == Some(AgentKind::Codex) {
+                    Some(s.spawn(move || codex::list_sessions(limit, include_archived).ok()))
+                } else {
+                    None
+                };
+                let h_agv = if filter_agent.is_none() || filter_agent == Some(AgentKind::Agv) {
+                    Some(s.spawn(move || agv::list_sessions(limit).ok()))
+                } else {
+                    None
+                };
+                let h_cb = if filter_agent.is_none() || filter_agent == Some(AgentKind::Codebuddy) {
+                    Some(s.spawn(move || codebuddy::list_sessions(limit).ok()))
+                } else {
+                    None
+                };
+                let mut out = Vec::new();
+                if let Some(h) = h_codex
+                    && let Ok(Some(list)) = h.join()
+                {
+                    out.extend(list);
+                }
+                if let Some(h) = h_agv
+                    && let Ok(Some(list)) = h.join()
+                {
+                    out.extend(list);
+                }
+                if let Some(h) = h_cb
+                    && let Ok(Some(list)) = h.join()
+                {
+                    out.extend(list);
+                }
+                out
+            })
         })
         .await?;
 
@@ -123,6 +205,11 @@ impl AgentManager {
             });
         }
         all.sort_by_key(|a| std::cmp::Reverse(a.updated_at_ms));
+        // Opportunistically warm workspaces cache when listing across all agents.
+        if filter_agent.is_none() {
+            let ws = extract_workspaces(&all);
+            *self.workspaces_cache.lock().await = Some((Instant::now(), ws));
+        }
         all.truncate(limit);
         Ok(all)
     }
@@ -164,25 +251,14 @@ impl AgentManager {
     }
 
     pub async fn list_workspaces(&self) -> Result<Vec<String>> {
-        let sessions = self.list_sessions(None, 80, false, Some(30)).await?;
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for s in sessions {
-            if !s.cwd.trim().is_empty()
-                && std::path::Path::new(&s.cwd).is_dir()
-                && seen.insert(s.cwd.clone())
-            {
-                out.push(s.cwd);
-            }
-            if out.len() >= 20 {
-                break;
-            }
-        }
-        if let Some(home) = home_dir()
-            && seen.insert(home.display().to_string())
+        if let Some((ts, cached)) = self.workspaces_cache.lock().await.clone()
+            && ts.elapsed() < Duration::from_secs(15)
         {
-            out.push(home.display().to_string());
+            return Ok(cached);
         }
+        let sessions = self.list_sessions(None, 80, false, Some(30)).await?;
+        let out = extract_workspaces(&sessions);
+        *self.workspaces_cache.lock().await = Some((Instant::now(), out.clone()));
         Ok(out)
     }
 
@@ -731,6 +807,28 @@ impl AgentManager {
         }
         bail!("no active Redlander-managed run for {session_id}")
     }
+}
+
+fn extract_workspaces(sessions: &[AgentSession]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for s in sessions {
+        if !s.cwd.trim().is_empty()
+            && std::path::Path::new(&s.cwd).is_dir()
+            && seen.insert(s.cwd.clone())
+        {
+            out.push(s.cwd.clone());
+        }
+        if out.len() >= 20 {
+            break;
+        }
+    }
+    if let Some(home) = home_dir()
+        && seen.insert(home.display().to_string())
+    {
+        out.push(home.display().to_string());
+    }
+    out
 }
 
 fn user_entry(prompt: &str) -> TranscriptEntry {

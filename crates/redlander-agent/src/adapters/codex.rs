@@ -516,6 +516,25 @@ fn list_sessions_from_index(path: &Path, limit: usize) -> Result<Vec<AgentSessio
     Ok(sessions)
 }
 
+pub fn change_signature(_session_id: &str) -> u64 {
+    let Ok(home) = codex_home() else {
+        return 0;
+    };
+    let mut sig = 0u64;
+    for name in ["thread_history_1.sqlite", "thread_history_1.sqlite-wal"] {
+        if let Ok(meta) = fs::metadata(home.join(name)) {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            sig ^= (meta.len() << 16) ^ mtime;
+        }
+    }
+    sig
+}
+
 pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
     let home = codex_home()?;
     let sessions = list_sessions(200, true)?;

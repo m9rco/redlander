@@ -46,6 +46,10 @@ final class AppStore: ObservableObject {
     private let client = AgentClient()
     private var activeSubscribedKey: (AgentKind, String)?
     private var isConnecting = false
+    /// Stale-while-revalidate memory caches so switching hosts or reopening chats renders at 0ms.
+    private var cachedOverviewByHost: [UUID: HostOverview] = [:]
+    private var cachedSessionsByHost: [UUID: [AgentSession]] = [:]
+    private var cachedEntriesBySession: [String: [TranscriptEntry]] = [:]
 
     init() {
         loadHosts()
@@ -206,15 +210,16 @@ final class AppStore: ObservableObject {
         activeHost = latestHost
         connectionState = .connecting
         if switchingHost || !preserveSessionState {
-            hostOverview = nil
-            sessions = []
+            hostOverview = cachedOverviewByHost[latestHost.id]
+            sessions = cachedSessionsByHost[latestHost.id] ?? []
             workspaces = []
             activeSession = nil
             entries = []
+            queuedPrompts = []
             streamingBuffer = ""
             activeSubscribedKey = nil
         }
-        isLoadingSessions = true
+        isLoadingSessions = sessions.isEmpty
 
         let retryDelaysNs: [UInt64] = [0, 350_000_000, 800_000_000]
         var lastError: Error?
@@ -225,15 +230,21 @@ final class AppStore: ObservableObject {
             }
             do {
                 let route = try await client.connect(to: latestHost, preferLAN: true)
-                let latency = try await client.pingLatencyMs()
-                connectionState = .connected(latencyMs: latency, route: route)
 
+                // Pipeline ping + info + sessions + workspaces concurrently (saves a full RTT!).
+                async let pingTask = client.pingLatencyMs()
                 async let infoTask = client.hostInfo()
                 async let sessionsTask = client.listSessions(limit: 80, maxAgeDays: effectiveMaxAgeDays)
                 async let workspacesTask = client.listWorkspaces()
 
+                let latency = try await pingTask
+                connectionState = .connected(latencyMs: latency, route: route)
+
                 let overview = try? await infoTask
-                hostOverview = overview
+                if let overview {
+                    hostOverview = overview
+                    cachedOverviewByHost[latestHost.id] = overview
+                }
 
                 var updatedHost = latestHost
                 updatedHost.lastConnectedAt = Date()
@@ -243,7 +254,9 @@ final class AppStore: ObservableObject {
                 addOrUpdateHost(updatedHost)
                 activeHost = updatedHost
 
-                sessions = try await sessionsTask
+                let loadedSessions = try await sessionsTask
+                sessions = loadedSessions
+                cachedSessionsByHost[latestHost.id] = loadedSessions
                 workspaces = (try? await workspacesTask) ?? []
                 isLoadingSessions = false
 
@@ -252,6 +265,7 @@ final class AppStore: ObservableObject {
                     if let detail = try? await client.getSession(agent: current.agent, sessionId: current.id) {
                         activeSession = detail.session
                         entries = detail.entries
+                        cachedEntriesBySession[modelKey(for: current)] = detail.entries
                         queuedPrompts = detail.queuedPrompts
                         conversationError = nil
                     }
@@ -318,7 +332,7 @@ final class AppStore: ObservableObject {
         defer { isLoadingSessions = false }
         do {
             async let pingTask = client.pingLatencyMs()
-            async let infoTask = client.hostInfo()
+            async let infoTask = client.hostInfo(refresh: true)
             async let listTask = client.listSessions(
                 agent: agent,
                 limit: 80,
@@ -328,6 +342,10 @@ final class AppStore: ObservableObject {
             connectionState = .connected(latencyMs: latency, route: currentRoute)
             hostOverview = info
             sessions = list
+            if let hid = activeHost?.id {
+                cachedOverviewByHost[hid] = info
+                cachedSessionsByHost[hid] = list
+            }
         } catch {
             if let host = activeHost {
                 await connect(to: host, preserveSessionState: true)
@@ -380,17 +398,19 @@ final class AppStore: ObservableObject {
     func openSession(_ session: AgentSession) async {
         await unsubscribeActive()
 
+        let cacheKey = modelKey(for: session)
         activeSession = session
-        entries = []
+        entries = cachedEntriesBySession[cacheKey] ?? []
         queuedPrompts = []
         streamingBuffer = ""
         conversationError = nil
-        isLoadingConversation = true
+        isLoadingConversation = entries.isEmpty
 
         do {
             let detail = try await client.getSession(agent: session.agent, sessionId: session.id)
             activeSession = detail.session
             entries = detail.entries
+            cachedEntriesBySession[cacheKey] = detail.entries
             queuedPrompts = detail.queuedPrompts
             try? await client.subscribe(agent: session.agent, sessionId: session.id)
             activeSubscribedKey = (session.agent, session.id)

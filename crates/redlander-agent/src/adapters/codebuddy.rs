@@ -14,10 +14,14 @@ use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{BufRead, BufReader as StdBufReader},
+    io::{BufRead, BufReader as StdBufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::Stdio,
-    time::UNIX_EPOCH,
+    sync::{
+        Mutex as StdMutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Instant, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -386,35 +390,114 @@ pub fn detect() -> AgentRuntimeInfo {
     }
 }
 
+/// Non-blocking cached `codebuddy ps --json` lookup.
+/// Spawning the Node.js CLI takes ~1.2s, so we refresh asynchronously in a background thread
+/// at most every 20 seconds and return the cached set immediately (<0.01ms).
 fn active_ps_session_ids() -> HashSet<String> {
-    let mut ids = HashSet::new();
-    let Some(bin) = resolve_binary("codebuddy") else {
-        return ids;
+    static CACHE: OnceLock<StdMutex<(Option<Instant>, HashSet<String>)>> = OnceLock::new();
+    static REFRESHING: AtomicBool = AtomicBool::new(false);
+
+    let lock = CACHE.get_or_init(|| StdMutex::new((None, HashSet::new())));
+    let (snapshot, needs_refresh) = {
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let stale = guard
+            .0
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(20));
+        (guard.1.clone(), stale)
     };
-    let Ok(out) = std_command(&bin)
-        .args(["ps", "--json"])
-        .env("PATH", augmented_path())
-        .env("CODEBUDDY_SKIP_GIT_BASH_CHECK", "1")
-        .output()
-    else {
-        return ids;
-    };
-    if !out.status.success() {
-        return ids;
+
+    if needs_refresh
+        && REFRESHING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        std::thread::spawn(move || {
+            let mut ids = HashSet::new();
+            if let Some(bin) = resolve_binary("codebuddy")
+                && let Ok(out) = std_command(&bin)
+                    .args(["ps", "--json"])
+                    .env("PATH", augmented_path())
+                    .env("CODEBUDDY_SKIP_GIT_BASH_CHECK", "1")
+                    .output()
+                && out.status.success()
+                && let Ok(v) = serde_json::from_slice::<Value>(&out.stdout)
+                && let Some(arr) = v.as_array()
+            {
+                for item in arr {
+                    for k in ["sessionId", "session_id", "id"] {
+                        if let Some(id) = item.get(k).and_then(|x| x.as_str()) {
+                            ids.insert(id.to_owned());
+                        }
+                    }
+                }
+            }
+            if let Ok(mut guard) = lock.lock() {
+                *guard = (Some(Instant::now()), ids);
+            }
+            REFRESHING.store(false, Ordering::Release);
+        });
     }
-    let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else {
-        return ids;
+
+    snapshot
+}
+
+fn read_head_and_tail_lines(path: &Path, head_bytes: usize, tail_bytes: u64) -> Vec<String> {
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
     };
-    if let Some(arr) = v.as_array() {
-        for item in arr {
-            for k in ["sessionId", "session_id", "id"] {
-                if let Some(id) = item.get(k).and_then(|x| x.as_str()) {
-                    ids.insert(id.to_owned());
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return Vec::new();
+    };
+    // Small files: read cleanly in one pass.
+    if len <= (head_bytes as u64 + tail_bytes) {
+        let mut buf = Vec::with_capacity(len as usize);
+        if file.read_to_end(&mut buf).is_err() {
+            return Vec::new();
+        }
+        return String::from_utf8_lossy(&buf)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+    }
+
+    let mut lines = Vec::new();
+    if head_bytes > 0 {
+        let mut head = vec![0u8; head_bytes];
+        if let Ok(n) = file.read(&mut head) {
+            head.truncate(n);
+            let s = String::from_utf8_lossy(&head);
+            // Drop potentially cut trailing partial line.
+            let mut it = s.lines().peekable();
+            while let Some(l) = it.next() {
+                if it.peek().is_some() {
+                    lines.push(l.to_owned());
                 }
             }
         }
     }
-    ids
+    if tail_bytes > 0
+        && file
+            .seek(SeekFrom::Start(len.saturating_sub(tail_bytes)))
+            .is_ok()
+    {
+        let mut tail = Vec::with_capacity(tail_bytes as usize);
+        if file.read_to_end(&mut tail).is_ok() {
+            let s = String::from_utf8_lossy(&tail);
+            // Skip first potentially cut partial line when seeking mid-file.
+            for l in s.lines().skip(1) {
+                lines.push(l.to_owned());
+            }
+        }
+    }
+    lines
+}
+
+pub fn change_signature(session_id: &str) -> u64 {
+    let Some(entry) = find_session_file(session_id) else {
+        return 0;
+    };
+    let len = fs::metadata(&entry.path).map(|m| m.len()).unwrap_or(0);
+    (len << 20) ^ (entry.mtime_ms as u64)
 }
 
 #[derive(Clone, Debug)]
@@ -619,8 +702,13 @@ fn summarize_session_file(
     wb_meta: Option<&WorkBuddyDbMeta>,
     controllable: bool,
 ) -> Option<AgentSession> {
-    let file = File::open(&entry.path).ok()?;
-    let reader = StdBufReader::new(file);
+    // Fast bounded read: WorkBuddy DB already supplies title/cwd/model/context, so only read 16 KiB tail for preview;
+    // standalone .codebuddy JSONL reads head 12 KiB + tail 24 KiB instead of scanning multi-MB transcripts.
+    let sampled_lines = if wb_meta.is_some() {
+        read_head_and_tail_lines(&entry.path, 0, 16 * 1024)
+    } else {
+        read_head_and_tail_lines(&entry.path, 12 * 1024, 24 * 1024)
+    };
 
     let fallback_id = entry.path.file_stem()?.to_string_lossy().into_owned();
     let mut session_id = fallback_id.clone();
@@ -639,7 +727,7 @@ fn summarize_session_file(
     let mut count = 0usize;
     let mut context_used: Option<u64> = None;
 
-    for line in reader.lines().map_while(Result::ok) {
+    for line in sampled_lines {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };

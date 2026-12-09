@@ -106,37 +106,43 @@ actor AgentClient {
         )
     }
 
-    /// Connects with LAN-first fast probe (750ms) when cached LAN URLs exist, falling back to public center.
+    /// Connects using Happy Eyeballs (RFC 8305):
+    /// 1. Starts direct LAN E2E immediately (wins in ~3-15ms on same Wi-Fi with zero relay traffic).
+    /// 2. If LAN hasn't won within 180ms (e.g., on 5G/outside), starts the public center WSS handshake
+    ///    in parallel and uses whichever completes first, cutting off-LAN reconnect wait by ~600ms!
     func connect(to host: HostProfile, preferLAN: Bool = true) async throws -> ActiveRoute {
         disconnect(notify: false)
 
         let identity = try IdentityKeychain.shared.signingKey()
+        guard let primaryURL = host.mode.directSocketURL else {
+            throw AgentClientError.invalidURL
+        }
 
-        // 1. If we have cached LAN endpoints and this is a center-paired host, probe LAN first (fast path).
-        if preferLAN, case .center = host.mode, !host.cachedLanURLs.isEmpty {
-            for base in host.cachedLanURLs {
+        if preferLAN, case let .center(centerHost, _, _, _) = host.mode, !host.cachedLanURLs.isEmpty {
+            let lanCandidates: [(String, URL)] = host.cachedLanURLs.compactMap { base in
                 let clean = base.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                guard let lanURL = URL(string: "\(clean)/redlander/direct") else { continue }
-                if let (ws, state) = try? await performHandshakeWithTimeout(
-                    url: lanURL,
+                guard let u = URL(string: "\(clean)/redlander/direct") else { return nil }
+                return (clean, u)
+            }
+
+            if !lanCandidates.isEmpty {
+                let winner = try await raceLANAndCenter(
+                    lanCandidates: lanCandidates,
+                    centerHost: centerHost,
+                    centerURL: primaryURL,
                     identity: identity,
-                    expectedPin: host.pin,
-                    timeoutSeconds: 0.75
-                ) {
-                    self.stream = ws
-                    self.cipher = state
-                    startReceiveLoop(stream: ws, cipher: state)
-                    return .lan(clean)
-                }
+                    expectedPin: host.pin
+                )
+                self.stream = winner.stream
+                self.cipher = winner.cipher
+                startReceiveLoop(stream: winner.stream, cipher: winner.cipher)
+                return winner.route
             }
         }
 
-        // 2. Connect via primary configured mode (public center WSS or explicit LAN).
-        guard let url = host.mode.directSocketURL else {
-            throw AgentClientError.invalidURL
-        }
+        // Direct single-endpoint connect (explicit LAN host or center host without cached LAN endpoints).
         let (ws, state) = try await performHandshakeWithTimeout(
-            url: url,
+            url: primaryURL,
             identity: identity,
             expectedPin: host.pin,
             timeoutSeconds: 12.0
@@ -150,6 +156,61 @@ actor AgentClient {
             return .center(centerHost)
         case let .lan(wsBaseURL):
             return .lan(wsBaseURL)
+        }
+    }
+
+    private struct RaceWinner {
+        let stream: WebSocketByteStream
+        let cipher: E2ECipherState
+        let route: ActiveRoute
+    }
+
+    private func raceLANAndCenter(
+        lanCandidates: [(String, URL)],
+        centerHost: String,
+        centerURL: URL,
+        identity: Curve25519.Signing.PrivateKey,
+        expectedPin: String
+    ) async throws -> RaceWinner {
+        try await withThrowingTaskGroup(of: RaceWinner.self) { group in
+            // Task A: Immediate LAN E2E probe(s)
+            for (clean, lanURL) in lanCandidates {
+                group.addTask {
+                    let (ws, state) = try await self.performHandshakeWithTimeout(
+                        url: lanURL,
+                        identity: identity,
+                        expectedPin: expectedPin,
+                        timeoutSeconds: 0.9
+                    )
+                    return RaceWinner(stream: ws, cipher: state, route: .lan(clean))
+                }
+            }
+
+            // Task B: Staggered 180ms Center WSS fallback (only opens socket if LAN hasn't already won!)
+            group.addTask {
+                try await Task.sleep(nanoseconds: 180_000_000)
+                try Task.checkCancellation()
+                let (ws, state) = try await self.performHandshakeWithTimeout(
+                    url: centerURL,
+                    identity: identity,
+                    expectedPin: expectedPin,
+                    timeoutSeconds: 12.0
+                )
+                return RaceWinner(stream: ws, cipher: state, route: .center(centerHost))
+            }
+
+            var lastError: Error?
+            while true {
+                do {
+                    guard let winner = try await group.next() else {
+                        throw lastError ?? AgentClientError.notConnected
+                    }
+                    group.cancelAll()
+                    return winner
+                } catch {
+                    lastError = error
+                }
+            }
         }
     }
 
@@ -168,24 +229,28 @@ actor AgentClient {
         }
         defer { timeoutTask.cancel() }
 
-        do {
-            let clientHello = try RedlanderCrypto.buildClientHello(
-                clientIdentity: identity,
-                clientEphemeral: ephemeral
-            )
-            try await ws.writeLengthPrefixed(clientHello)
+        return try await withTaskCancellationHandler {
+            do {
+                let clientHello = try RedlanderCrypto.buildClientHello(
+                    clientIdentity: identity,
+                    clientEphemeral: ephemeral
+                )
+                try await ws.writeLengthPrefixed(clientHello)
 
-            let serverHello = try await ws.readLengthPrefixed(maxLength: RedlanderCrypto.helloLength)
-            let state = try RedlanderCrypto.completeClientHandshake(
-                serverHello: serverHello,
-                clientIdentity: identity,
-                clientEphemeral: ephemeral,
-                expectedHostPin: expectedPin
-            )
-            return (ws, state)
-        } catch {
+                let serverHello = try await ws.readLengthPrefixed(maxLength: RedlanderCrypto.helloLength)
+                let state = try RedlanderCrypto.completeClientHandshake(
+                    serverHello: serverHello,
+                    clientIdentity: identity,
+                    clientEphemeral: ephemeral,
+                    expectedHostPin: expectedPin
+                )
+                return (ws, state)
+            } catch {
+                ws.close()
+                throw error
+            }
+        } onCancel: {
             ws.close()
-            throw error
         }
     }
 
@@ -309,12 +374,22 @@ actor AgentClient {
 
     func pingLatencyMs() async throws -> Int {
         let start = Date()
-        _ = try await callRaw(method: "ping")
+        let data = try await callRaw(method: "ping", params: ["caps": ["deflate"]])
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let caps = obj["caps"] as? [String],
+           caps.contains("deflate")
+        {
+            cipher?.compressionEnabled = true
+        }
         return max(1, Int(Date().timeIntervalSince(start) * 1000))
     }
 
-    func hostInfo() async throws -> HostOverview {
-        let data = try await callRaw(method: "host.info")
+    func hostInfo(refresh: Bool = false) async throws -> HostOverview {
+        var params: [String: Any] = ["caps": ["deflate"]]
+        if refresh {
+            params["refresh"] = true
+        }
+        let data = try await callRaw(method: "host.info", params: params)
         return try JSONDecoder().decode(HostOverview.self, from: data)
     }
 

@@ -34,14 +34,14 @@ where
 {
     let alive = Arc::new(AtomicBool::new(true));
     let guard_flag = alive.clone();
-    let (client, pump) = tokio::io::duplex(256 * 1024);
+    let (client, pump) = tokio::io::duplex(1024 * 1024);
     tokio::spawn(async move {
         let _guard = AliveGuard(guard_flag);
         let (mut tx, mut rx) = socket.split();
         let (mut input, mut output) = tokio::io::split(pump);
 
         let upload = async {
-            let mut bytes = vec![0u8; 32768];
+            let mut bytes = vec![0u8; 256 * 1024];
             let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(20));
             heartbeat.tick().await;
             loop {

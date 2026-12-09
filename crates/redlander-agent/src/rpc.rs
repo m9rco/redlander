@@ -1,4 +1,8 @@
 //! Encrypted JSON-RPC session loop for a single connected phone/client.
+//!
+//! Dispatches incoming RPC requests concurrently so slow disk/agent calls never head-of-line block
+//! fast control messages (`ping`, `host.info`, `session.send`, `session.cancel`), and negotiates
+//! transparent RFC 1951 deflate compression when advertised by the client.
 
 use crate::adapters::AgentManager;
 use anyhow::Result;
@@ -21,7 +25,7 @@ use tokio::{
     sync::Mutex,
 };
 
-type PollSeenMap = Arc<Mutex<HashMap<(AgentKind, String), (usize, SessionStatus, u64)>>>;
+type PollSeenMap = Arc<Mutex<HashMap<(AgentKind, String), (usize, SessionStatus, u64, u64)>>>;
 
 pub async fn serve_connection<S>(
     session: EncryptedSession<S>,
@@ -66,6 +70,7 @@ where
     });
 
     // Task 2: Lightweight transcript watcher for subscribed sessions running externally (e.g. desktop AGV/Codex).
+    // Uses a fast metadata fingerprint (`mtime + file_len`) so idle sessions incur near-zero CPU/disk I/O.
     let writer_poll = writer.clone();
     let subs_poll = subscriptions.clone();
     let seen_poll = poll_seen.clone();
@@ -80,6 +85,15 @@ where
                 if sid.starts_with("pending-") {
                     continue;
                 }
+                let change_sig = mgr_poll.session_change_signature(agent, &sid).await;
+                if let Some((_, prev_status, _, prev_sig)) =
+                    seen_poll.lock().await.get(&(agent, sid.clone())).copied()
+                    && prev_sig != 0
+                    && change_sig == prev_sig
+                    && prev_status != SessionStatus::Running
+                {
+                    continue;
+                }
                 if let Ok(detail) = mgr_poll.get_session(agent, &sid, 200).await {
                     let count = detail.entries.len();
                     let cur_status = detail.session.status;
@@ -92,10 +106,13 @@ where
                     let prev = {
                         let mut map = seen_poll.lock().await;
                         let p = map.get(&(agent, sid.clone())).copied();
-                        map.insert((agent, sid.clone()), (count, cur_status, cur_used));
+                        map.insert(
+                            (agent, sid.clone()),
+                            (count, cur_status, cur_used, change_sig),
+                        );
                         p
                     };
-                    if let Some((prev_count, prev_status, prev_used)) = prev {
+                    if let Some((prev_count, prev_status, prev_used, _)) = prev {
                         if count > prev_count {
                             for entry in &detail.entries[prev_count..] {
                                 let ev = SessionStreamEvent {
@@ -143,7 +160,7 @@ where
         }
     });
 
-    // Main loop: read encrypted RPC requests and respond concurrently.
+    // Main loop: read encrypted RPC requests and dispatch them CONCURRENTLY so fast RPCs never stall behind slow ones.
     loop {
         let envelope: WireEnvelope = match reader.read_json().await {
             Ok(env) => env,
@@ -154,20 +171,23 @@ where
             continue;
         };
 
-        let response = dispatch(
-            &manager,
-            &subscriptions,
-            &poll_seen,
-            id.clone(),
-            &method,
-            params,
-        )
-        .await;
-
-        let mut w = writer.lock().await;
-        if w.write_json(&response).await.is_err() {
-            break;
+        // Enable transparent RFC 1951 raw-DEFLATE compression as soon as client advertises `"deflate"`.
+        if let Some(caps) = params.get("caps").and_then(|c| c.as_array())
+            && caps.iter().any(|c| c.as_str() == Some("deflate"))
+        {
+            writer.lock().await.set_compression(true);
         }
+
+        let mgr = manager.clone();
+        let subs = subscriptions.clone();
+        let seen = poll_seen.clone();
+        let writer_req = writer.clone();
+
+        tokio::spawn(async move {
+            let response = dispatch(&mgr, &subs, &seen, id, &method, params).await;
+            let mut w = writer_req.lock().await;
+            let _ = w.write_json(&response).await;
+        });
     }
 
     forward_task.abort();
@@ -189,9 +209,18 @@ async fn dispatch(
             "ping" => Ok(json!({
                 "ts": chrono::Utc::now().timestamp_millis(),
                 "host": crate::config::default_host_name(),
+                "caps": ["deflate", "concurrent_rpc", "ring_chacha20"],
             })),
 
-            "host.info" => Ok(serde_json::to_value(manager.host_overview())?),
+            "host.info" => {
+                let refresh = params
+                    .get("refresh")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                Ok(serde_json::to_value(
+                    manager.host_overview_cached(refresh).await,
+                )?)
+            }
 
             "workspaces.list" => Ok(json!({
                 "workspaces": manager.list_workspaces().await?,
@@ -211,6 +240,9 @@ async fn dispatch(
 
             "session.get" => {
                 let p: SessionGetParams = serde_json::from_value(params)?;
+                let sig = manager
+                    .session_change_signature(p.agent, &p.session_id)
+                    .await;
                 let detail = manager.get_session(p.agent, &p.session_id, p.limit).await?;
                 let used = detail
                     .session
@@ -220,7 +252,7 @@ async fn dispatch(
                     .unwrap_or(0);
                 poll_seen.lock().await.insert(
                     (p.agent, p.session_id),
-                    (detail.entries.len(), detail.session.status, used),
+                    (detail.entries.len(), detail.session.status, used, sig),
                 );
                 Ok(serde_json::to_value(detail)?)
             }
@@ -232,6 +264,9 @@ async fn dispatch(
                     .await
                     .insert((p.agent, p.session_id.clone()));
                 if let Ok(detail) = manager.get_session(p.agent, &p.session_id, 200).await {
+                    let sig = manager
+                        .session_change_signature(p.agent, &p.session_id)
+                        .await;
                     let used = detail
                         .session
                         .context_usage
@@ -240,7 +275,7 @@ async fn dispatch(
                         .unwrap_or(0);
                     poll_seen.lock().await.insert(
                         (p.agent, p.session_id),
-                        (detail.entries.len(), detail.session.status, used),
+                        (detail.entries.len(), detail.session.status, used, sig),
                     );
                 }
                 Ok(json!({ "subscribed": true }))

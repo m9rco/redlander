@@ -288,7 +288,7 @@ struct ConversationView: View {
                         if store.isLoadingConversation && store.entries.isEmpty {
                             VStack(spacing: 12) {
                                 ProgressView()
-                                Text("Decrypting & loading transcript…")
+                                Text("Loading transcript…")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }

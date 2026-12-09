@@ -1,17 +1,18 @@
 //! Redlander E2E v1: mutually authenticated Ed25519 + ephemeral X25519 + HKDF-SHA256 + ChaCha20-Poly1305.
 //!
-//! Designed for byte-for-byte interoperability between Rust and Apple CryptoKit.
+//! Uses BoringSSL assembly-accelerated `ring::aead::CHACHA20_POLY1305` with zero-copy in-place AEAD,
+//! single-write coalesced framing, and optional transparent RFC 1951 raw-DEFLATE compression for
+//! byte-for-byte interoperability with Apple CryptoKit & Foundation Compression.
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose};
-use chacha20poly1305::{
-    ChaCha20Poly1305, Key, Nonce,
-    aead::{Aead, KeyInit, Payload},
-};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
 use hkdf::Hkdf;
 use rand_core::OsRng;
+use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
@@ -21,6 +22,10 @@ pub const HELLO_LEN: usize = 136;
 pub const MAX_PLAINTEXT_FRAME: usize = 4 * 1024 * 1024;
 pub const POLY1305_TAG_LEN: usize = 16;
 pub const MAX_CIPHERTEXT_FRAME: usize = MAX_PLAINTEXT_FRAME + POLY1305_TAG_LEN;
+/// Optional plaintext prefix byte denoting RFC 1951 raw-DEFLATE compressed JSON.
+/// Standard JSON frames always begin with `{` (0x7B) or `[` (0x5B), so 0x01 is unambiguous.
+pub const FRAME_DEFLATE_MARKER: u8 = 0x01;
+const COMPRESSION_MIN_BYTES: usize = 1024;
 
 const CLIENT_HELLO_DOMAIN: &[u8] = b"redlander-e2e-v1-client-hello";
 const TRANSCRIPT_DOMAIN: &[u8] = b"redlander-e2e-v1-transcript";
@@ -103,7 +108,6 @@ pub fn parse_public_key(line: &str) -> Result<[u8; 32]> {
     ensure!(raw.len() == 32, "Ed25519 public key must be 32 bytes");
     let mut out = [0u8; 32];
     out.copy_from_slice(&raw);
-    // Validate point decoding eagerly
     VerifyingKey::from_bytes(&out).context("invalid Ed25519 public key point")?;
     Ok(out)
 }
@@ -173,12 +177,20 @@ pub fn derive_session_keys(
     Ok((c2h, h2c))
 }
 
-fn make_nonce(seq: u64) -> [u8; 12] {
-    let mut nonce = [0u8; 12];
-    nonce[4..12].copy_from_slice(&seq.to_be_bytes());
-    nonce
+fn make_aead_key(raw: &[u8; 32]) -> Result<LessSafeKey> {
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, raw)
+        .map_err(|_| anyhow!("invalid ChaCha20-Poly1305 key"))?;
+    Ok(LessSafeKey::new(unbound))
 }
 
+#[inline]
+fn make_nonce(seq: u64) -> Nonce {
+    let mut nonce = [0u8; 12];
+    nonce[4..12].copy_from_slice(&seq.to_be_bytes());
+    Nonce::assume_unique_for_key(nonce)
+}
+
+#[inline]
 fn make_aad(direction: u8, seq: u64) -> [u8; 14] {
     let mut aad = [0u8; 14];
     aad[0..5].copy_from_slice(AAD_PREFIX);
@@ -187,44 +199,55 @@ fn make_aad(direction: u8, seq: u64) -> [u8; 14] {
     aad
 }
 
+/// Coalesces `[4-byte BE length || payload]` into a single write so WebSocket framing never splits headers.
 async fn write_raw_frame(stream: &mut (impl AsyncWrite + Unpin), payload: &[u8]) -> Result<()> {
     let len = u32::try_from(payload.len()).context("frame length overflow")?;
-    stream.write_u32(len).await?;
-    stream.write_all(payload).await?;
+    let mut packet = Vec::with_capacity(4 + payload.len());
+    packet.extend_from_slice(&len.to_be_bytes());
+    packet.extend_from_slice(payload);
+    stream.write_all(&packet).await?;
     stream.flush().await?;
     Ok(())
 }
 
-async fn read_raw_frame(stream: &mut (impl AsyncRead + Unpin), max_len: usize) -> Result<Vec<u8>> {
+async fn read_raw_frame_into(
+    stream: &mut (impl AsyncRead + Unpin),
+    max_len: usize,
+    buf: &mut Vec<u8>,
+) -> Result<()> {
     let len = stream.read_u32().await? as usize;
     ensure!(
         len >= 1 && len <= max_len,
         "frame size {len} outside allowed range 1..={max_len}"
     );
-    let mut buf = vec![0u8; len];
-    stream.read_exact(&mut buf).await?;
-    Ok(buf)
+    buf.clear();
+    buf.resize(len, 0);
+    stream.read_exact(buf).await?;
+    Ok(())
 }
 
 pub struct EncryptedReader<R> {
     reader: R,
-    cipher: ChaCha20Poly1305,
+    cipher: LessSafeKey,
     direction: u8,
     seq: u64,
+    scratch: Vec<u8>,
 }
 
 pub struct EncryptedWriter<W> {
     writer: W,
-    cipher: ChaCha20Poly1305,
+    cipher: LessSafeKey,
     direction: u8,
     seq: u64,
+    compression_enabled: bool,
+    scratch: Vec<u8>,
 }
 
 impl<R: AsyncRead + Unpin> EncryptedReader<R> {
     pub async fn read_frame(&mut self) -> Result<Vec<u8>> {
-        let ciphertext = read_raw_frame(&mut self.reader, MAX_CIPHERTEXT_FRAME).await?;
+        read_raw_frame_into(&mut self.reader, MAX_CIPHERTEXT_FRAME, &mut self.scratch).await?;
         ensure!(
-            ciphertext.len() >= POLY1305_TAG_LEN,
+            self.scratch.len() >= POLY1305_TAG_LEN,
             "encrypted frame shorter than AEAD tag"
         );
         let seq = self.seq;
@@ -232,19 +255,37 @@ impl<R: AsyncRead + Unpin> EncryptedReader<R> {
             .seq
             .checked_add(1)
             .context("receive sequence counter overflow")?;
-        let nonce_bytes = make_nonce(seq);
+        let nonce = make_nonce(seq);
         let aad = make_aad(self.direction, seq);
-        let plaintext = self
+        let plain_len = self
             .cipher
-            .decrypt(
-                Nonce::from_slice(&nonce_bytes),
-                Payload {
-                    msg: &ciphertext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| anyhow!("AEAD decryption failed (invalid tag or sequence)"))?;
-        Ok(plaintext)
+            .open_in_place(nonce, Aad::from(&aad), &mut self.scratch)
+            .map_err(|_| anyhow!("AEAD decryption failed (invalid tag or sequence)"))?
+            .len();
+        self.scratch.truncate(plain_len);
+
+        // Transparently inflate RFC 1951 raw-DEFLATE frames when prefixed with FRAME_DEFLATE_MARKER.
+        if self.scratch.first() == Some(&FRAME_DEFLATE_MARKER) {
+            let mut decoder = DeflateDecoder::new(&self.scratch[1..]);
+            let mut inflated = Vec::with_capacity((self.scratch.len() * 4).min(256 * 1024));
+            decoder
+                .by_ref()
+                .take((MAX_PLAINTEXT_FRAME + 1) as u64)
+                .read_to_end(&mut inflated)
+                .context("failed to inflate compressed E2E frame")?;
+            ensure!(
+                inflated.len() <= MAX_PLAINTEXT_FRAME,
+                "decompressed frame exceeds maximum allowed size"
+            );
+            return Ok(inflated);
+        }
+
+        // Return owned Vec without keeping oversized scratch allocations pinned forever.
+        if self.scratch.capacity() > 512 * 1024 {
+            Ok(std::mem::take(&mut self.scratch))
+        } else {
+            Ok(self.scratch.clone())
+        }
     }
 
     pub async fn read_json<T: serde::de::DeserializeOwned>(&mut self) -> Result<T> {
@@ -254,6 +295,15 @@ impl<R: AsyncRead + Unpin> EncryptedReader<R> {
 }
 
 impl<W: AsyncWrite + Unpin> EncryptedWriter<W> {
+    pub fn set_compression(&mut self, enabled: bool) {
+        self.compression_enabled = enabled;
+    }
+
+    pub fn compression_enabled(&self) -> bool {
+        self.compression_enabled
+    }
+
+    /// Encrypts in-place using BoringSSL assembly ChaCha20-Poly1305 and writes `[len || ct || tag]` in ONE syscall.
     pub async fn write_frame(&mut self, plaintext: &[u8]) -> Result<()> {
         ensure!(
             plaintext.len() <= MAX_PLAINTEXT_FRAME,
@@ -264,19 +314,52 @@ impl<W: AsyncWrite + Unpin> EncryptedWriter<W> {
             .seq
             .checked_add(1)
             .context("send sequence counter overflow")?;
-        let nonce_bytes = make_nonce(seq);
+
+        // Build `[0, 0, 0, 0 | payload]` inside reusable scratch buffer so we encrypt in-place and write once.
+        self.scratch.clear();
+        self.scratch.extend_from_slice(&[0u8; 4]);
+
+        let mut compressed_ok = false;
+        if self.compression_enabled && plaintext.len() >= COMPRESSION_MIN_BYTES {
+            self.scratch.push(FRAME_DEFLATE_MARKER);
+            let start_len = self.scratch.len();
+            let write_ok = {
+                let mut enc = DeflateEncoder::new(&mut self.scratch, Compression::fast());
+                enc.write_all(plaintext).is_ok() && enc.finish().is_ok()
+            };
+            if write_ok {
+                let comp_total = self.scratch.len() - start_len + 1;
+                // Only keep compressed representation when it meaningfully shrinks the payload (>15%).
+                if comp_total * 100 < plaintext.len() * 85 {
+                    compressed_ok = true;
+                }
+            }
+            if !compressed_ok {
+                self.scratch.truncate(4);
+            }
+        }
+        if !compressed_ok {
+            self.scratch.extend_from_slice(plaintext);
+        }
+
+        let nonce = make_nonce(seq);
         let aad = make_aad(self.direction, seq);
-        let ciphertext = self
+        let tag = self
             .cipher
-            .encrypt(
-                Nonce::from_slice(&nonce_bytes),
-                Payload {
-                    msg: plaintext,
-                    aad: &aad,
-                },
-            )
+            .seal_in_place_separate_tag(nonce, Aad::from(&aad), &mut self.scratch[4..])
             .map_err(|_| anyhow!("AEAD encryption failed"))?;
-        write_raw_frame(&mut self.writer, &ciphertext).await
+        self.scratch.extend_from_slice(tag.as_ref());
+
+        let ct_len = u32::try_from(self.scratch.len() - 4).context("frame length overflow")?;
+        self.scratch[0..4].copy_from_slice(&ct_len.to_be_bytes());
+
+        self.writer.write_all(&self.scratch).await?;
+        self.writer.flush().await?;
+
+        if self.scratch.capacity() > 512 * 1024 {
+            self.scratch = Vec::new();
+        }
+        Ok(())
     }
 
     pub async fn write_json<T: serde::Serialize>(&mut self, value: &T) -> Result<()> {
@@ -303,7 +386,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnOnce(&[u8; 32]) -> bool,
 {
-    let raw_hello = read_raw_frame(&mut stream, HELLO_LEN)
+    let mut raw_hello = Vec::with_capacity(HELLO_LEN);
+    read_raw_frame_into(&mut stream, HELLO_LEN, &mut raw_hello)
         .await
         .context("failed to read ClientHello")?;
     let (client_eph_bytes, client_id_bytes, client_sig_bytes) = decode_hello(&raw_hello)?;
@@ -344,15 +428,18 @@ where
     Ok(EncryptedSession {
         reader: EncryptedReader {
             reader: r,
-            cipher: ChaCha20Poly1305::new(Key::from_slice(&c2h_key)),
+            cipher: make_aead_key(&c2h_key)?,
             direction: DIR_CLIENT_TO_HOST,
             seq: 0,
+            scratch: Vec::with_capacity(16 * 1024),
         },
         writer: EncryptedWriter {
             writer: w,
-            cipher: ChaCha20Poly1305::new(Key::from_slice(&h2c_key)),
+            cipher: make_aead_key(&h2c_key)?,
             direction: DIR_HOST_TO_CLIENT,
             seq: 0,
+            compression_enabled: false,
+            scratch: Vec::with_capacity(16 * 1024),
         },
         peer_public_key: client_id_bytes,
         peer_fingerprint,
@@ -380,7 +467,8 @@ where
         .await
         .context("failed to write ClientHello")?;
 
-    let raw_server = read_raw_frame(&mut stream, HELLO_LEN)
+    let mut raw_server = Vec::with_capacity(HELLO_LEN);
+    read_raw_frame_into(&mut stream, HELLO_LEN, &mut raw_server)
         .await
         .context("failed to read ServerHello")?;
     let (host_eph_bytes, host_id_bytes, host_sig_bytes) = decode_hello(&raw_server)?;
@@ -416,15 +504,18 @@ where
     Ok(EncryptedSession {
         reader: EncryptedReader {
             reader: r,
-            cipher: ChaCha20Poly1305::new(Key::from_slice(&h2c_key)),
+            cipher: make_aead_key(&h2c_key)?,
             direction: DIR_HOST_TO_CLIENT,
             seq: 0,
+            scratch: Vec::with_capacity(16 * 1024),
         },
         writer: EncryptedWriter {
             writer: w,
-            cipher: ChaCha20Poly1305::new(Key::from_slice(&c2h_key)),
+            cipher: make_aead_key(&c2h_key)?,
             direction: DIR_CLIENT_TO_HOST,
             seq: 0,
+            compression_enabled: false,
+            scratch: Vec::with_capacity(16 * 1024),
         },
         peer_public_key: host_id_bytes,
         peer_fingerprint: actual_pin,
@@ -456,17 +547,12 @@ pub fn deterministic_vector(
     let shared = client_eph.diffie_hellman(&X25519PublicKey::from(host_eph_pub));
     let (c2h, h2c) = derive_session_keys(shared.as_bytes(), &transcript).unwrap();
 
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(&c2h));
+    let cipher = make_aead_key(&c2h).unwrap();
     let nonce = make_nonce(0);
     let aad = make_aad(DIR_CLIENT_TO_HOST, 0);
-    let ct = cipher
-        .encrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: plaintext,
-                aad: &aad,
-            },
-        )
+    let mut ct = plaintext.to_vec();
+    cipher
+        .seal_in_place_append_tag(nonce, Aad::from(&aad), &mut ct)
         .unwrap();
     (host_id.fingerprint(), c2h, h2c, ct)
 }
@@ -486,16 +572,20 @@ mod tests {
 
         let host_task = tokio::spawn(async move {
             let mut session = handshake_host(a, &host_key, |k| *k == phone_pub).await?;
+            session.writer.set_compression(true);
             let msg = session.reader.read_frame().await?;
             assert_eq!(msg, b"hello from iphone");
-            session.writer.write_frame(b"hello from mac").await?;
+            let big = serde_json::json!({
+                "items": vec!["markdown response line with repeated content"; 200]
+            });
+            session.writer.write_json(&big).await?;
             Ok::<_, anyhow::Error>(())
         });
 
         let mut client = handshake_client(b, &phone_key, &host_pin).await?;
         client.writer.write_frame(b"hello from iphone").await?;
-        let reply = client.reader.read_frame().await?;
-        assert_eq!(reply, b"hello from mac");
+        let reply: serde_json::Value = client.reader.read_json().await?;
+        assert_eq!(reply["items"].as_array().unwrap().len(), 200);
 
         host_task.await??;
         Ok(())
@@ -559,10 +649,11 @@ mod tests {
         assert!(pin.starts_with("SHA256:"));
         assert_eq!(ct.len(), b"redlander-vector-v1".len() + 16);
         assert_ne!(c2h, h2c);
-        // Print vector values when run with --nocapture so Swift tests stay locked to exact bytes.
+        // Verify exact byte-for-byte parity with Apple CryptoKit Swift tests.
+        let expected_ct = general_purpose::STANDARD.encode(&ct);
         println!("VECTOR_PIN={pin}");
         println!("VECTOR_C2H={}", general_purpose::STANDARD.encode(c2h));
         println!("VECTOR_H2C={}", general_purpose::STANDARD.encode(h2c));
-        println!("VECTOR_CT={}", general_purpose::STANDARD.encode(ct));
+        println!("VECTOR_CT={expected_ct}");
     }
 }

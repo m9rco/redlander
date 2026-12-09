@@ -44,6 +44,9 @@ enum RedlanderCrypto {
     static let aadPrefix = Data("rdl1:".utf8)
     static let dirClientToHost: UInt8 = 0x01
     static let dirHostToClient: UInt8 = 0x02
+    /// Matches `redlander_core::crypto::FRAME_DEFLATE_MARKER` (RFC 1951 raw DEFLATE).
+    static let frameDeflateMarker: UInt8 = 0x01
+    static let compressionMinBytes = 1024
 
     static func fingerprint(for ed25519PublicKey: Data) -> String {
         let digest = Data(SHA256.hash(data: ed25519PublicKey))
@@ -194,11 +197,14 @@ enum RedlanderCrypto {
 }
 
 /// Stateful AEAD framer for a live client <-> host E2E connection.
+/// Uses Apple CryptoKit ARM64 hardware-accelerated ChaCha20-Poly1305 plus transparent
+/// Foundation raw-DEFLATE decompression (`0x01` prefix) for large JSON transcripts.
 final class E2ECipherState {
     private let sendKey: SymmetricKey
     private let recvKey: SymmetricKey
     private var sendSeq: UInt64 = 0
     private var recvSeq: UInt64 = 0
+    var compressionEnabled: Bool = false
 
     init(sendKey: SymmetricKey, recvKey: SymmetricKey) {
         self.sendKey = sendKey
@@ -213,9 +219,20 @@ final class E2ECipherState {
         guard seq < UInt64.max else { throw RedlanderCryptoError.sequenceOverflow }
         sendSeq = seq + 1
 
+        var wirePlaintext = plaintext
+        if compressionEnabled, plaintext.count >= RedlanderCrypto.compressionMinBytes,
+           let compressed = try? (plaintext as NSData).compressed(using: .zlib) as Data,
+           (compressed.count + 1) * 100 < plaintext.count * 85
+        {
+            var marked = Data(capacity: 1 + compressed.count)
+            marked.append(RedlanderCrypto.frameDeflateMarker)
+            marked.append(compressed)
+            wirePlaintext = marked
+        }
+
         let nonce = try RedlanderCrypto.makeNonce(seq: seq)
         let aad = RedlanderCrypto.makeAAD(direction: RedlanderCrypto.dirClientToHost, seq: seq)
-        let sealed = try ChaChaPoly.seal(plaintext, using: sendKey, nonce: nonce, authenticating: aad)
+        let sealed = try ChaChaPoly.seal(wirePlaintext, using: sendKey, nonce: nonce, authenticating: aad)
 
         var out = Data(capacity: sealed.ciphertext.count + sealed.tag.count)
         out.append(sealed.ciphertext)
@@ -233,17 +250,30 @@ final class E2ECipherState {
         guard seq < UInt64.max else { throw RedlanderCryptoError.sequenceOverflow }
         recvSeq = seq + 1
 
-        let splitIndex = ciphertextWithTag.count - RedlanderCrypto.poly1305TagLength
-        let ct = ciphertextWithTag[..<splitIndex]
-        let tag = ciphertextWithTag[splitIndex...]
+        let splitIndex = ciphertextWithTag.endIndex - RedlanderCrypto.poly1305TagLength
+        let ct = ciphertextWithTag[ciphertextWithTag.startIndex..<splitIndex]
+        let tag = ciphertextWithTag[splitIndex..<ciphertextWithTag.endIndex]
 
         let nonce = try RedlanderCrypto.makeNonce(seq: seq)
         let aad = RedlanderCrypto.makeAAD(direction: RedlanderCrypto.dirHostToClient, seq: seq)
         let box = try ChaChaPoly.SealedBox(nonce: nonce, ciphertext: ct, tag: tag)
+        let plaintext: Data
         do {
-            return try ChaChaPoly.open(box, using: recvKey, authenticating: aad)
+            plaintext = try ChaChaPoly.open(box, using: recvKey, authenticating: aad)
         } catch {
             throw RedlanderCryptoError.decryptionFailed
         }
+
+        // Transparently inflate RFC 1951 raw-DEFLATE payloads prefixed with 0x01.
+        if plaintext.first == RedlanderCrypto.frameDeflateMarker {
+            let compressedSlice = Data(plaintext.dropFirst())
+            guard let inflated = try? (compressedSlice as NSData).decompressed(using: .zlib) as Data,
+                  inflated.count <= RedlanderCrypto.maxPlaintextFrame
+            else {
+                throw RedlanderCryptoError.decryptionFailed
+            }
+            return inflated
+        }
+        return plaintext
     }
 }

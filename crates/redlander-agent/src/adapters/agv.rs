@@ -522,6 +522,22 @@ pub fn transcript_path(session_id: &str) -> Result<PathBuf> {
     Ok(logs_dir.join("transcript.jsonl"))
 }
 
+pub fn change_signature(session_id: &str) -> u64 {
+    let Ok(path) = transcript_path(session_id) else {
+        return 0;
+    };
+    let Ok(meta) = std::fs::metadata(path) else {
+        return 0;
+    };
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    (meta.len() << 20) ^ mtime
+}
+
 pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
     let sessions = list_sessions(200)?;
     let runtime = detect();
