@@ -25,6 +25,11 @@ struct SessionListView: View {
         }
     }
 
+    private func count(for agent: AgentKind?) -> Int {
+        guard let agent else { return store.sessions.count }
+        return store.sessions.filter { $0.agent == agent }.count
+    }
+
     var body: some View {
         List {
             connectionBannerSection
@@ -39,15 +44,15 @@ struct SessionListView: View {
                 if store.isLoadingSessions && store.sessions.isEmpty {
                     HStack {
                         Spacer()
-                        ProgressView("Loading agent sessions…")
+                        ProgressView("Decrypting agent sessions…")
                         Spacer()
                     }
-                    .padding(.vertical, 20)
+                    .padding(.vertical, 24)
                 } else if filteredSessions.isEmpty {
                     ContentUnavailableView(
                         "No Sessions",
                         systemImage: "tray",
-                        description: Text("Tap + to start a new Codex, Antigravity, or CodeBuddy task on \(host.name).")
+                        description: Text("Tap the compose icon to start a new Codex, Antigravity, or CodeBuddy task on \(host.name).")
                     )
                     .listRowBackground(Color.clear)
                 } else {
@@ -70,8 +75,9 @@ struct SessionListView: View {
         .listStyle(.insetGrouped)
         .navigationTitle(host.name)
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $searchText, prompt: "Search sessions or projects")
+        .searchable(text: $searchText, prompt: "Search sessions, paths, or agents")
         .refreshable {
+            Haptics.impact(.light)
             await store.refreshSessions()
         }
         .navigationDestination(for: AgentSession.self) { session in
@@ -83,6 +89,7 @@ struct SessionListView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
+                    Haptics.impact(.light)
                     showNewSessionSheet = true
                 } label: {
                     Image(systemName: "square.and.pencil")
@@ -110,20 +117,27 @@ struct SessionListView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(statusTitle)
                         .font(.subheadline.weight(.semibold))
-                    Text("\(host.mode.subtitle) · E2E Pinned")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    HStack(spacing: 4) {
+                        Image(systemName: "lock.shield.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.green)
+                        Text("\(host.mode.subtitle) · E2E Pinned")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
                 Spacer()
                 if case .failed = store.connectionState {
                     Button("Reconnect") {
+                        Haptics.impact(.medium)
                         Task { await store.connect(to: host) }
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                 } else if case .connected = store.connectionState {
                     Button {
+                        Haptics.impact(.light)
                         Task { await store.refreshSessions() }
                     } label: {
                         Image(systemName: "arrow.clockwise")
@@ -142,29 +156,42 @@ struct SessionListView: View {
 
     @ViewBuilder
     private func agentStatusSection(overview: HostOverview) -> some View {
-        Section("Local Agents") {
+        Section("Local Agent Runtimes") {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
                     ForEach(overview.agents) { info in
-                        HStack(spacing: 6) {
+                        HStack(spacing: 8) {
                             Image(systemName: info.agent.iconName)
-                                .font(.caption)
+                                .font(.subheadline)
                                 .foregroundStyle(info.agent.tint)
-                            VStack(alignment: .leading, spacing: 1) {
+                                .frame(width: 28, height: 28)
+                                .background(info.agent.tint.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
+                            VStack(alignment: .leading, spacing: 2) {
                                 Text(info.displayName)
                                     .font(.caption.weight(.semibold))
-                                Text(info.controllable ? "Ready" : (info.installed ? "Read-only" : "Offline"))
-                                    .font(.caption2)
-                                    .foregroundStyle(info.controllable ? .green : .secondary)
+                                HStack(spacing: 4) {
+                                    Circle()
+                                        .fill(info.controllable ? .green : (info.installed ? .orange : .gray))
+                                        .frame(width: 6, height: 6)
+                                    Text(info.controllable ? "Ready" : (info.installed ? "Read-only" : "Offline"))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                         }
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(info.agent.tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                        .padding(.vertical, 8)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12)
+                                .stroke(info.agent.tint.opacity(0.22), lineWidth: 1)
+                        )
                     }
                 }
                 .padding(.vertical, 2)
             }
+            .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+            .listRowBackground(Color.clear)
         }
     }
 
@@ -172,21 +199,30 @@ struct SessionListView: View {
         Section {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    FilterChip(title: "All", isSelected: selectedFilter == nil, tint: .accentColor) {
+                    FilterChip(
+                        title: "All (\(count(for: nil)))",
+                        icon: "square.grid.2x2.fill",
+                        isSelected: selectedFilter == nil,
+                        tint: .accentColor
+                    ) {
+                        Haptics.selection()
                         selectedFilter = nil
                     }
                     ForEach(AgentKind.allCases) { kind in
                         FilterChip(
-                            title: kind.displayName,
+                            title: "\(kind.shortBadge) (\(count(for: kind)))",
+                            icon: kind.iconName,
                             isSelected: selectedFilter == kind,
                             tint: kind.tint
                         ) {
+                            Haptics.selection()
                             selectedFilter = kind
                         }
                     }
                 }
             }
             .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+            .listRowBackground(Color.clear)
         }
     }
 
@@ -216,18 +252,23 @@ struct SessionListView: View {
 
 private struct FilterChip: View {
     let title: String
+    let icon: String
     let isSelected: Bool
     let tint: Color
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            Text(title)
+            Label(title, systemImage: icon)
                 .font(.caption.weight(.semibold))
                 .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(isSelected ? tint : Color.secondary.opacity(0.14), in: Capsule())
+                .padding(.vertical, 7)
+                .background(isSelected ? tint : Color(.secondarySystemGroupedBackground), in: Capsule())
                 .foregroundStyle(isSelected ? .white : .primary)
+                .overlay(
+                    Capsule()
+                        .stroke(isSelected ? Color.clear : Color.primary.opacity(0.08), lineWidth: 1)
+                )
         }
         .buttonStyle(.plain)
     }
@@ -237,25 +278,28 @@ private struct SessionRowView: View {
     let session: AgentSession
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 6) {
                 Label(session.agent.shortBadge, systemImage: session.agent.iconName)
                     .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 7)
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(session.agent.tint.opacity(0.16), in: Capsule())
+                    .background(session.agent.tint.opacity(0.15), in: Capsule())
                     .foregroundStyle(session.agent.tint)
 
                 if session.status == .running {
                     HStack(spacing: 4) {
-                        ProgressView().scaleEffect(0.65)
+                        ProgressView().scaleEffect(0.62)
                         Text("Running")
-                            .font(.caption2.weight(.medium))
+                            .font(.caption2.weight(.semibold))
                             .foregroundStyle(.orange)
                     }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.orange.opacity(0.12), in: Capsule())
                 } else if session.status == .error {
-                    Text("Error")
-                        .font(.caption2.weight(.medium))
+                    Label("Error", systemImage: "exclamationmark.circle.fill")
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(.red)
                 }
 
@@ -278,7 +322,7 @@ private struct SessionRowView: View {
             }
 
             HStack(spacing: 6) {
-                Image(systemName: "folder")
+                Image(systemName: "folder.fill")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Text(session.shortCwd)
@@ -287,7 +331,7 @@ private struct SessionRowView: View {
                     .lineLimit(1)
                 if let model = session.model, !model.isEmpty {
                     Spacer()
-                    Text(model)
+                    Label(model, systemImage: "cpu")
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }

@@ -4,7 +4,6 @@ struct HostListView: View {
     @EnvironmentObject private var store: AppStore
     @State private var showPairSheet = false
     @State private var showIdentitySheet = false
-    @State private var selectedHost: HostProfile?
 
     var body: some View {
         NavigationStack {
@@ -20,6 +19,7 @@ struct HostListView: View {
                                 }
                                 .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                                     Button(role: .destructive) {
+                                        Haptics.notify(.warning)
                                         store.deleteHost(host)
                                     } label: {
                                         Label("Delete", systemImage: "trash")
@@ -27,9 +27,13 @@ struct HostListView: View {
                                 }
                             }
                         } header: {
-                            Text("Paired Hosts")
+                            Text("Paired Workstations")
                         } footer: {
-                            Text("All connections use end-to-end Ed25519 + X25519 + ChaCha20-Poly1305 encryption with pinned host fingerprints.")
+                            Label(
+                                "End-to-end encrypted with Ed25519 + X25519 + ChaCha20-Poly1305 and pinned host fingerprints.",
+                                systemImage: "lock.shield"
+                            )
+                            .font(.caption2)
                         }
                     }
                     .listStyle(.insetGrouped)
@@ -42,17 +46,19 @@ struct HostListView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
+                        Haptics.impact(.light)
                         showIdentitySheet = true
                     } label: {
-                        Image(systemName: "key.fill")
+                        Image(systemName: "person.badge.key.fill")
                     }
                     .accessibilityLabel("Device Identity")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
+                        Haptics.impact(.light)
                         showPairSheet = true
                     } label: {
-                        Label("Add Host", systemImage: "plus")
+                        Label("Add Host", systemImage: "plus.circle.fill")
                     }
                 }
             }
@@ -78,20 +84,26 @@ struct HostListView: View {
 
     private var emptyState: some View {
         VStack(spacing: 20) {
-            Image(systemName: "antenna.radiowaves.left.and.right.circle.fill")
-                .font(.system(size: 64))
-                .foregroundStyle(Color.accentColor)
+            ZStack {
+                Circle()
+                    .fill(Color.accentColor.opacity(0.14))
+                    .frame(width: 96, height: 96)
+                Image(systemName: "antenna.radiowaves.left.and.right")
+                    .font(.system(size: 44, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+            }
 
-            Text("Remote Agent Console")
-                .font(.title2.weight(.semibold))
+            VStack(spacing: 6) {
+                Text("Remote Agent Console")
+                    .font(.title2.weight(.bold))
+                Text("Control local Codex, Antigravity (AGV), and CodeBuddy agents on your Mac or Linux workstation over an E2E encrypted relay.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
+            }
 
-            Text("Control local Codex, Antigravity (AGV), and CodeBuddy agents on your Mac or Linux workstation over an end-to-end encrypted relay.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 28)
-
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
                 Label("Run `redlander-agent pair --center ...` on your Mac", systemImage: "1.circle.fill")
                 Label("Or `redlander-agent serve-lan` on local Wi-Fi", systemImage: "2.circle.fill")
                 Label("Paste or open the `redlander://` pairing link", systemImage: "3.circle.fill")
@@ -102,6 +114,7 @@ struct HostListView: View {
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
 
             Button {
+                Haptics.impact(.medium)
                 showPairSheet = true
             } label: {
                 Label("Pair or Connect Host", systemImage: "link.badge.plus")
@@ -120,12 +133,12 @@ private struct HostRowView: View {
     let host: HostProfile
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 14) {
             ZStack {
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(Color.accentColor.opacity(0.14))
-                    .frame(width: 42, height: 42)
-                Image(systemName: "desktopcomputer")
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(Color.accentColor.gradient.opacity(0.16))
+                    .frame(width: 46, height: 46)
+                Image(systemName: "macstudio.fill")
                     .font(.title3)
                     .foregroundStyle(Color.accentColor)
             }
@@ -134,11 +147,11 @@ private struct HostRowView: View {
                 HStack(spacing: 6) {
                     Text(host.name)
                         .font(.headline)
-                    Text(host.mode.badgeText)
+                    Label(host.mode.badgeText, systemImage: host.mode.badgeText == "Center" ? "cloud.fill" : "wifi")
                         .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, 7)
                         .padding(.vertical, 2)
-                        .background(Color.secondary.opacity(0.15), in: Capsule())
+                        .background(Color.secondary.opacity(0.14), in: Capsule())
                 }
                 Text("\(host.user) @ \(host.mode.subtitle)")
                     .font(.caption)

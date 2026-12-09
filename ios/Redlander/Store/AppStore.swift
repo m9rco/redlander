@@ -408,6 +408,7 @@ final class AppStore: ObservableObject {
         }
 
         if event.eventType == "completed" {
+            Haptics.notify(.success)
             if !streamingBuffer.isEmpty {
                 entries.append(
                     TranscriptEntry(
@@ -430,6 +431,7 @@ final class AppStore: ObservableObject {
         }
 
         if event.eventType == "error", let err = event.error {
+            Haptics.notify(.error)
             conversationError = err
             current.status = .error
             activeSession = current

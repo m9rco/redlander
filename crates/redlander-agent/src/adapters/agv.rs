@@ -37,9 +37,48 @@ struct AgvBridgeConfig {
     csrf_token: String,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+struct DaemonHubFile {
+    #[serde(rename = "httpPort")]
+    http_port: u16,
+    #[serde(rename = "csrfToken")]
+    csrf_token: String,
+}
+
 fn agv_home() -> Result<PathBuf> {
     let home = home_dir().context("HOME not set")?;
     Ok(home.join(".gemini").join("antigravity"))
+}
+
+fn load_daemon_hub_config() -> Option<AgvBridgeConfig> {
+    let daemon_dir = agv_home().ok()?.join("daemon");
+    let entries = std::fs::read_dir(daemon_dir).ok()?;
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with("hub_") && name.ends_with(".json") {
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            candidates.push((mtime, path));
+        }
+    }
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, path) in candidates {
+        if let Ok(bytes) = std::fs::read(path)
+            && let Ok(hub) = serde_json::from_slice::<DaemonHubFile>(&bytes)
+            && hub.http_port > 0
+            && !hub.csrf_token.trim().is_empty()
+        {
+            return Some(AgvBridgeConfig {
+                ls_address: format!("127.0.0.1:{}", hub.http_port),
+                csrf_token: hub.csrf_token,
+            });
+        }
+    }
+    None
 }
 
 fn load_bridge_config() -> Option<AgvBridgeConfig> {
@@ -53,6 +92,9 @@ fn load_bridge_config() -> Option<AgvBridgeConfig> {
             ls_address: addr,
             csrf_token: token,
         });
+    }
+    if let Some(hub_cfg) = load_daemon_hub_config() {
+        return Some(hub_cfg);
     }
     if let Ok(root) = config_root() {
         let path = root.join("agv-bridge.json");
@@ -528,18 +570,16 @@ pub async fn create_conversation(
     );
 }
 
-/// Send a follow-up user message to an existing Antigravity conversation via `agentapi`.
+/// Send a follow-up message to an existing Antigravity conversation via `agentapi`.
 pub async fn send_message(
     session_id: &str,
     prompt: &str,
-    model: Option<&str>,
+    _model: Option<&str>,
     tx: broadcast::Sender<SessionStreamEvent>,
     run_id: String,
 ) -> Result<()> {
     let Some(bridge) = load_bridge_config() else {
-        bail!(
-            "Antigravity remote write bridge is not attached. Run deploy/antigravity/sidecar-bridge.sh inside an Antigravity session to enable remote sending (live transcript viewing already works)."
-        );
+        bail!("Antigravity daemon is not running or bridge is not configured.");
     };
 
     let agentapi = agv_home()?.join("bin").join("agentapi");
@@ -553,13 +593,8 @@ pub async fn send_message(
     cmd.env("ANTIGRAVITY_LS_ADDRESS", &bridge.ls_address)
         .env("ANTIGRAVITY_CSRF_TOKEN", &bridge.csrf_token)
         .arg("send-message")
-        .arg("--as-user");
-    if let Some(m) = model
-        && !m.trim().is_empty()
-    {
-        cmd.arg(format!("--model={m}"));
-    }
-    cmd.arg(session_id).arg(prompt);
+        .arg(session_id)
+        .arg(prompt);
 
     let out = cmd.output().await.context("failed to execute agentapi")?;
     if !out.status.success() {
