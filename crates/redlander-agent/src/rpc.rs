@@ -5,8 +5,9 @@ use anyhow::Result;
 use redlander_core::{
     crypto::EncryptedSession,
     protocol::{
-        AgentKind, SessionCreateParams, SessionGetParams, SessionListParams, SessionSendParams,
-        SessionStreamEvent, SessionTargetParams, WireEnvelope,
+        AgentKind, SessionCreateParams, SessionGetParams, SessionListParams,
+        SessionQueueRemoveParams, SessionSendParams, SessionStatus, SessionStreamEvent,
+        SessionTargetParams, WireEnvelope,
     },
 };
 use serde_json::{Value, json};
@@ -19,6 +20,8 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::Mutex,
 };
+
+type PollSeenMap = Arc<Mutex<HashMap<(AgentKind, String), (usize, SessionStatus, u64)>>>;
 
 pub async fn serve_connection<S>(
     session: EncryptedSession<S>,
@@ -39,8 +42,7 @@ where
     let writer = Arc::new(Mutex::new(writer));
     let subscriptions: Arc<Mutex<HashSet<(AgentKind, String)>>> =
         Arc::new(Mutex::new(HashSet::new()));
-    let poll_seen: Arc<Mutex<HashMap<(AgentKind, String), usize>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let poll_seen: PollSeenMap = Arc::new(Mutex::new(HashMap::new()));
 
     // Task 1: Forward real-time broadcast events from active runs to this client.
     let mut events_rx = manager.subscribe_events();
@@ -80,25 +82,53 @@ where
                 }
                 if let Ok(detail) = mgr_poll.get_session(agent, &sid, 200).await {
                     let count = detail.entries.len();
+                    let cur_status = detail.session.status;
+                    let cur_used = detail
+                        .session
+                        .context_usage
+                        .as_ref()
+                        .map(|c| c.used_tokens)
+                        .unwrap_or(0);
                     let prev = {
                         let mut map = seen_poll.lock().await;
                         let p = map.get(&(agent, sid.clone())).copied();
-                        map.insert((agent, sid.clone()), count);
+                        map.insert((agent, sid.clone()), (count, cur_status, cur_used));
                         p
                     };
-                    if let Some(prev_count) = prev
-                        && count > prev_count
-                    {
-                        for entry in &detail.entries[prev_count..] {
+                    if let Some((prev_count, prev_status, prev_used)) = prev {
+                        if count > prev_count {
+                            for entry in &detail.entries[prev_count..] {
+                                let ev = SessionStreamEvent {
+                                    agent,
+                                    session_id: sid.clone(),
+                                    run_id: None,
+                                    event_type: "entry".into(),
+                                    entry: Some(entry.clone()),
+                                    delta_text: None,
+                                    status: Some(cur_status),
+                                    error: None,
+                                    context_usage: detail.session.context_usage.clone(),
+                                    queued_prompts: None,
+                                };
+                                if let Ok(env) = WireEnvelope::event("session.event", &ev) {
+                                    let mut w = writer_poll.lock().await;
+                                    if w.write_json(&env).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        } else if cur_status != prev_status || cur_used != prev_used {
                             let ev = SessionStreamEvent {
                                 agent,
                                 session_id: sid.clone(),
                                 run_id: None,
-                                event_type: "entry".into(),
-                                entry: Some(entry.clone()),
+                                event_type: "status".into(),
+                                entry: None,
                                 delta_text: None,
-                                status: Some(detail.session.status),
+                                status: Some(cur_status),
                                 error: None,
+                                context_usage: detail.session.context_usage.clone(),
+                                queued_prompts: None,
                             };
                             if let Ok(env) = WireEnvelope::event("session.event", &ev) {
                                 let mut w = writer_poll.lock().await;
@@ -149,7 +179,7 @@ where
 async fn dispatch(
     manager: &Arc<AgentManager>,
     subscriptions: &Arc<Mutex<HashSet<(AgentKind, String)>>>,
-    poll_seen: &Arc<Mutex<HashMap<(AgentKind, String), usize>>>,
+    poll_seen: &PollSeenMap,
     id: String,
     method: &str,
     params: Value,
@@ -182,10 +212,16 @@ async fn dispatch(
             "session.get" => {
                 let p: SessionGetParams = serde_json::from_value(params)?;
                 let detail = manager.get_session(p.agent, &p.session_id, p.limit).await?;
-                poll_seen
-                    .lock()
-                    .await
-                    .insert((p.agent, p.session_id), detail.entries.len());
+                let used = detail
+                    .session
+                    .context_usage
+                    .as_ref()
+                    .map(|c| c.used_tokens)
+                    .unwrap_or(0);
+                poll_seen.lock().await.insert(
+                    (p.agent, p.session_id),
+                    (detail.entries.len(), detail.session.status, used),
+                );
                 Ok(serde_json::to_value(detail)?)
             }
 
@@ -196,10 +232,16 @@ async fn dispatch(
                     .await
                     .insert((p.agent, p.session_id.clone()));
                 if let Ok(detail) = manager.get_session(p.agent, &p.session_id, 200).await {
-                    poll_seen
-                        .lock()
-                        .await
-                        .insert((p.agent, p.session_id), detail.entries.len());
+                    let used = detail
+                        .session
+                        .context_usage
+                        .as_ref()
+                        .map(|c| c.used_tokens)
+                        .unwrap_or(0);
+                    poll_seen.lock().await.insert(
+                        (p.agent, p.session_id),
+                        (detail.entries.len(), detail.session.status, used),
+                    );
                 }
                 Ok(json!({ "subscribed": true }))
             }
@@ -238,6 +280,43 @@ async fn dispatch(
                 let p: SessionTargetParams = serde_json::from_value(params)?;
                 let cancelled = manager.cancel_run(p.agent, &p.session_id).await?;
                 Ok(json!({ "cancelled": cancelled }))
+            }
+
+            "session.queue.add" => {
+                let mut p: SessionSendParams = serde_json::from_value(params)?;
+                p.queue_if_busy = true;
+                subscriptions
+                    .lock()
+                    .await
+                    .insert((p.agent, p.session_id.clone()));
+                let res = manager.send_message(p).await?;
+                Ok(serde_json::to_value(res)?)
+            }
+
+            "session.queue.remove" => {
+                let p: SessionQueueRemoveParams = serde_json::from_value(params)?;
+                let queued_prompts = manager
+                    .remove_queued_prompt(p.agent, &p.session_id, &p.queue_id)
+                    .await;
+                Ok(json!({ "queued_prompts": queued_prompts }))
+            }
+
+            "session.queue.clear" => {
+                let p: SessionTargetParams = serde_json::from_value(params)?;
+                manager.clear_queue(p.agent, &p.session_id).await;
+                Ok(json!({ "queued_prompts": [] }))
+            }
+
+            "session.queue.send_now" => {
+                let p: SessionQueueRemoveParams = serde_json::from_value(params)?;
+                subscriptions
+                    .lock()
+                    .await
+                    .insert((p.agent, p.session_id.clone()));
+                let res = manager
+                    .send_queued_now(p.agent, &p.session_id, &p.queue_id)
+                    .await?;
+                Ok(serde_json::to_value(res)?)
             }
 
             other => anyhow::bail!("unknown RPC method '{other}'"),

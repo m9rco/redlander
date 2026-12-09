@@ -1,20 +1,23 @@
 //! Local Codex CLI & SQLite thread store adapter.
 
-use crate::config::{augmented_path, home_dir, resolve_binary};
+use crate::config::{augmented_path, home_dir, resolve_binary, std_command, tokio_command};
 use anyhow::{Context, Result, bail};
 use redlander_core::protocol::{
-    AgentKind, AgentRuntimeInfo, AgentSession, EntryKind, SessionDetail, SessionStatus,
-    SessionStreamEvent, TranscriptEntry,
+    AgentKind, AgentModelOption, AgentQuotaInfo, AgentRuntimeInfo, AgentSession, ContextUsageInfo,
+    EntryKind, SessionDetail, SessionStatus, SessionStreamEvent, TranscriptEntry,
 };
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::{
+    fs::{self, File},
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::Stdio,
+    time::UNIX_EPOCH,
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    process::{Child, Command},
+    process::Child,
     sync::broadcast,
 };
 
@@ -28,10 +31,300 @@ fn codex_home() -> Result<PathBuf> {
     Ok(home.join(".codex"))
 }
 
+fn read_default_model_from_config(home: &Path) -> Option<String> {
+    let text = fs::read_to_string(home.join("config.toml")).ok()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("model") {
+            let rest = rest.trim_start();
+            if let Some(val) = rest.strip_prefix('=') {
+                let cleaned = val.trim().trim_matches('"').trim_matches('\'').trim();
+                if !cleaned.is_empty() {
+                    return Some(cleaned.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn load_models() -> (Option<String>, Vec<AgentModelOption>) {
+    let Ok(home) = codex_home() else {
+        return (None, Vec::new());
+    };
+    let default_model = read_default_model_from_config(&home);
+    let mut models = Vec::new();
+
+    if let Ok(bytes) = fs::read(home.join("models_cache.json"))
+        && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+        && let Some(arr) = v.get("models").and_then(|x| x.as_array())
+    {
+        for m in arr {
+            let vis = m
+                .get("visibility")
+                .and_then(|x| x.as_str())
+                .unwrap_or("list");
+            if vis == "hide" {
+                continue;
+            }
+            let Some(slug) = m.get("slug").and_then(|x| x.as_str()) else {
+                continue;
+            };
+            let display_name = m
+                .get("display_name")
+                .and_then(|x| x.as_str())
+                .unwrap_or(slug)
+                .to_owned();
+            let context_window = m.get("context_window").and_then(|x| x.as_u64());
+            models.push(AgentModelOption {
+                id: slug.to_owned(),
+                display_name,
+                provider: Some("OpenAI Codex".into()),
+                context_window,
+                is_default: default_model.as_deref() == Some(slug),
+            });
+        }
+    }
+
+    if models.is_empty()
+        && let Some(ref def) = default_model
+    {
+        models.push(AgentModelOption {
+            id: def.clone(),
+            display_name: def.clone(),
+            provider: Some("OpenAI Codex".into()),
+            context_window: Some(272_000),
+            is_default: true,
+        });
+    }
+
+    (default_model, models)
+}
+
+fn format_window_label(minutes: i64) -> String {
+    if minutes >= 1440 && minutes % 1440 == 0 {
+        format!("{}d", minutes / 1440)
+    } else if minutes >= 60 && minutes % 60 == 0 {
+        format!("{}h", minutes / 60)
+    } else {
+        format!("{minutes}m")
+    }
+}
+
+fn read_tail_string(path: &Path, max_bytes: u64) -> Option<String> {
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let start = len.saturating_sub(max_bytes);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    f.read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn collect_recent_rollout_files(dir: &Path, out: &mut Vec<(i64, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            collect_recent_rollout_files(&p, out);
+        } else if p.extension().and_then(|x| x.to_str()) == Some("jsonl") {
+            let mtime = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            out.push((mtime, p));
+        }
+    }
+}
+
+fn load_quota() -> Option<AgentQuotaInfo> {
+    let home = codex_home().ok()?;
+    let sessions_dir = home.join("sessions");
+    if !sessions_dir.is_dir() {
+        return None;
+    }
+    let mut files = Vec::new();
+    collect_recent_rollout_files(&sessions_dir, &mut files);
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let mut fallback: Option<AgentQuotaInfo> = None;
+    for (mtime, path) in files.into_iter().take(15) {
+        let Some(tail) = read_tail_string(&path, 160 * 1024) else {
+            continue;
+        };
+        for line in tail.lines().rev() {
+            if !line.contains("\"rate_limits\"") {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let Some(rl) = v.get("payload").and_then(|p| p.get("rate_limits")) else {
+                continue;
+            };
+
+            let plan_type = rl
+                .get("plan_type")
+                .and_then(|x| x.as_str())
+                .map(str::to_owned);
+            let credits = rl.get("credits");
+            let has_credits = credits
+                .and_then(|c| c.get("has_credits"))
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let unlimited = credits
+                .and_then(|c| c.get("unlimited"))
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let balance = credits
+                .and_then(|c| c.get("balance"))
+                .and_then(|x| {
+                    x.as_f64()
+                        .or_else(|| x.as_str().and_then(|s| s.parse::<f64>().ok()))
+                })
+                .filter(|b| has_credits || *b > 0.0)
+                .map(|b| (b * 100.0).round() / 100.0);
+
+            let primary = rl.get("primary").filter(|p| !p.is_null());
+            let primary_used = primary
+                .and_then(|p| p.get("used_percent"))
+                .and_then(|x| x.as_f64());
+            let primary_window = primary
+                .and_then(|p| p.get("window_minutes"))
+                .and_then(|x| x.as_i64())
+                .map(format_window_label);
+            let primary_reset = primary
+                .and_then(|p| p.get("resets_at"))
+                .and_then(|x| x.as_i64())
+                .map(|s| s * 1000);
+
+            let secondary = rl.get("secondary").filter(|p| !p.is_null());
+            let secondary_used = secondary
+                .and_then(|p| p.get("used_percent"))
+                .and_then(|x| x.as_f64());
+            let secondary_window = secondary
+                .and_then(|p| p.get("window_minutes"))
+                .and_then(|x| x.as_i64())
+                .map(format_window_label);
+            let secondary_reset = secondary
+                .and_then(|p| p.get("resets_at"))
+                .and_then(|x| x.as_i64())
+                .map(|s| s * 1000);
+
+            let ts_ms = v
+                .get("timestamp")
+                .and_then(|x| x.as_str())
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.timestamp_millis())
+                .or(Some(mtime));
+
+            let info = AgentQuotaInfo {
+                plan_label: plan_type.map(|p| format!("Codex · {p}")),
+                credits_remaining: balance,
+                credits_used: None,
+                credits_unit: if unlimited {
+                    Some("unlimited".into())
+                } else {
+                    Some("credits".into())
+                },
+                primary_used_percent: primary_used,
+                primary_window_label: primary_window,
+                primary_resets_at_ms: primary_reset,
+                secondary_used_percent: secondary_used,
+                secondary_window_label: secondary_window,
+                secondary_resets_at_ms: secondary_reset,
+                note: if unlimited {
+                    Some("Unlimited plan".into())
+                } else {
+                    None
+                },
+                updated_at_ms: ts_ms,
+            };
+
+            if primary_used.is_some() || balance.is_some() || unlimited {
+                return Some(info);
+            }
+            if fallback.is_none() && info.plan_label.is_some() {
+                fallback = Some(info);
+            }
+        }
+    }
+    fallback
+}
+
+fn read_rollout_context(
+    rollout_path: Option<&str>,
+    tokens_used_total: Option<i64>,
+    model_window_hint: Option<u64>,
+) -> Option<ContextUsageInfo> {
+    if let Some(p) = rollout_path
+        && !p.trim().is_empty()
+        && let Some(tail) = read_tail_string(Path::new(p), 128 * 1024)
+    {
+        for line in tail.lines().rev() {
+            if !line.contains("\"token_count\"") {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let Some(info) = v.get("payload").and_then(|p| p.get("info")) else {
+                continue;
+            };
+            let last = info.get("last_token_usage");
+            let total = info.get("total_token_usage");
+            let used = last
+                .and_then(|u| u.get("total_tokens").or_else(|| u.get("input_tokens")))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            let max_tokens = info
+                .get("model_context_window")
+                .and_then(|x| x.as_u64())
+                .or(model_window_hint);
+            let total_tokens = total
+                .and_then(|u| u.get("total_tokens"))
+                .and_then(|x| x.as_u64())
+                .or_else(|| tokens_used_total.filter(|&t| t > 0).map(|t| t as u64));
+            let cached_tokens = last
+                .and_then(|u| u.get("cached_input_tokens"))
+                .and_then(|x| x.as_u64());
+            let output_tokens = last
+                .and_then(|u| u.get("output_tokens"))
+                .and_then(|x| x.as_u64());
+            if used > 0 || total_tokens.is_some() {
+                return Some(ContextUsageInfo {
+                    used_tokens: used,
+                    max_tokens,
+                    total_tokens,
+                    cached_tokens,
+                    output_tokens,
+                    credits_used: None,
+                });
+            }
+        }
+    }
+
+    tokens_used_total
+        .filter(|&t| t > 0)
+        .map(|t| ContextUsageInfo {
+            used_tokens: 0,
+            max_tokens: model_window_hint,
+            total_tokens: Some(t as u64),
+            cached_tokens: None,
+            output_tokens: None,
+            credits_used: None,
+        })
+}
+
 pub fn detect() -> AgentRuntimeInfo {
     let bin = resolve_binary("codex");
     let version = bin.as_ref().and_then(|p| {
-        std::process::Command::new(p)
+        std_command(p)
             .arg("--version")
             .env("PATH", augmented_path())
             .output()
@@ -43,6 +336,8 @@ pub fn detect() -> AgentRuntimeInfo {
     let has_state = codex_home()
         .map(|h| h.join("state_5.sqlite").exists() || h.join("session_index.jsonl").exists())
         .unwrap_or(false);
+    let (default_model, available_models) = load_models();
+    let quota = load_quota();
 
     AgentRuntimeInfo {
         agent: AgentKind::Codex,
@@ -51,6 +346,9 @@ pub fn detect() -> AgentRuntimeInfo {
         controllable: bin.is_some(),
         version,
         detail: bin.map(|p| p.display().to_string()),
+        default_model,
+        available_models,
+        quota,
     }
 }
 
@@ -71,6 +369,11 @@ pub fn list_sessions(limit: usize, include_archived: bool) -> Result<Vec<AgentSe
     }
 
     let controllable = resolve_binary("codex").is_some();
+    let (_, models) = load_models();
+    let model_windows: std::collections::HashMap<String, u64> = models
+        .into_iter()
+        .filter_map(|m| m.context_window.map(|w| (m.id, w)))
+        .collect();
     let conn = open_ro(&state_db)?;
 
     // Check which threads have an in-progress turn in thread_history_1.sqlite if present.
@@ -79,7 +382,7 @@ pub fn list_sessions(limit: usize, include_archived: bool) -> Result<Vec<AgentSe
     let sql = if include_archived {
         "SELECT id, COALESCE(NULLIF(name,''), NULLIF(title,''), NULLIF(preview,''), first_user_message, id) AS display_title,
                 COALESCE(NULLIF(preview,''), first_user_message, title, '') AS preview_text,
-                cwd, COALESCE(updated_at_ms, updated_at * 1000) AS ts_ms, model
+                cwd, COALESCE(updated_at_ms, updated_at * 1000) AS ts_ms, model, rollout_path, tokens_used
          FROM threads
          WHERE source NOT LIKE '{\"subagent\":%'
          ORDER BY ts_ms DESC
@@ -87,7 +390,7 @@ pub fn list_sessions(limit: usize, include_archived: bool) -> Result<Vec<AgentSe
     } else {
         "SELECT id, COALESCE(NULLIF(name,''), NULLIF(title,''), NULLIF(preview,''), first_user_message, id) AS display_title,
                 COALESCE(NULLIF(preview,''), first_user_message, title, '') AS preview_text,
-                cwd, COALESCE(updated_at_ms, updated_at * 1000) AS ts_ms, model
+                cwd, COALESCE(updated_at_ms, updated_at * 1000) AS ts_ms, model, rollout_path, tokens_used
          FROM threads
          WHERE archived = 0 AND source NOT LIKE '{\"subagent\":%'
          ORDER BY ts_ms DESC
@@ -102,6 +405,8 @@ pub fn list_sessions(limit: usize, include_archived: bool) -> Result<Vec<AgentSe
         let cwd: String = row.get(3)?;
         let updated_at_ms: i64 = row.get(4)?;
         let model: Option<String> = row.get(5)?;
+        let rollout_path: Option<String> = row.get(6)?;
+        let tokens_used: Option<i64> = row.get(7)?;
         let status = if running_threads.contains(&id) {
             SessionStatus::Running
         } else {
@@ -113,6 +418,9 @@ pub fn list_sessions(limit: usize, include_archived: bool) -> Result<Vec<AgentSe
         } else {
             title
         };
+        let win_hint = model.as_deref().and_then(|m| model_windows.get(m).copied());
+        let context_usage = read_rollout_context(rollout_path.as_deref(), tokens_used, win_hint);
+
         Ok(AgentSession {
             id,
             agent: AgentKind::Codex,
@@ -129,6 +437,9 @@ pub fn list_sessions(limit: usize, include_archived: bool) -> Result<Vec<AgentSe
             } else {
                 Some("codex CLI not found in PATH".into())
             },
+            context_usage,
+            source: Some("codex".into()),
+            queued_count: 0,
         })
     })?;
 
@@ -197,6 +508,9 @@ fn list_sessions_from_index(path: &Path, limit: usize) -> Result<Vec<AgentSessio
             message_count: 0,
             controllable,
             control_hint: None,
+            context_usage: None,
+            source: Some("codex".into()),
+            queued_count: 0,
         });
     }
     Ok(sessions)
@@ -220,6 +534,9 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
             message_count: 0,
             controllable: resolve_binary("codex").is_some(),
             control_hint: None,
+            context_usage: None,
+            source: Some("codex".into()),
+            queued_count: 0,
         });
 
     let history_db = home.join("thread_history_1.sqlite");
@@ -256,7 +573,11 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
     }
 
     session.message_count = entries.len();
-    Ok(SessionDetail { session, entries })
+    Ok(SessionDetail {
+        session,
+        entries,
+        queued_prompts: Vec::new(),
+    })
 }
 
 fn parse_codex_item(
@@ -455,7 +776,7 @@ pub fn spawn_run(
     model: Option<&str>,
 ) -> Result<Child> {
     let bin = resolve_binary("codex").context("codex CLI not found in PATH")?;
-    let mut cmd = Command::new(bin);
+    let mut cmd = tokio_command(&bin);
     cmd.env("PATH", augmented_path());
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -513,6 +834,8 @@ pub async fn stream_child(
         delta_text: None,
         status: Some(SessionStatus::Running),
         error: None,
+        context_usage: None,
+        queued_prompts: None,
     });
 
     // Drain stderr in background so child never blocks on pipe buffer.
@@ -531,6 +854,8 @@ pub async fn stream_child(
     });
 
     let mut cancelled = false;
+    let mut latest_context: Option<ContextUsageInfo> = None;
+
     loop {
         tokio::select! {
             _ = &mut cancel_rx => {
@@ -560,7 +885,41 @@ pub async fn stream_child(
                                     delta_text: None,
                                     status: Some(SessionStatus::Running),
                                     error: None,
+                                    context_usage: None,
+                                    queued_prompts: None,
                                 });
+                                continue;
+                            }
+
+                            if ev_type == "turn.completed"
+                                && let Some(usage) = v.get("usage")
+                            {
+                                let input = usage.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                                let cached = usage.get("cached_input_tokens").and_then(|x| x.as_u64());
+                                let output = usage.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                                if input > 0 || output > 0 {
+                                    let ctx = ContextUsageInfo {
+                                        used_tokens: input + output,
+                                        max_tokens: None,
+                                        total_tokens: Some(input + output),
+                                        cached_tokens: cached,
+                                        output_tokens: Some(output),
+                                        credits_used: None,
+                                    };
+                                    latest_context = Some(ctx.clone());
+                                    let _ = tx.send(SessionStreamEvent {
+                                        agent: AgentKind::Codex,
+                                        session_id: current_session_id.clone(),
+                                        run_id: Some(run_id.clone()),
+                                        event_type: "usage".into(),
+                                        entry: None,
+                                        delta_text: None,
+                                        status: Some(SessionStatus::Running),
+                                        error: None,
+                                        context_usage: Some(ctx),
+                                        queued_prompts: None,
+                                    });
+                                }
                                 continue;
                             }
 
@@ -587,6 +946,8 @@ pub async fn stream_child(
                                         delta_text: None,
                                         status: Some(SessionStatus::Running),
                                         error: None,
+                                        context_usage: latest_context.clone(),
+                                        queued_prompts: None,
                                     });
                                 }
                                 continue;
@@ -609,6 +970,8 @@ pub async fn stream_child(
                                     delta_text: None,
                                     status: Some(SessionStatus::Error),
                                     error: Some(msg),
+                                    context_usage: latest_context.clone(),
+                                    queued_prompts: None,
                                 });
                             }
                         } else {
@@ -621,6 +984,8 @@ pub async fn stream_child(
                                 delta_text: Some(format!("{trimmed}\n")),
                                 status: Some(SessionStatus::Running),
                                 error: None,
+                                context_usage: None,
+                                queued_prompts: None,
                             });
                         }
                     }
@@ -654,6 +1019,8 @@ pub async fn stream_child(
             delta_text: None,
             status: Some(SessionStatus::Idle),
             error: None,
+            context_usage: latest_context,
+            queued_prompts: None,
         });
     } else if status.success() {
         let _ = tx.send(SessionStreamEvent {
@@ -665,6 +1032,8 @@ pub async fn stream_child(
             delta_text: None,
             status: Some(SessionStatus::Idle),
             error: None,
+            context_usage: latest_context,
+            queued_prompts: None,
         });
     } else {
         let err_msg = if stderr_text.trim().is_empty() {
@@ -681,6 +1050,8 @@ pub async fn stream_child(
             delta_text: None,
             status: Some(SessionStatus::Error),
             error: Some(err_msg),
+            context_usage: latest_context,
+            queued_prompts: None,
         });
     }
     Ok(())

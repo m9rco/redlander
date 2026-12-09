@@ -13,15 +13,16 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use redlander_core::protocol::{
-    AgentKind, AgentRuntimeInfo, AgentSession, EntryKind, SessionDetail, SessionStatus,
-    SessionStreamEvent, TranscriptEntry,
+    AgentKind, AgentModelOption, AgentQuotaInfo, AgentRuntimeInfo, AgentSession, ContextUsageInfo,
+    EntryKind, SessionDetail, SessionStatus, SessionStreamEvent, TranscriptEntry,
 };
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     fs::File,
-    io::{BufRead, BufReader as StdBufReader},
+    io::{BufRead, BufReader as StdBufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -147,6 +148,181 @@ fn has_python_sdk() -> bool {
         .unwrap_or(false)
 }
 
+fn read_tail_str(path: &Path, max_bytes: u64) -> Option<String> {
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let start = len.saturating_sub(max_bytes);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    f.read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn read_transcript_telemetry(session_id: &str) -> (Option<String>, Option<ContextUsageInfo>) {
+    let Ok(logs_dir) = agv_home().map(|h| {
+        h.join("brain")
+            .join(session_id)
+            .join(".system_generated")
+            .join("logs")
+    }) else {
+        return (None, None);
+    };
+    let compact = logs_dir.join("transcript.jsonl");
+    let path = if compact.is_file() {
+        compact
+    } else {
+        logs_dir.join("transcript_full.jsonl")
+    };
+    let Some(tail) = read_tail_str(&path, 256 * 1024) else {
+        return (None, None);
+    };
+    for line in tail.lines().rev() {
+        if !line.contains("\"PLANNER_RESPONSE\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if v.get("type").and_then(|x| x.as_str()) != Some("PLANNER_RESPONSE") {
+            continue;
+        }
+        let model = v.get("model").and_then(|x| x.as_str()).map(str::to_owned);
+        let input = v.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+        let cached = v.get("cache_read_tokens").and_then(|x| x.as_u64());
+        let output = v.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+        let context_total = input + cached.unwrap_or(0) + output;
+        let ctx = if context_total > 0 {
+            Some(ContextUsageInfo {
+                used_tokens: context_total,
+                max_tokens: Some(1_000_000),
+                total_tokens: Some(context_total),
+                cached_tokens: cached,
+                output_tokens: Some(output),
+                credits_used: None,
+            })
+        } else {
+            None
+        };
+        if model.is_some() || ctx.is_some() {
+            return (model, ctx);
+        }
+    }
+    (None, None)
+}
+
+fn load_models() -> (Option<String>, Vec<AgentModelOption>) {
+    let mut models = vec![
+        AgentModelOption {
+            id: "pro".into(),
+            display_name: "Pro (Best Reasoning)".into(),
+            provider: Some("Antigravity".into()),
+            context_window: Some(1_000_000),
+            is_default: true,
+        },
+        AgentModelOption {
+            id: "flash".into(),
+            display_name: "Flash (Fast Balanced)".into(),
+            provider: Some("Antigravity".into()),
+            context_window: Some(1_000_000),
+            is_default: false,
+        },
+        AgentModelOption {
+            id: "flash_lite".into(),
+            display_name: "Flash Lite (Ultra Fast)".into(),
+            provider: Some("Antigravity".into()),
+            context_window: Some(1_000_000),
+            is_default: false,
+        },
+    ];
+    let mut seen: HashSet<String> = models.iter().map(|m| m.id.clone()).collect();
+
+    // Add recently observed model IDs from active transcripts (e.g. gemini-4-neon-xhigh).
+    if let Ok(home) = agv_home()
+        && let Ok(entries) = std::fs::read_dir(home.join("brain"))
+    {
+        let mut dirs: Vec<(std::time::SystemTime, String)> = Vec::new();
+        for e in entries.flatten() {
+            if e.path().is_dir()
+                && let Some(id) = e.file_name().to_str()
+            {
+                let mtime = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                dirs.push((mtime, id.to_owned()));
+            }
+        }
+        dirs.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (_, sid) in dirs.into_iter().take(6) {
+            let (m_opt, _) = read_transcript_telemetry(&sid);
+            if let Some(m) = m_opt
+                && !m.trim().is_empty()
+                && seen.insert(m.clone())
+            {
+                models.push(AgentModelOption {
+                    id: m.clone(),
+                    display_name: m,
+                    provider: Some("Antigravity".into()),
+                    context_window: Some(1_000_000),
+                    is_default: false,
+                });
+            }
+        }
+    }
+
+    (Some("pro".into()), models)
+}
+
+fn load_quota(bridge_active: bool) -> AgentQuotaInfo {
+    AgentQuotaInfo {
+        plan_label: Some("Google Antigravity".into()),
+        credits_remaining: None,
+        credits_used: None,
+        credits_unit: None,
+        primary_used_percent: None,
+        primary_window_label: None,
+        primary_resets_at_ms: None,
+        secondary_used_percent: None,
+        secondary_window_label: None,
+        secondary_resets_at_ms: None,
+        note: Some(if bridge_active {
+            "Daemon bridge active · 1M context window".into()
+        } else {
+            "Read-only transcript mode".into()
+        }),
+        updated_at_ms: Some(chrono::Utc::now().timestamp_millis()),
+    }
+}
+
+fn lookup_project_id_for_cwd(cwd: &str) -> Option<String> {
+    if cwd.trim().is_empty() {
+        return None;
+    }
+    let db = agv_home().ok()?.join("conversation_summaries.db");
+    let conn = open_ro(&db).ok()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT project_id, workspace_uris FROM conversation_summaries
+             WHERE project_id != '' ORDER BY last_modified_time DESC LIMIT 80",
+        )
+        .ok()?;
+    let target = cwd.trim_end_matches(['/', '\\']).to_lowercase();
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .ok()?;
+    for (project_id, uris) in rows.flatten() {
+        let parsed = parse_first_workspace(&uris)
+            .trim_end_matches(['/', '\\'])
+            .to_lowercase();
+        if !parsed.is_empty() && parsed == target {
+            return Some(project_id);
+        }
+    }
+    None
+}
+
 pub fn detect() -> AgentRuntimeInfo {
     #[cfg(target_os = "macos")]
     let app_installed = Path::new("/Applications/Antigravity.app").exists();
@@ -189,6 +365,9 @@ pub fn detect() -> AgentRuntimeInfo {
         None
     };
 
+    let (default_model, available_models) = load_models();
+    let quota = Some(load_quota(bridge.is_some()));
+
     AgentRuntimeInfo {
         agent: AgentKind::Agv,
         display_name: "Antigravity".into(),
@@ -204,6 +383,9 @@ pub fn detect() -> AgentRuntimeInfo {
             None
         },
         detail,
+        default_model,
+        available_models,
+        quota,
     }
 }
 
@@ -261,6 +443,8 @@ pub fn list_sessions(limit: usize) -> Result<Vec<AgentSession>> {
             title
         };
 
+        let (model, context_usage) = read_transcript_telemetry(&id);
+
         Ok(AgentSession {
             id,
             agent: AgentKind::Agv,
@@ -268,7 +452,7 @@ pub fn list_sessions(limit: usize) -> Result<Vec<AgentSession>> {
             preview: compact_title(&preview, 140),
             cwd,
             status,
-            model: None,
+            model,
             updated_at_ms,
             message_count: step_count.max(0) as usize,
             controllable: runtime.controllable,
@@ -277,6 +461,9 @@ pub fn list_sessions(limit: usize) -> Result<Vec<AgentSession>> {
             } else {
                 Some("Run deploy/antigravity/sidecar-bridge.sh from Antigravity or install agy/google-antigravity to send messages remotely.".into())
             },
+            context_usage,
+            source: Some("antigravity".into()),
+            queued_count: 0,
         })
     })?;
 
@@ -353,7 +540,20 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
             message_count: 0,
             controllable: runtime.controllable,
             control_hint: None,
+            context_usage: None,
+            source: Some("antigravity".into()),
+            queued_count: 0,
         });
+
+    if session.model.is_none() || session.context_usage.is_none() {
+        let (m, ctx) = read_transcript_telemetry(session_id);
+        if session.model.is_none() {
+            session.model = m;
+        }
+        if session.context_usage.is_none() {
+            session.context_usage = ctx;
+        }
+    }
 
     let path = transcript_path(session_id)?;
     let mut entries = Vec::new();
@@ -372,7 +572,11 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
         entries = entries.split_off(start);
     }
     session.message_count = entries.len();
-    Ok(SessionDetail { session, entries })
+    Ok(SessionDetail {
+        session,
+        entries,
+        queued_prompts: Vec::new(),
+    })
 }
 
 pub fn parse_agv_step(v: &Value) -> Vec<TranscriptEntry> {
@@ -553,6 +757,7 @@ fn clean_user_request_xml(raw: &str) -> String {
 
 /// Dispatch a new Antigravity conversation via ConversationService or agy CLI.
 pub async fn create_conversation(
+    cwd: &str,
     prompt: &str,
     model: Option<&str>,
     title: Option<&str>,
@@ -569,6 +774,9 @@ pub async fn create_conversation(
             "prompt": [{"text": prompt}],
             "tags": ["redlander"]
         });
+        if let Some(pid) = lookup_project_id_for_cwd(cwd) {
+            body["projectId"] = json!(pid);
+        }
         if let Some(m) = model
             && !m.trim().is_empty()
         {
@@ -611,6 +819,8 @@ pub async fn create_conversation(
             delta_text: None,
             status: Some(SessionStatus::Running),
             error: None,
+            context_usage: None,
+            queued_prompts: None,
         });
         return Ok(id);
     }
@@ -639,6 +849,8 @@ pub async fn create_conversation(
                         delta_text: Some(format!("{line}\n")),
                         status: Some(SessionStatus::Running),
                         error: None,
+                        context_usage: None,
+                        queued_prompts: None,
                     });
                 }
             }
@@ -652,6 +864,8 @@ pub async fn create_conversation(
                 delta_text: None,
                 status: Some(SessionStatus::Idle),
                 error: None,
+                context_usage: None,
+                queued_prompts: None,
             });
         });
         return Ok(session_id);
@@ -722,6 +936,8 @@ pub async fn send_message(
         delta_text: None,
         status: Some(SessionStatus::Running),
         error: None,
+        context_usage: None,
+        queued_prompts: None,
     });
     Ok(())
 }

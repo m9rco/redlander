@@ -34,6 +34,8 @@ final class AppStore: ObservableObject {
 
     @Published var activeSession: AgentSession?
     @Published var entries: [TranscriptEntry] = []
+    @Published var queuedPrompts: [QueuedPrompt] = []
+    @Published var selectedModelOverrides: [String: String] = [:]
     @Published var isLoadingConversation = false
     @Published var streamingBuffer: String = ""
     @Published var conversationError: String?
@@ -250,6 +252,7 @@ final class AppStore: ObservableObject {
                     if let detail = try? await client.getSession(agent: current.agent, sessionId: current.id) {
                         activeSession = detail.session
                         entries = detail.entries
+                        queuedPrompts = detail.queuedPrompts
                         conversationError = nil
                     }
                     try? await client.subscribe(agent: current.agent, sessionId: current.id)
@@ -294,6 +297,7 @@ final class AppStore: ObservableObject {
         activeSubscribedKey = nil
         activeSession = nil
         entries = []
+        queuedPrompts = []
         streamingBuffer = ""
         connectionState = .disconnected
         hostOverview = nil
@@ -314,13 +318,15 @@ final class AppStore: ObservableObject {
         defer { isLoadingSessions = false }
         do {
             async let pingTask = client.pingLatencyMs()
+            async let infoTask = client.hostInfo()
             async let listTask = client.listSessions(
                 agent: agent,
                 limit: 80,
                 maxAgeDays: effectiveMaxAgeDays
             )
-            let (latency, list) = try await (pingTask, listTask)
+            let (latency, info, list) = try await (pingTask, infoTask, listTask)
             connectionState = .connected(latencyMs: latency, route: currentRoute)
+            hostOverview = info
             sessions = list
         } catch {
             if let host = activeHost {
@@ -331,6 +337,44 @@ final class AppStore: ObservableObject {
         }
     }
 
+    // MARK: - Runtime Models & Quota Helpers
+
+    func runtimeInfo(for agent: AgentKind) -> AgentRuntimeInfo? {
+        hostOverview?.agents.first(where: { $0.agent == agent })
+    }
+
+    func availableModels(for agent: AgentKind) -> [AgentModelOption] {
+        runtimeInfo(for: agent)?.availableModels ?? []
+    }
+
+    func modelKey(for session: AgentSession) -> String {
+        "\(session.agent.rawValue):\(session.id)"
+    }
+
+    func effectiveModel(for session: AgentSession) -> String? {
+        if let override = selectedModelOverrides[modelKey(for: session)], !override.isEmpty {
+            return override
+        }
+        if let sessModel = session.model, !sessModel.isEmpty {
+            return sessModel
+        }
+        return runtimeInfo(for: session.agent)?.defaultModel
+    }
+
+    func setModelOverride(_ model: String?, for session: AgentSession) {
+        let key = modelKey(for: session)
+        if let model, !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            selectedModelOverrides[key] = model
+            if var active = activeSession, active.id == session.id, active.agent == session.agent {
+                active.model = model
+                activeSession = active
+                updateSessionInList(active)
+            }
+        } else {
+            selectedModelOverrides.removeValue(forKey: key)
+        }
+    }
+
     // MARK: - Conversation Control
 
     func openSession(_ session: AgentSession) async {
@@ -338,6 +382,7 @@ final class AppStore: ObservableObject {
 
         activeSession = session
         entries = []
+        queuedPrompts = []
         streamingBuffer = ""
         conversationError = nil
         isLoadingConversation = true
@@ -346,6 +391,7 @@ final class AppStore: ObservableObject {
             let detail = try await client.getSession(agent: session.agent, sessionId: session.id)
             activeSession = detail.session
             entries = detail.entries
+            queuedPrompts = detail.queuedPrompts
             try? await client.subscribe(agent: session.agent, sessionId: session.id)
             activeSubscribedKey = (session.agent, session.id)
             isLoadingConversation = false
@@ -359,6 +405,7 @@ final class AppStore: ObservableObject {
         await unsubscribeActive()
         activeSession = nil
         entries = []
+        queuedPrompts = []
         streamingBuffer = ""
         conversationError = nil
     }
@@ -369,45 +416,138 @@ final class AppStore: ObservableObject {
         try? await client.unsubscribe(agent: agent, sessionId: sid)
     }
 
-    func sendPrompt(_ prompt: String, model: String? = nil) async {
+    func sendPrompt(_ prompt: String, model: String? = nil, queueIfBusy: Bool = true) async {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, var session = activeSession else { return }
         conversationError = nil
 
-        // Optimistically show the user's bubble immediately for crisp mobile feel.
+        let chosenModel = model ?? selectedModelOverrides[modelKey(for: session)]
+        let willLikelyQueue = queueIfBusy && session.status == .running
         let optimisticId = "local-optimistic-\(UUID().uuidString)"
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        entries.append(
-            TranscriptEntry(
-                id: optimisticId,
-                kind: .user,
-                text: trimmed,
-                toolName: nil,
-                toolArgs: nil,
-                toolOutput: nil,
-                status: "sending",
-                timestampMs: nowMs,
-                model: nil
-            )
-        )
 
-        session.status = .running
-        activeSession = session
-        updateSessionInList(session)
+        if !willLikelyQueue {
+            entries.append(
+                TranscriptEntry(
+                    id: optimisticId,
+                    kind: .user,
+                    text: trimmed,
+                    toolName: nil,
+                    toolArgs: nil,
+                    toolOutput: nil,
+                    status: "sending",
+                    timestampMs: nowMs,
+                    model: chosenModel
+                )
+            )
+            session.status = .running
+            activeSession = session
+            updateSessionInList(session)
+        }
 
         do {
-            _ = try await client.sendMessage(
+            let res = try await client.sendMessage(
                 agent: session.agent,
                 sessionId: session.id,
                 prompt: trimmed,
                 cwd: session.cwd,
-                model: model
+                model: chosenModel,
+                queueIfBusy: queueIfBusy
             )
+            if res.queued {
+                entries.removeAll { $0.id == optimisticId }
+                if let qid = res.queueId, !queuedPrompts.contains(where: { $0.id == qid }) {
+                    queuedPrompts.append(
+                        QueuedPrompt(
+                            id: qid,
+                            prompt: trimmed,
+                            model: chosenModel,
+                            createdAtMs: nowMs
+                        )
+                    )
+                }
+                session.queuedCount = max(res.queueLength, queuedPrompts.count)
+                activeSession = session
+                updateSessionInList(session)
+                Haptics.impact(.light)
+            } else if willLikelyQueue {
+                // Server finished the prior turn right before our call and dispatched immediately.
+                entries.append(
+                    TranscriptEntry(
+                        id: optimisticId,
+                        kind: .user,
+                        text: trimmed,
+                        toolName: nil,
+                        toolArgs: nil,
+                        toolOutput: nil,
+                        status: "sent",
+                        timestampMs: nowMs,
+                        model: chosenModel
+                    )
+                )
+                session.status = .running
+                activeSession = session
+                updateSessionInList(session)
+            }
         } catch {
             entries.removeAll { $0.id == optimisticId }
-            session.status = .error
+            if !willLikelyQueue {
+                session.status = .error
+                activeSession = session
+                updateSessionInList(session)
+            }
+            conversationError = error.localizedDescription
+        }
+    }
+
+    func removeQueuedPrompt(_ item: QueuedPrompt) async {
+        guard var session = activeSession else { return }
+        queuedPrompts.removeAll { $0.id == item.id }
+        session.queuedCount = queuedPrompts.count
+        activeSession = session
+        updateSessionInList(session)
+        do {
+            let updated = try await client.removeQueuedPrompt(
+                agent: session.agent,
+                sessionId: session.id,
+                queueId: item.id
+            )
+            queuedPrompts = updated
+            session.queuedCount = updated.count
             activeSession = session
             updateSessionInList(session)
+        } catch {
+            conversationError = error.localizedDescription
+        }
+    }
+
+    func clearQueuedPrompts() async {
+        guard var session = activeSession else { return }
+        queuedPrompts = []
+        session.queuedCount = 0
+        activeSession = session
+        updateSessionInList(session)
+        do {
+            try await client.clearQueue(agent: session.agent, sessionId: session.id)
+        } catch {
+            conversationError = error.localizedDescription
+        }
+    }
+
+    func sendQueuedPromptNow(_ item: QueuedPrompt) async {
+        guard var session = activeSession else { return }
+        queuedPrompts.removeAll { $0.id == item.id }
+        session.queuedCount = queuedPrompts.count
+        activeSession = session
+        updateSessionInList(session)
+        do {
+            _ = try await client.sendQueuedNow(
+                agent: session.agent,
+                sessionId: session.id,
+                queueId: item.id
+            )
+            Haptics.impact(.medium)
+        } catch {
             conversationError = error.localizedDescription
         }
     }
@@ -435,6 +575,10 @@ final class AppStore: ObservableObject {
         )
         sessions.insert(placeholder, at: 0)
         activeSession = placeholder
+        queuedPrompts = []
+        if let model, !model.isEmpty {
+            selectedModelOverrides[modelKey(for: placeholder)] = model
+        }
         entries = [
             TranscriptEntry(
                 id: "local-optimistic-\(res.runId)",
@@ -494,6 +638,12 @@ final class AppStore: ObservableObject {
         if let status = event.status {
             if var sess = sessions.first(where: { $0.id == event.sessionId && $0.agent == event.agent }) {
                 sess.status = status
+                if let ctx = event.contextUsage {
+                    sess.contextUsage = ctx
+                }
+                if let qp = event.queuedPrompts {
+                    sess.queuedCount = qp.count
+                }
                 sess.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
                 updateSessionInList(sess)
             }
@@ -503,6 +653,20 @@ final class AppStore: ObservableObject {
               current.agent == event.agent,
               current.id == event.sessionId
         else {
+            return
+        }
+
+        if let ctx = event.contextUsage {
+            current.contextUsage = ctx
+            activeSession = current
+            updateSessionInList(current)
+        }
+
+        if event.eventType == "queue.updated", let qp = event.queuedPrompts {
+            queuedPrompts = qp
+            current.queuedCount = qp.count
+            activeSession = current
+            updateSessionInList(current)
             return
         }
 

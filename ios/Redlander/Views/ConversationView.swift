@@ -9,25 +9,28 @@ struct ConversationView: View {
     @State private var showJumpToBottom = false
     @State private var showAllToolDetails = false
     @State private var didInitialScroll = false
+    @State private var showInspectorSheet = false
+    @State private var showNewSessionSheet = false
+    @State private var newSessionAgent: AgentKind? = nil
+    @State private var newSessionCwd: String? = nil
+    @State private var pushedNewSession: AgentSession? = nil
     @FocusState private var composerFocused: Bool
 
     private var session: AgentSession {
         store.activeSession ?? initialSession
     }
 
-    private struct QuickChip: Identifiable {
-        let id = UUID()
-        let title: String
-        let icon: String
-        let prompt: String
+    private var activeModel: String? {
+        store.effectiveModel(for: session)
     }
 
-    private let quickChips: [QuickChip] = [
-        QuickChip(title: "Continue", icon: "play.fill", prompt: "Continue"),
-        QuickChip(title: "Summarize", icon: "text.justify.left", prompt: "Summarize current progress"),
-        QuickChip(title: "Run Tests", icon: "checkmark.seal.fill", prompt: "Run tests and verify"),
-        QuickChip(title: "Next Steps", icon: "list.bullet.clipboard", prompt: "Stop and explain next steps"),
-    ]
+    private var availableModels: [AgentModelOption] {
+        store.availableModels(for: session.agent)
+    }
+
+    private var runtimeQuota: AgentQuotaInfo? {
+        store.runtimeInfo(for: session.agent)?.quota
+    }
 
     private enum DisplayItem: Identifiable {
         case single(TranscriptEntry)
@@ -71,33 +74,10 @@ struct ConversationView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            agentHeaderStrip
+            agentTelemetryHeader
 
             if !store.connectionState.isConnected {
-                HStack(spacing: 8) {
-                    if case .connecting = store.connectionState {
-                        ProgressView().scaleEffect(0.75)
-                        Text("Reconnecting E2E tunnel…")
-                            .font(.caption.weight(.medium))
-                    } else {
-                        Image(systemName: "wifi.exclamationmark")
-                            .foregroundStyle(.orange)
-                        Text("Connection dropped")
-                            .font(.caption.weight(.medium))
-                        Spacer()
-                        Button("Reconnect") {
-                            Haptics.impact(.medium)
-                            Task { await store.reconnectIfNeeded() }
-                        }
-                        .font(.caption.weight(.semibold))
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.mini)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.orange.opacity(0.12))
+                reconnectBanner
             }
 
             if let hint = session.controlHint, !session.controllable {
@@ -114,128 +94,36 @@ struct ConversationView: View {
                 .background(Color.blue.opacity(0.08))
             }
 
-            ZStack(alignment: .bottomTrailing) {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 12) {
-                            if store.isLoadingConversation && store.entries.isEmpty {
-                                VStack(spacing: 12) {
-                                    ProgressView()
-                                    Text("Decrypting & loading transcript…")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.top, 56)
-                            } else if store.entries.isEmpty {
-                                emptyTranscriptView
-                            } else {
-                                ForEach(displayItems) { item in
-                                    switch item {
-                                    case let .single(entry):
-                                        EntryBubbleView(entry: entry, agent: session.agent)
-                                            .id(entry.id)
-                                    case let .toolGroup(gid, items):
-                                        ToolStepGroupView(entries: items, agent: session.agent)
-                                            .id(gid)
-                                    }
-                                }
-                            }
+            transcriptScrollArea
 
-                            if !store.streamingBuffer.isEmpty {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    HStack(spacing: 6) {
-                                        Image(systemName: session.agent.iconName)
-                                            .font(.caption2)
-                                            .foregroundStyle(session.agent.tint)
-                                        Text("\(session.agent.displayName) · Streaming")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    RichMessageView(text: store.streamingBuffer)
-                                }
-                                .padding(14)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
-                                .id("streaming-tail")
-                            } else if session.status == .running {
-                                TypingIndicatorView(
-                                    tint: session.agent.tint,
-                                    label: "\(session.agent.displayName) is working…"
-                                )
-                                .id("typing-tail")
-                            }
-
-                            if let err = store.conversationError {
-                                HStack(alignment: .top, spacing: 8) {
-                                    Image(systemName: "exclamationmark.triangle.fill")
-                                        .foregroundStyle(.red)
-                                    Text(err)
-                                        .font(.caption)
-                                        .foregroundStyle(.red)
-                                        .textSelection(.enabled)
-                                }
-                                .padding(12)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
-                                .id("error-tail")
-                            }
-
-                            Color.clear
-                                .frame(height: 10)
-                                .id("bottom-anchor")
-                                .onAppear { showJumpToBottom = false }
-                                .onDisappear { showJumpToBottom = true }
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 12)
-                    }
-                    .refreshable {
+            if !store.queuedPrompts.isEmpty {
+                MessageQueueDrawer(
+                    items: store.queuedPrompts,
+                    isAgentRunning: session.status == .running,
+                    tint: session.agent.tint,
+                    onSendNow: { item in
+                        Task { await store.sendQueuedPromptNow(item) }
+                    },
+                    onRemove: { item in
                         Haptics.impact(.light)
-                        await store.openSession(session)
+                        Task { await store.removeQueuedPrompt(item) }
+                    },
+                    onClearAll: {
+                        Haptics.notify(.warning)
+                        Task { await store.clearQueuedPrompts() }
                     }
-                    .scrollDismissesKeyboard(.interactively)
-                    .onChange(of: store.entries.count) { _, newCount in
-                        guard newCount > 0 else { return }
-                        if !didInitialScroll {
-                            didInitialScroll = true
-                            proxy.scrollTo("bottom-anchor", anchor: .bottom)
-                        } else {
-                            withAnimation(.easeOut(duration: 0.22)) {
-                                proxy.scrollTo("bottom-anchor", anchor: .bottom)
-                            }
-                        }
-                    }
-                    .onChange(of: store.streamingBuffer) { _, _ in
-                        proxy.scrollTo("bottom-anchor", anchor: .bottom)
-                    }
-                    .overlay(alignment: .bottomTrailing) {
-                        if showJumpToBottom && !store.entries.isEmpty {
-                            Button {
-                                Haptics.impact(.light)
-                                withAnimation(.spring(duration: 0.25)) {
-                                    proxy.scrollTo("bottom-anchor", anchor: .bottom)
-                                }
-                            } label: {
-                                Image(systemName: "arrow.down.circle.fill")
-                                    .font(.title2)
-                                    .symbolRenderingMode(.palette)
-                                    .foregroundStyle(.white, session.agent.tint)
-                                    .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
-                            }
-                            .padding(.trailing, 14)
-                            .padding(.bottom, 12)
-                            .transition(.scale.combined(with: .opacity))
-                        }
-                    }
-                }
+                )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
             Divider()
-            composerBar
+            agentComposerDock
         }
         .navigationTitle(session.title.isEmpty ? session.agent.displayName : session.title)
         .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(item: $pushedNewSession) { created in
+            ConversationView(initialSession: created, skipInitialFetch: true)
+        }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
@@ -248,12 +136,20 @@ struct ConversationView: View {
                 }
                 .accessibilityLabel(showAllToolDetails ? "Compact Tool Steps" : "Expand All Tool Steps")
 
+                Button {
+                    Haptics.impact(.light)
+                    showInspectorSheet = true
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                }
+                .accessibilityLabel("Context, Model & Quota Inspector")
+
                 if session.status == .running {
                     Button(role: .destructive) {
                         Haptics.notify(.warning)
                         Task { await store.cancelActiveRun() }
                     } label: {
-                        Label("Stop", systemImage: "stop.circle.fill")
+                        Image(systemName: "stop.circle.fill")
                             .foregroundStyle(.red)
                     }
                 } else {
@@ -264,6 +160,28 @@ struct ConversationView: View {
                         Image(systemName: "arrow.clockwise")
                     }
                 }
+            }
+        }
+        .sheet(isPresented: $showInspectorSheet) {
+            AgentInspectorSheet(
+                agent: session.agent,
+                session: session,
+                onCompactContext: {
+                    Task { await store.sendPrompt("/compact") }
+                },
+                onStartNewSession: { agent, cwd in
+                    newSessionAgent = agent
+                    newSessionCwd = cwd
+                    showNewSessionSheet = true
+                }
+            )
+        }
+        .sheet(isPresented: $showNewSessionSheet) {
+            NewSessionSheet(
+                initialAgent: newSessionAgent ?? session.agent,
+                initialCwd: newSessionCwd ?? session.cwd
+            ) { created in
+                pushedNewSession = created
             }
         }
         .task {
@@ -277,9 +195,11 @@ struct ConversationView: View {
         }
     }
 
-    private var agentHeaderStrip: some View {
+    // MARK: - Top Telemetry Strip (Agent + Workspace + Context Gauge + Route)
+
+    private var agentTelemetryHeader: some View {
         HStack(spacing: 8) {
-            Label(session.agent.displayName, systemImage: session.agent.iconName)
+            Label(session.agent.shortBadge, systemImage: session.agent.iconName)
                 .font(.caption2.weight(.semibold))
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
@@ -291,22 +211,34 @@ struct ConversationView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
 
-            Spacer()
+            Spacer(minLength: 4)
+
+            // Interactive Context Length Pill
+            if let ctx = session.contextUsage, ctx.usedTokens > 0 {
+                Button {
+                    Haptics.impact(.light)
+                    showInspectorSheet = true
+                } label: {
+                    HStack(spacing: 4) {
+                        ContextRingIcon(fraction: ctx.usageFraction ?? 0.1, color: ctx.meterColor)
+                        Text(ctx.percentInt.map { "\(TokenFormatter.compact(ctx.usedTokens)) · \($0)%" } ?? TokenFormatter.compact(ctx.usedTokens))
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(ctx.meterColor)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3.5)
+                    .background(ctx.meterColor.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
 
             if case let .connected(ms, route) = store.connectionState {
                 HStack(spacing: 3) {
                     Image(systemName: route.isLAN ? "bolt.fill" : "cloud.fill")
                         .font(.system(size: 9))
                         .foregroundStyle(route.isLAN ? .green : .blue)
-                    Text("\(route.label) · \(ms)ms")
+                    Text("\(ms)ms")
                         .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-            } else {
-                HStack(spacing: 4) {
-                    Circle().fill(statusColor).frame(width: 7, height: 7)
-                    Text(session.status.label)
-                        .font(.caption2.weight(.medium))
                         .foregroundStyle(.secondary)
                 }
             }
@@ -319,12 +251,151 @@ struct ConversationView: View {
         }
     }
 
-    private var statusColor: Color {
-        switch session.status {
-        case .running: return .orange
-        case .idle: return .green
-        case .waitingInput: return .blue
-        case .error: return .red
+    private var reconnectBanner: some View {
+        HStack(spacing: 8) {
+            if case .connecting = store.connectionState {
+                ProgressView().scaleEffect(0.75)
+                Text("Reconnecting E2E tunnel…")
+                    .font(.caption.weight(.medium))
+            } else {
+                Image(systemName: "wifi.exclamationmark")
+                    .foregroundStyle(.orange)
+                Text("Connection dropped")
+                    .font(.caption.weight(.medium))
+                Spacer()
+                Button("Reconnect") {
+                    Haptics.impact(.medium)
+                    Task { await store.reconnectIfNeeded() }
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.12))
+    }
+
+    // MARK: - Transcript Scroll Area
+
+    private var transcriptScrollArea: some View {
+        ZStack(alignment: .bottomTrailing) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        if store.isLoadingConversation && store.entries.isEmpty {
+                            VStack(spacing: 12) {
+                                ProgressView()
+                                Text("Decrypting & loading transcript…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 56)
+                        } else if store.entries.isEmpty {
+                            emptyTranscriptView
+                        } else {
+                            ForEach(displayItems) { item in
+                                switch item {
+                                case let .single(entry):
+                                    EntryBubbleView(entry: entry, agent: session.agent)
+                                        .id(entry.id)
+                                case let .toolGroup(gid, items):
+                                    ToolStepGroupView(entries: items, agent: session.agent)
+                                        .id(gid)
+                                }
+                            }
+                        }
+
+                        if !store.streamingBuffer.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: session.agent.iconName)
+                                        .font(.caption2)
+                                        .foregroundStyle(session.agent.tint)
+                                    Text("\(session.agent.displayName) · Streaming")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                }
+                                RichMessageView(text: store.streamingBuffer)
+                            }
+                            .padding(14)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
+                            .id("streaming-tail")
+                        } else if session.status == .running {
+                            TypingIndicatorView(
+                                tint: session.agent.tint,
+                                label: "\(session.agent.displayName) is working… (type below to queue)"
+                            )
+                            .id("typing-tail")
+                        }
+
+                        if let err = store.conversationError {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.red)
+                                Text(err)
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                                    .textSelection(.enabled)
+                            }
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+                            .id("error-tail")
+                        }
+
+                        Color.clear
+                            .frame(height: 10)
+                            .id("bottom-anchor")
+                            .onAppear { showJumpToBottom = false }
+                            .onDisappear { showJumpToBottom = true }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 12)
+                }
+                .refreshable {
+                    Haptics.impact(.light)
+                    await store.openSession(session)
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .onChange(of: store.entries.count) { _, newCount in
+                    guard newCount > 0 else { return }
+                    if !didInitialScroll {
+                        didInitialScroll = true
+                        proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                    } else {
+                        withAnimation(.easeOut(duration: 0.22)) {
+                            proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                        }
+                    }
+                }
+                .onChange(of: store.streamingBuffer) { _, _ in
+                    proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if showJumpToBottom && !store.entries.isEmpty {
+                        Button {
+                            Haptics.impact(.light)
+                            withAnimation(.spring(duration: 0.25)) {
+                                proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                            }
+                        } label: {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.title2)
+                                .symbolRenderingMode(.palette)
+                                .foregroundStyle(.white, session.agent.tint)
+                                .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+                        }
+                        .padding(.trailing, 14)
+                        .padding(.bottom, 12)
+                        .transition(.scale.combined(with: .opacity))
+                    }
+                }
+            }
         }
     }
 
@@ -337,7 +408,7 @@ struct ConversationView: View {
                 .background(session.agent.tint.opacity(0.12), in: Circle())
             Text("Ready to control \(session.agent.displayName)")
                 .font(.subheadline.weight(.semibold))
-            Text("Send a prompt below or tap a quick action chip to continue this session.")
+            Text("Switch models, inspect context & quota, or send a prompt from the Agent Control Dock below.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -347,75 +418,331 @@ struct ConversationView: View {
         .padding(.top, 48)
     }
 
-    private var composerBar: some View {
-        VStack(spacing: 8) {
+    // MARK: - Refactored Agent Composer Dock (Model Switcher + Quota + Actions + Queueable Input)
+
+    private var agentComposerDock: some View {
+        let trimmedDraft = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isRunning = session.status == .running
+
+        return VStack(spacing: 8) {
+            // Agent Control HUD Bar
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(quickChips) { chip in
+                HStack(spacing: 7) {
+                    // 1. Live Model Switcher Menu
+                    Menu {
+                        if availableModels.isEmpty {
+                            Text("Default model active")
+                        } else {
+                            ForEach(availableModels) { m in
+                                Button {
+                                    Haptics.selection()
+                                    store.setModelOverride(m.id, for: session)
+                                } label: {
+                                    let ctxLabel = m.shortContextBadge.map { " (\($0))" } ?? ""
+                                    if activeModel == m.id {
+                                        Label("\(m.displayName)\(ctxLabel)", systemImage: "checkmark")
+                                    } else {
+                                        Text("\(m.displayName)\(ctxLabel)")
+                                    }
+                                }
+                            }
+                        }
+                        Divider()
                         Button {
-                            Haptics.selection()
-                            draft = chip.prompt
+                            showInspectorSheet = true
                         } label: {
-                            Label(chip.title, systemImage: chip.icon)
-                                .font(.caption.weight(.medium))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(Color(.tertiarySystemFill), in: Capsule())
+                            Label("Models & Quota Details…", systemImage: "slider.horizontal.3")
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "cpu")
+                                .font(.caption2)
+                            Text(activeModel ?? "Default")
+                                .font(.caption.weight(.semibold).monospaced())
+                                .lineLimit(1)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5.5)
+                        .background(session.agent.tint.opacity(0.13), in: Capsule())
+                        .foregroundStyle(session.agent.tint)
+                    }
+
+                    // 2. Credits / Quota Pill
+                    if let quota = runtimeQuota, let badge = quota.compactBadgeText {
+                        Button {
+                            Haptics.impact(.light)
+                            showInspectorSheet = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: quota.creditsRemaining != nil ? "creditcard.fill" : "gauge.medium")
+                                    .font(.caption2)
+                                Text(badge)
+                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5.5)
+                            .background(Color(.tertiarySystemFill), in: Capsule())
+                            .foregroundStyle(.primary)
                         }
                         .buttonStyle(.plain)
                     }
+
+                    // 3. Quick Agent Commands Menu
+                    Menu {
+                        Button {
+                            Haptics.selection()
+                            draft = "Continue"
+                        } label: {
+                            Label("Continue", systemImage: "play.fill")
+                        }
+                        Button {
+                            Haptics.selection()
+                            draft = "/compact"
+                        } label: {
+                            Label("Compact Context (/compact)", systemImage: "arrow.down.right.and.arrow.up.left")
+                        }
+                        Button {
+                            Haptics.selection()
+                            draft = "Summarize current progress and next steps"
+                        } label: {
+                            Label("Summarize Progress", systemImage: "text.justify.left")
+                        }
+                        Button {
+                            Haptics.selection()
+                            draft = "Run tests and verify all checks pass"
+                        } label: {
+                            Label("Run Tests & Verify", systemImage: "checkmark.seal.fill")
+                        }
+                        Divider()
+                        Button {
+                            Haptics.impact(.light)
+                            newSessionAgent = session.agent
+                            newSessionCwd = session.cwd
+                            showNewSessionSheet = true
+                        } label: {
+                            Label("New Session in Workspace", systemImage: "plus.bubble.fill")
+                        }
+                    } label: {
+                        Label("Actions", systemImage: "bolt.circle.fill")
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5.5)
+                            .background(Color(.tertiarySystemFill), in: Capsule())
+                            .foregroundStyle(.primary)
+                    }
+
+                    // 4. Quick New Session Button
+                    Button {
+                        Haptics.impact(.light)
+                        newSessionAgent = session.agent
+                        newSessionCwd = session.cwd
+                        showNewSessionSheet = true
+                    } label: {
+                        Label("New", systemImage: "plus.bubble")
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5.5)
+                            .background(Color(.tertiarySystemFill), in: Capsule())
+                            .foregroundStyle(.primary)
+                    }
+                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 12)
             }
 
+            // Input Field + Send / Queue / Stop Controls
             HStack(alignment: .bottom, spacing: 8) {
-                TextField("Message \(session.agent.displayName)…", text: $draft, axis: .vertical)
-                    .lineLimit(1...6)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 20)
-                            .stroke(Color.primary.opacity(0.08), lineWidth: 1)
-                    )
-                    .focused($composerFocused)
+                TextField(
+                    isRunning ? "Queue next instruction for \(session.agent.shortBadge)…" : "Message \(session.agent.displayName)…",
+                    text: $draft,
+                    axis: .vertical
+                )
+                .lineLimit(1...6)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20)
+                        .stroke(
+                            isRunning && !trimmedDraft.isEmpty
+                                ? Color.blue.opacity(0.45)
+                                : Color.primary.opacity(0.08),
+                            lineWidth: 1
+                        )
+                )
+                .focused($composerFocused)
 
-                if session.status == .running {
+                if isRunning {
+                    // Always allow stopping active run
                     Button {
                         Haptics.notify(.warning)
                         Task { await store.cancelActiveRun() }
                     } label: {
                         Image(systemName: "stop.fill")
-                            .font(.body.weight(.semibold))
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white)
-                            .frame(width: 38, height: 38)
+                            .frame(width: 36, height: 36)
                             .background(.red, in: Circle())
                     }
+                    .accessibilityLabel("Stop Run")
+
+                    // When user types while running, offer 1-tap Enqueue!
+                    if !trimmedDraft.isEmpty {
+                        Button {
+                            Haptics.impact(.medium)
+                            let text = draft
+                            draft = ""
+                            composerFocused = false
+                            Task { await store.sendPrompt(text, queueIfBusy: true) }
+                        } label: {
+                            Image(systemName: "text.badge.plus")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 38, height: 38)
+                                .background(Color.blue.gradient, in: Circle())
+                        }
+                        .accessibilityLabel("Add to Queue")
+                        .transition(.scale.combined(with: .opacity))
+                    }
                 } else {
-                    let isEmpty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     Button {
                         Haptics.impact(.medium)
                         let text = draft
                         draft = ""
                         composerFocused = false
-                        Task { await store.sendPrompt(text) }
+                        Task { await store.sendPrompt(text, queueIfBusy: true) }
                     } label: {
                         Image(systemName: "arrow.up")
                             .font(.body.weight(.bold))
                             .foregroundStyle(.white)
                             .frame(width: 38, height: 38)
                             .background(
-                                isEmpty ? Color.gray.opacity(0.35) : session.agent.tint,
+                                trimmedDraft.isEmpty ? Color.gray.opacity(0.35) : session.agent.tint,
                                 in: Circle()
                             )
                     }
-                    .disabled(isEmpty)
+                    .disabled(trimmedDraft.isEmpty)
                 }
             }
+            .animation(.spring(duration: 0.2), value: trimmedDraft.isEmpty)
             .padding(.horizontal, 12)
         }
         .padding(.vertical, 8)
         .background(.bar)
+    }
+}
+
+// MARK: - Context Ring Micro-Indicator
+
+private struct ContextRingIcon: View {
+    let fraction: Double
+    let color: Color
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .stroke(color.opacity(0.25), lineWidth: 2)
+            Circle()
+                .trim(from: 0, to: min(1.0, max(0.05, fraction)))
+                .stroke(color, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+        }
+        .frame(width: 11, height: 11)
+    }
+}
+
+// MARK: - Message Queue Drawer
+
+private struct MessageQueueDrawer: View {
+    let items: [QueuedPrompt]
+    let isAgentRunning: Bool
+    let tint: Color
+    let onSendNow: (QueuedPrompt) -> Void
+    let onRemove: (QueuedPrompt) -> Void
+    let onClearAll: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.blue)
+                Text("Message Queue (\(items.count))")
+                    .font(.caption.weight(.bold))
+                Text(isAgentRunning ? "· Auto-sends when turn finishes" : "· Ready to send")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                Button("Clear", role: .destructive, action: onClearAll)
+                    .font(.caption2.weight(.semibold))
+            }
+            .padding(.horizontal, 12)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                        HStack(spacing: 8) {
+                            Text("#\(idx + 1)")
+                                .font(.caption2.weight(.bold).monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.blue, in: Capsule())
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.prompt)
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
+                                    .frame(maxWidth: 190, alignment: .leading)
+                                if let m = item.model, !m.isEmpty {
+                                    Text(m)
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+
+                            if !isAgentRunning {
+                                Button {
+                                    onSendNow(item)
+                                } label: {
+                                    Image(systemName: "paperplane.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(tint)
+                                }
+                                .buttonStyle(.plain)
+                            }
+
+                            Button {
+                                onRemove(item)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12)
+                                .stroke(Color.blue.opacity(0.22), lineWidth: 1)
+                        )
+                    }
+                }
+                .padding(.horizontal, 12)
+            }
+        }
+        .padding(.vertical, 8)
+        .background(Color.blue.opacity(0.06))
+        .overlay(alignment: .top) {
+            Divider()
+        }
     }
 }
 
@@ -506,6 +833,11 @@ private struct EntryBubbleView: View {
                         .background(agent.tint.gradient, in: RoundedRectangle(cornerRadius: 18))
 
                     HStack(spacing: 4) {
+                        if let m = entry.model, !m.isEmpty {
+                            Text(m)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.tertiary)
+                        }
                         if entry.status == "sending" {
                             ProgressView().scaleEffect(0.55)
                             Text("Sending…")

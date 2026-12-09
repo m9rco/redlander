@@ -7,14 +7,14 @@ pub mod codex;
 use crate::config::{current_user, default_host_name, home_dir};
 use anyhow::{Result, bail};
 use redlander_core::protocol::{
-    AgentKind, AgentRuntimeInfo, AgentSession, EntryKind, HostOverview, SessionCreateParams,
-    SessionDetail, SessionRunResult, SessionSendParams, SessionStatus, SessionStreamEvent,
-    TranscriptEntry,
+    AgentKind, AgentRuntimeInfo, AgentSession, EntryKind, HostOverview, QueuedPrompt,
+    SessionCreateParams, SessionDetail, SessionRunResult, SessionSendParams, SessionStatus,
+    SessionStreamEvent, TranscriptEntry,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::sync::{Mutex, broadcast, oneshot};
 
@@ -24,6 +24,8 @@ pub struct AgentManager {
     lan_endpoints: Vec<String>,
     events_tx: broadcast::Sender<SessionStreamEvent>,
     active_runs: Mutex<HashMap<(AgentKind, String), oneshot::Sender<()>>>,
+    prompt_queues: Mutex<HashMap<(AgentKind, String), VecDeque<QueuedPrompt>>>,
+    agv_drainers: Mutex<HashSet<String>>,
 }
 
 impl AgentManager {
@@ -39,6 +41,8 @@ impl AgentManager {
             lan_endpoints,
             events_tx,
             active_runs: Mutex::new(HashMap::new()),
+            prompt_queues: Mutex::new(HashMap::new()),
+            agv_drainers: Mutex::new(HashSet::new()),
         })
     }
 
@@ -72,6 +76,13 @@ impl AgentManager {
         let limit = limit.clamp(1, 200);
         let running_keys: HashSet<(AgentKind, String)> =
             self.active_runs.lock().await.keys().cloned().collect();
+        let queue_counts: HashMap<(AgentKind, String), usize> = {
+            let qs = self.prompt_queues.lock().await;
+            qs.iter()
+                .filter(|(_, q)| !q.is_empty())
+                .map(|(k, q)| (k.clone(), q.len()))
+                .collect()
+        };
 
         let mut all = tokio::task::spawn_blocking(move || {
             let mut out = Vec::new();
@@ -95,15 +106,21 @@ impl AgentManager {
         .await?;
 
         for sess in &mut all {
-            if running_keys.contains(&(sess.agent, sess.id.clone())) {
+            let key = (sess.agent, sess.id.clone());
+            if running_keys.contains(&key) {
                 sess.status = SessionStatus::Running;
             }
+            sess.queued_count = queue_counts.get(&key).copied().unwrap_or(0);
         }
         if let Some(days) = max_age_days
             && days > 0
         {
             let cutoff_ms = chrono::Utc::now().timestamp_millis() - (days as i64) * 86_400_000;
-            all.retain(|s| s.status == SessionStatus::Running || s.updated_at_ms >= cutoff_ms);
+            all.retain(|s| {
+                s.status == SessionStatus::Running
+                    || s.queued_count > 0
+                    || s.updated_at_ms >= cutoff_ms
+            });
         }
         all.sort_by_key(|a| std::cmp::Reverse(a.updated_at_ms));
         all.truncate(limit);
@@ -123,6 +140,13 @@ impl AgentManager {
             .lock()
             .await
             .contains_key(&(agent, sid.clone()));
+        let queued: Vec<QueuedPrompt> = self
+            .prompt_queues
+            .lock()
+            .await
+            .get(&(agent, sid.clone()))
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default();
 
         let mut detail = tokio::task::spawn_blocking(move || match agent {
             AgentKind::Codex => codex::get_session(&sid, limit),
@@ -134,6 +158,8 @@ impl AgentManager {
         if is_running {
             detail.session.status = SessionStatus::Running;
         }
+        detail.session.queued_count = queued.len();
+        detail.queued_prompts = queued;
         Ok(detail)
     }
 
@@ -158,6 +184,200 @@ impl AgentManager {
             out.push(home.display().to_string());
         }
         Ok(out)
+    }
+
+    async fn broadcast_queue(&self, agent: AgentKind, session_id: &str) {
+        let items: Vec<QueuedPrompt> = self
+            .prompt_queues
+            .lock()
+            .await
+            .get(&(agent, session_id.to_owned()))
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default();
+        let _ = self.events_tx.send(SessionStreamEvent {
+            agent,
+            session_id: session_id.to_owned(),
+            run_id: None,
+            event_type: "queue.updated".into(),
+            entry: None,
+            delta_text: None,
+            status: None,
+            error: None,
+            context_usage: None,
+            queued_prompts: Some(items),
+        });
+    }
+
+    async fn is_session_busy(&self, agent: AgentKind, session_id: &str) -> bool {
+        if self
+            .active_runs
+            .lock()
+            .await
+            .contains_key(&(agent, session_id.to_owned()))
+        {
+            return true;
+        }
+        if agent == AgentKind::Agv
+            && let Ok(detail) = self.get_session(agent, session_id, 1).await
+        {
+            return detail.session.status == SessionStatus::Running;
+        }
+        false
+    }
+
+    pub async fn remove_queued_prompt(
+        &self,
+        agent: AgentKind,
+        session_id: &str,
+        queue_id: &str,
+    ) -> Vec<QueuedPrompt> {
+        let items = {
+            let mut qs = self.prompt_queues.lock().await;
+            if let Some(q) = qs.get_mut(&(agent, session_id.to_owned())) {
+                q.retain(|p| p.id != queue_id);
+                let vec: Vec<QueuedPrompt> = q.iter().cloned().collect();
+                if q.is_empty() {
+                    qs.remove(&(agent, session_id.to_owned()));
+                }
+                vec
+            } else {
+                Vec::new()
+            }
+        };
+        self.broadcast_queue(agent, session_id).await;
+        items
+    }
+
+    pub async fn clear_queue(&self, agent: AgentKind, session_id: &str) {
+        self.prompt_queues
+            .lock()
+            .await
+            .remove(&(agent, session_id.to_owned()));
+        self.broadcast_queue(agent, session_id).await;
+    }
+
+    pub async fn send_queued_now(
+        self: &Arc<Self>,
+        agent: AgentKind,
+        session_id: &str,
+        queue_id: &str,
+    ) -> Result<SessionRunResult> {
+        let popped = {
+            let mut qs = self.prompt_queues.lock().await;
+            let mut found = None;
+            if let Some(q) = qs.get_mut(&(agent, session_id.to_owned()))
+                && let Some(pos) = q.iter().position(|p| p.id == queue_id)
+            {
+                found = q.remove(pos);
+                if q.is_empty() {
+                    qs.remove(&(agent, session_id.to_owned()));
+                }
+            }
+            found
+        };
+        let Some(item) = popped else {
+            bail!("queued message '{queue_id}' not found");
+        };
+        self.broadcast_queue(agent, session_id).await;
+        self.dispatch_send_now(SessionSendParams {
+            agent,
+            session_id: session_id.to_owned(),
+            prompt: item.prompt,
+            cwd: None,
+            model: item.model,
+            queue_if_busy: false,
+        })
+        .await
+    }
+
+    fn spawn_agv_queue_drainer(self: &Arc<Self>, session_id: String) {
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            {
+                let mut drainers = mgr.agv_drainers.lock().await;
+                if !drainers.insert(session_id.clone()) {
+                    return;
+                }
+            }
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                ticker.tick().await;
+                let has_items = mgr
+                    .prompt_queues
+                    .lock()
+                    .await
+                    .get(&(AgentKind::Agv, session_id.clone()))
+                    .is_some_and(|q| !q.is_empty());
+                if !has_items {
+                    break;
+                }
+                let is_running = mgr
+                    .get_session(AgentKind::Agv, &session_id, 1)
+                    .await
+                    .map(|d| d.session.status == SessionStatus::Running)
+                    .unwrap_or(false);
+                if !is_running {
+                    let next = {
+                        let mut qs = mgr.prompt_queues.lock().await;
+                        let item = qs
+                            .get_mut(&(AgentKind::Agv, session_id.clone()))
+                            .and_then(|q| q.pop_front());
+                        if qs
+                            .get(&(AgentKind::Agv, session_id.clone()))
+                            .is_some_and(|q| q.is_empty())
+                        {
+                            qs.remove(&(AgentKind::Agv, session_id.clone()));
+                        }
+                        item
+                    };
+                    mgr.broadcast_queue(AgentKind::Agv, &session_id).await;
+                    if let Some(item) = next {
+                        let _ = mgr
+                            .dispatch_send_now(SessionSendParams {
+                                agent: AgentKind::Agv,
+                                session_id: session_id.clone(),
+                                prompt: item.prompt,
+                                cwd: None,
+                                model: item.model,
+                                queue_if_busy: false,
+                            })
+                            .await;
+                        // Give AGV a moment to flip status to RUNNING before checking again.
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    }
+                }
+            }
+            mgr.agv_drainers.lock().await.remove(&session_id);
+        });
+    }
+
+    async fn drain_next_after_run(self: &Arc<Self>, agent: AgentKind, session_id: String) {
+        let next = {
+            let mut qs = self.prompt_queues.lock().await;
+            let item = qs
+                .get_mut(&(agent, session_id.clone()))
+                .and_then(|q| q.pop_front());
+            if qs
+                .get(&(agent, session_id.clone()))
+                .is_some_and(|q| q.is_empty())
+            {
+                qs.remove(&(agent, session_id.clone()));
+            }
+            item
+        };
+        if let Some(item) = next {
+            self.broadcast_queue(agent, &session_id).await;
+            let _ = self
+                .dispatch_send_now(SessionSendParams {
+                    agent,
+                    session_id,
+                    prompt: item.prompt,
+                    cwd: None,
+                    model: item.model,
+                    queue_if_busy: false,
+                })
+                .await;
+        }
     }
 
     pub async fn create_session(
@@ -187,6 +407,8 @@ impl AgentManager {
                     delta_text: None,
                     status: Some(SessionStatus::Running),
                     error: None,
+                    context_usage: None,
+                    queued_prompts: None,
                 });
 
                 let mgr = self.clone();
@@ -210,6 +432,9 @@ impl AgentManager {
                 Ok(SessionRunResult {
                     session_id: pending_id,
                     run_id,
+                    queued: false,
+                    queue_id: None,
+                    queue_length: 0,
                 })
             }
 
@@ -232,6 +457,8 @@ impl AgentManager {
                     delta_text: None,
                     status: Some(SessionStatus::Running),
                     error: None,
+                    context_usage: None,
+                    queued_prompts: None,
                 });
 
                 let mgr = self.clone();
@@ -255,11 +482,15 @@ impl AgentManager {
                 Ok(SessionRunResult {
                     session_id: pending_id,
                     run_id,
+                    queued: false,
+                    queue_id: None,
+                    queue_length: 0,
                 })
             }
 
             AgentKind::Agv => {
                 let sid = agv::create_conversation(
+                    &params.cwd,
                     prompt,
                     params.model.as_deref(),
                     None,
@@ -270,6 +501,9 @@ impl AgentManager {
                 Ok(SessionRunResult {
                     session_id: sid,
                     run_id,
+                    queued: false,
+                    queue_id: None,
+                    queue_length: 0,
                 })
             }
         }
@@ -279,121 +513,197 @@ impl AgentManager {
         self: &Arc<Self>,
         params: SessionSendParams,
     ) -> Result<SessionRunResult> {
-        let run_id = uuid::Uuid::new_v4().to_string();
         let prompt = params.prompt.trim();
         anyhow::ensure!(!prompt.is_empty(), "prompt cannot be empty");
 
-        let cwd = match params.cwd.clone() {
-            Some(c) if !c.trim().is_empty() => c,
-            _ => self
-                .get_session(params.agent, &params.session_id, 1)
-                .await
-                .map(|d| d.session.cwd)
-                .unwrap_or_default(),
-        };
-
-        // Emit immediate user bubble so mobile UI reflects the dispatched prompt cleanly.
-        let _ = self.events_tx.send(SessionStreamEvent {
-            agent: params.agent,
-            session_id: params.session_id.clone(),
-            run_id: Some(run_id.clone()),
-            event_type: "entry".into(),
-            entry: Some(user_entry(prompt)),
-            delta_text: None,
-            status: Some(SessionStatus::Running),
-            error: None,
-        });
-
-        match params.agent {
-            AgentKind::Codex => {
-                let child = codex::spawn_run(
-                    Some(&params.session_id),
-                    &cwd,
-                    prompt,
-                    params.model.as_deref(),
-                )?;
-                let (cancel_tx, cancel_rx) = oneshot::channel();
-                self.active_runs
-                    .lock()
-                    .await
-                    .insert((AgentKind::Codex, params.session_id.clone()), cancel_tx);
-
-                let mgr = self.clone();
-                let sid = params.session_id.clone();
-                let rid = run_id.clone();
-                tokio::spawn(async move {
-                    let _ = codex::stream_child(
-                        child,
-                        sid.clone(),
-                        rid,
-                        mgr.events_tx.clone(),
-                        cancel_rx,
-                    )
-                    .await;
-                    mgr.active_runs
-                        .lock()
-                        .await
-                        .remove(&(AgentKind::Codex, sid));
-                });
-
-                Ok(SessionRunResult {
-                    session_id: params.session_id,
-                    run_id,
-                })
+        if params.queue_if_busy && self.is_session_busy(params.agent, &params.session_id).await {
+            let queue_id = uuid::Uuid::new_v4().to_string();
+            let item = QueuedPrompt {
+                id: queue_id.clone(),
+                prompt: prompt.to_owned(),
+                model: params.model.clone(),
+                created_at_ms: chrono::Utc::now().timestamp_millis(),
+            };
+            let qlen = {
+                let mut qs = self.prompt_queues.lock().await;
+                let q = qs
+                    .entry((params.agent, params.session_id.clone()))
+                    .or_default();
+                q.push_back(item);
+                q.len()
+            };
+            self.broadcast_queue(params.agent, &params.session_id).await;
+            if params.agent == AgentKind::Agv {
+                self.spawn_agv_queue_drainer(params.session_id.clone());
             }
-
-            AgentKind::Codebuddy => {
-                let child = codebuddy::spawn_run(
-                    Some(&params.session_id),
-                    &cwd,
-                    prompt,
-                    params.model.as_deref(),
-                )?;
-                let (cancel_tx, cancel_rx) = oneshot::channel();
-                self.active_runs
-                    .lock()
-                    .await
-                    .insert((AgentKind::Codebuddy, params.session_id.clone()), cancel_tx);
-
-                let mgr = self.clone();
-                let sid = params.session_id.clone();
-                let rid = run_id.clone();
-                tokio::spawn(async move {
-                    let _ = codebuddy::stream_child(
-                        child,
-                        sid.clone(),
-                        rid,
-                        mgr.events_tx.clone(),
-                        cancel_rx,
-                    )
-                    .await;
-                    mgr.active_runs
-                        .lock()
-                        .await
-                        .remove(&(AgentKind::Codebuddy, sid));
-                });
-
-                Ok(SessionRunResult {
-                    session_id: params.session_id,
-                    run_id,
-                })
-            }
-
-            AgentKind::Agv => {
-                agv::send_message(
-                    &params.session_id,
-                    prompt,
-                    params.model.as_deref(),
-                    self.events_tx.clone(),
-                    run_id.clone(),
-                )
-                .await?;
-                Ok(SessionRunResult {
-                    session_id: params.session_id,
-                    run_id,
-                })
-            }
+            return Ok(SessionRunResult {
+                session_id: params.session_id,
+                run_id: queue_id.clone(),
+                queued: true,
+                queue_id: Some(queue_id),
+                queue_length: qlen,
+            });
         }
+
+        self.dispatch_send_now(params).await
+    }
+
+    fn dispatch_send_now(
+        self: &Arc<Self>,
+        params: SessionSendParams,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SessionRunResult>> + Send + '_>>
+    {
+        Box::pin(async move {
+            let run_id = uuid::Uuid::new_v4().to_string();
+            let prompt = params.prompt.trim();
+            anyhow::ensure!(!prompt.is_empty(), "prompt cannot be empty");
+
+            let cwd = match params.cwd.clone() {
+                Some(c) if !c.trim().is_empty() => c,
+                _ => self
+                    .get_session(params.agent, &params.session_id, 1)
+                    .await
+                    .map(|d| d.session.cwd)
+                    .unwrap_or_default(),
+            };
+
+            // Emit immediate user bubble so mobile UI reflects the dispatched prompt cleanly.
+            let _ = self.events_tx.send(SessionStreamEvent {
+                agent: params.agent,
+                session_id: params.session_id.clone(),
+                run_id: Some(run_id.clone()),
+                event_type: "entry".into(),
+                entry: Some(user_entry(prompt)),
+                delta_text: None,
+                status: Some(SessionStatus::Running),
+                error: None,
+                context_usage: None,
+                queued_prompts: None,
+            });
+
+            match params.agent {
+                AgentKind::Codex => {
+                    let child = codex::spawn_run(
+                        Some(&params.session_id),
+                        &cwd,
+                        prompt,
+                        params.model.as_deref(),
+                    )?;
+                    let (cancel_tx, cancel_rx) = oneshot::channel();
+                    self.active_runs
+                        .lock()
+                        .await
+                        .insert((AgentKind::Codex, params.session_id.clone()), cancel_tx);
+
+                    let mgr = self.clone();
+                    let sid = params.session_id.clone();
+                    let rid = run_id.clone();
+                    tokio::spawn(async move {
+                        let _ = codex::stream_child(
+                            child,
+                            sid.clone(),
+                            rid,
+                            mgr.events_tx.clone(),
+                            cancel_rx,
+                        )
+                        .await;
+                        mgr.active_runs
+                            .lock()
+                            .await
+                            .remove(&(AgentKind::Codex, sid.clone()));
+                        mgr.drain_next_after_run(AgentKind::Codex, sid).await;
+                    });
+
+                    let qlen = self
+                        .prompt_queues
+                        .lock()
+                        .await
+                        .get(&(AgentKind::Codex, params.session_id.clone()))
+                        .map(|q| q.len())
+                        .unwrap_or(0);
+                    Ok(SessionRunResult {
+                        session_id: params.session_id,
+                        run_id,
+                        queued: false,
+                        queue_id: None,
+                        queue_length: qlen,
+                    })
+                }
+
+                AgentKind::Codebuddy => {
+                    let child = codebuddy::spawn_run(
+                        Some(&params.session_id),
+                        &cwd,
+                        prompt,
+                        params.model.as_deref(),
+                    )?;
+                    let (cancel_tx, cancel_rx) = oneshot::channel();
+                    self.active_runs
+                        .lock()
+                        .await
+                        .insert((AgentKind::Codebuddy, params.session_id.clone()), cancel_tx);
+
+                    let mgr = self.clone();
+                    let sid = params.session_id.clone();
+                    let rid = run_id.clone();
+                    tokio::spawn(async move {
+                        let _ = codebuddy::stream_child(
+                            child,
+                            sid.clone(),
+                            rid,
+                            mgr.events_tx.clone(),
+                            cancel_rx,
+                        )
+                        .await;
+                        mgr.active_runs
+                            .lock()
+                            .await
+                            .remove(&(AgentKind::Codebuddy, sid.clone()));
+                        mgr.drain_next_after_run(AgentKind::Codebuddy, sid).await;
+                    });
+
+                    let qlen = self
+                        .prompt_queues
+                        .lock()
+                        .await
+                        .get(&(AgentKind::Codebuddy, params.session_id.clone()))
+                        .map(|q| q.len())
+                        .unwrap_or(0);
+                    Ok(SessionRunResult {
+                        session_id: params.session_id,
+                        run_id,
+                        queued: false,
+                        queue_id: None,
+                        queue_length: qlen,
+                    })
+                }
+
+                AgentKind::Agv => {
+                    agv::send_message(
+                        &params.session_id,
+                        prompt,
+                        params.model.as_deref(),
+                        self.events_tx.clone(),
+                        run_id.clone(),
+                    )
+                    .await?;
+                    let qlen = self
+                        .prompt_queues
+                        .lock()
+                        .await
+                        .get(&(AgentKind::Agv, params.session_id.clone()))
+                        .map(|q| q.len())
+                        .unwrap_or(0);
+                    Ok(SessionRunResult {
+                        session_id: params.session_id,
+                        run_id,
+                        queued: false,
+                        queue_id: None,
+                        queue_length: qlen,
+                    })
+                }
+            }
+        })
     }
 
     pub async fn cancel_run(&self, agent: AgentKind, session_id: &str) -> Result<bool> {
@@ -409,9 +719,10 @@ impl AgentManager {
         if agent == AgentKind::Codebuddy
             && let Some(bin) = crate::config::resolve_binary("codebuddy")
         {
-            let ok = tokio::process::Command::new(bin)
+            let ok = crate::config::tokio_command(&bin)
                 .args(["stop", session_id])
                 .env("PATH", crate::config::augmented_path())
+                .env("CODEBUDDY_SKIP_GIT_BASH_CHECK", "1")
                 .status()
                 .await
                 .map(|s| s.success())

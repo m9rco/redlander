@@ -390,16 +390,50 @@ actor AgentClient {
         sessionId: String,
         prompt: String,
         cwd: String? = nil,
-        model: String? = nil
+        model: String? = nil,
+        queueIfBusy: Bool = false
     ) async throws -> SessionRunResult {
         var params: [String: Any] = [
             "agent": agent.rawValue,
             "session_id": sessionId,
             "prompt": prompt,
+            "queue_if_busy": queueIfBusy,
         ]
         if let cwd, !cwd.isEmpty { params["cwd"] = cwd }
         if let model, !model.isEmpty { params["model"] = model }
         let data = try await callRaw(method: "session.send", params: params)
+        return try JSONDecoder().decode(SessionRunResult.self, from: data)
+    }
+
+    func removeQueuedPrompt(agent: AgentKind, sessionId: String, queueId: String) async throws -> [QueuedPrompt] {
+        let data = try await callRaw(
+            method: "session.queue.remove",
+            params: [
+                "agent": agent.rawValue,
+                "session_id": sessionId,
+                "queue_id": queueId,
+            ]
+        )
+        struct Resp: Decodable { let queued_prompts: [QueuedPrompt] }
+        return try JSONDecoder().decode(Resp.self, from: data).queued_prompts
+    }
+
+    func clearQueue(agent: AgentKind, sessionId: String) async throws {
+        _ = try await callRaw(
+            method: "session.queue.clear",
+            params: ["agent": agent.rawValue, "session_id": sessionId]
+        )
+    }
+
+    func sendQueuedNow(agent: AgentKind, sessionId: String, queueId: String) async throws -> SessionRunResult {
+        let data = try await callRaw(
+            method: "session.queue.send_now",
+            params: [
+                "agent": agent.rawValue,
+                "session_id": sessionId,
+                "queue_id": queueId,
+            ]
+        )
         return try JSONDecoder().decode(SessionRunResult.self, from: data)
     }
 

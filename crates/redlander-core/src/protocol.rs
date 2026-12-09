@@ -39,6 +39,70 @@ pub enum SessionStatus {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentModelOption {
+    pub id: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AgentQuotaInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits_remaining: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits_used: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits_unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_used_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_window_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_resets_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_used_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_window_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_resets_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ContextUsageInfo {
+    pub used_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits_used: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct QueuedPrompt {
+    pub id: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub created_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentRuntimeInfo {
     pub agent: AgentKind,
     pub display_name: String,
@@ -46,6 +110,12 @@ pub struct AgentRuntimeInfo {
     pub controllable: bool,
     pub version: Option<String>,
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_models: Vec<AgentModelOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<AgentQuotaInfo>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -76,6 +146,12 @@ pub struct AgentSession {
     pub controllable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<ContextUsageInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub queued_count: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +190,8 @@ pub struct TranscriptEntry {
 pub struct SessionDetail {
     pub session: AgentSession,
     pub entries: Vec<TranscriptEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued_prompts: Vec<QueuedPrompt>,
 }
 
 /// Top-level message transmitted inside an E2E encrypted frame.
@@ -224,12 +302,27 @@ pub struct SessionSendParams {
     pub cwd: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub queue_if_busy: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionQueueRemoveParams {
+    pub agent: AgentKind,
+    pub session_id: String,
+    pub queue_id: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionRunResult {
     pub session_id: String,
     pub run_id: String,
+    #[serde(default)]
+    pub queued: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_id: Option<String>,
+    #[serde(default)]
+    pub queue_length: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -246,4 +339,8 @@ pub struct SessionStreamEvent {
     pub status: Option<SessionStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<ContextUsageInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_prompts: Option<Vec<QueuedPrompt>>,
 }

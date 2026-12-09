@@ -1,4 +1,4 @@
-//! Local CodeBuddy CLI (`codebuddy` / `cbc`) & JSONL session adapter.
+//! Local CodeBuddy CLI (`codebuddy` / `cbc`) & WorkBuddy (`~/.workbuddy` + `~/.codebuddy`) adapter.
 
 use crate::{
     adapters::codex::{compact_title, truncate_str},
@@ -6,12 +6,13 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use redlander_core::protocol::{
-    AgentKind, AgentRuntimeInfo, AgentSession, EntryKind, SessionDetail, SessionStatus,
-    SessionStreamEvent, TranscriptEntry,
+    AgentKind, AgentModelOption, AgentQuotaInfo, AgentRuntimeInfo, AgentSession, ContextUsageInfo,
+    EntryKind, SessionDetail, SessionStatus, SessionStreamEvent, TranscriptEntry,
 };
+use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{BufRead, BufReader as StdBufReader},
     path::{Path, PathBuf},
@@ -29,28 +30,359 @@ fn codebuddy_home() -> Result<PathBuf> {
     Ok(home.join(".codebuddy"))
 }
 
+fn workbuddy_home() -> Result<PathBuf> {
+    let home = home_dir().context("HOME not set")?;
+    Ok(home.join(".workbuddy"))
+}
+
+fn open_ro(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
+    Ok(conn)
+}
+
+/// Strip `custom-local:` prefix used inside WorkBuddy DB / JSONL when passing `--model` to CLI.
+pub fn normalize_cli_model(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("custom-local:")
+        .unwrap_or(trimmed)
+        .trim()
+        .to_owned()
+}
+
+fn load_custom_models_from(path: &Path) -> Vec<AgentModelOption> {
+    let Ok(bytes) = fs::read(path) else {
+        return Vec::new();
+    };
+    let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&bytes) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(id) = item.get("id").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        let name = item
+            .get("name")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(id);
+        let display_name = if name == id {
+            id.to_owned()
+        } else {
+            format!("{id} ({name})")
+        };
+        let provider = item
+            .get("vendor")
+            .and_then(|x| x.as_str())
+            .map(str::to_owned);
+        let context_window = item
+            .get("maxInputTokens")
+            .or_else(|| item.get("contextWindow"))
+            .and_then(|x| x.as_u64());
+        out.push(AgentModelOption {
+            id: id.to_owned(),
+            display_name,
+            provider,
+            context_window,
+            is_default: false,
+        });
+    }
+    out
+}
+
+fn load_builtin_models_from_cache(wb_home: &Path) -> Vec<AgentModelOption> {
+    let cache_dir = wb_home.join("cache");
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<(i64, PathBuf)> = Vec::new();
+    for e in entries.flatten() {
+        let p = e.path();
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with("acc-product-config-v3-") && name.ends_with(".json") {
+            let mtime = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            candidates.push((mtime, p));
+        }
+    }
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let priority_ids = [
+        "fast-model",
+        "balanced-model",
+        "deep-model",
+        "hy4std",
+        "deepseek-v4.1-flash",
+        "glm-5.4",
+        "glm-5.3",
+        "minimax-m4",
+        "kimi-k3",
+        "gpt-6-astra",
+        "gpt-5.6-sol",
+    ];
+    let mut out = Vec::new();
+    for (_, path) in candidates.into_iter().take(2) {
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        let Some(models) = v.get("models").and_then(|x| x.as_array()) else {
+            continue;
+        };
+        for pid in priority_ids {
+            if let Some(m) = models.iter().find(|m| {
+                m.get("id")
+                    .or_else(|| m.get("modelId"))
+                    .and_then(|x| x.as_str())
+                    == Some(pid)
+            }) {
+                let name = m.get("name").and_then(|x| x.as_str()).unwrap_or(pid);
+                let display_name = if name == pid {
+                    pid.to_owned()
+                } else {
+                    format!("{name} · {pid}")
+                };
+                let ctx = m
+                    .get("maxInputTokens")
+                    .or_else(|| m.get("contextWindow"))
+                    .and_then(|x| x.as_u64());
+                out.push(AgentModelOption {
+                    id: pid.to_owned(),
+                    display_name,
+                    provider: Some("WorkBuddy".into()),
+                    context_window: ctx,
+                    is_default: false,
+                });
+            }
+        }
+        if !out.is_empty() {
+            break;
+        }
+    }
+    out
+}
+
+pub fn load_models() -> (Option<String>, Vec<AgentModelOption>) {
+    let mut models = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Ok(wb) = workbuddy_home() {
+        for m in load_custom_models_from(&wb.join("models.json")) {
+            if seen.insert(m.id.clone()) {
+                models.push(m);
+            }
+        }
+    }
+    if let Ok(cb) = codebuddy_home() {
+        for m in load_custom_models_from(&cb.join("models.json")) {
+            if seen.insert(m.id.clone()) {
+                models.push(m);
+            }
+        }
+    }
+    let first_custom = models
+        .iter()
+        .find(|m| m.id != "local_model" && !m.id.trim().is_empty())
+        .or_else(|| models.first())
+        .map(|m| m.id.clone());
+
+    if let Ok(wb) = workbuddy_home() {
+        for m in load_builtin_models_from_cache(&wb) {
+            if seen.insert(m.id.clone()) {
+                models.push(m);
+            }
+        }
+    }
+
+    if models.is_empty() {
+        for (id, label, ctx) in [
+            ("default-model", "Default", 300_000),
+            ("fast-model", "Fast", 300_000),
+            ("balanced-model", "Balanced", 300_000),
+            ("deep-model", "Deep", 300_000),
+        ] {
+            models.push(AgentModelOption {
+                id: id.into(),
+                display_name: label.into(),
+                provider: Some("CodeBuddy".into()),
+                context_window: Some(ctx),
+                is_default: false,
+            });
+        }
+    }
+
+    // Prefer first configured custom model (e.g. TokenMao) since it works headless without corporate `/login`.
+    let settings_model = codebuddy_home()
+        .ok()
+        .and_then(|cb| fs::read(cb.join("settings.json")).ok())
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.get("model").and_then(|x| x.as_str()).map(str::to_owned));
+
+    let default_model = first_custom
+        .or(settings_model)
+        .or_else(|| models.first().map(|m| m.id.clone()));
+
+    if let Some(ref def) = default_model {
+        for m in &mut models {
+            if &m.id == def {
+                m.is_default = true;
+            }
+        }
+    }
+
+    (default_model, models)
+}
+
+fn model_context_window(model_id: Option<&str>) -> Option<u64> {
+    let raw = model_id?;
+    let clean = normalize_cli_model(raw);
+    let (_, models) = load_models();
+    models
+        .into_iter()
+        .find(|m| m.id == clean || m.id == raw)
+        .and_then(|m| m.context_window)
+}
+
+fn load_quota() -> Option<AgentQuotaInfo> {
+    let wb = workbuddy_home().ok()?;
+    let db = wb.join("workbuddy.db");
+    let has_tokenmao = load_custom_models_from(&wb.join("models.json"))
+        .iter()
+        .any(|m| m.provider.as_deref() == Some("tokenmao"))
+        || codebuddy_home()
+            .ok()
+            .map(|cb| {
+                load_custom_models_from(&cb.join("models.json"))
+                    .iter()
+                    .any(|m| m.provider.as_deref() == Some("tokenmao"))
+            })
+            .unwrap_or(false);
+
+    let mut total_credits = 0.0_f64;
+    let mut recent_30d_credits = 0.0_f64;
+    let mut latest_ts: Option<i64> = None;
+    let cutoff_30d = chrono::Utc::now().timestamp_millis() - 30 * 86_400_000;
+
+    if db.is_file()
+        && let Ok(conn) = open_ro(&db)
+        && let Ok(mut stmt) = conn.prepare("SELECT updated_at, credit_json FROM session_usage")
+        && let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, Option<i64>>(0).unwrap_or(None),
+                row.get::<_, Option<String>>(1).unwrap_or(None),
+            ))
+        })
+    {
+        for (ts_opt, credit_json_opt) in rows.flatten() {
+            if let Some(ts) = ts_opt {
+                latest_ts = Some(latest_ts.map_or(ts, |cur| cur.max(ts)));
+            }
+            if let Some(cj) = credit_json_opt {
+                let sum = sum_credit_json(&cj);
+                total_credits += sum;
+                if ts_opt.unwrap_or(0) >= cutoff_30d {
+                    recent_30d_credits += sum;
+                }
+            }
+        }
+    }
+
+    let plan_label = if has_tokenmao {
+        "WorkBuddy · TokenMao"
+    } else {
+        "CodeBuddy / WorkBuddy"
+    };
+
+    let note = if total_credits > 0.0 {
+        Some(format!(
+            "30d {:.1} cr used · Total {:.1} cr",
+            recent_30d_credits, total_credits
+        ))
+    } else if has_tokenmao {
+        Some("Custom TokenMao API models ready".into())
+    } else {
+        Some("Local CLI / WorkBuddy active".into())
+    };
+
+    Some(AgentQuotaInfo {
+        plan_label: Some(plan_label.into()),
+        credits_remaining: None,
+        credits_used: if recent_30d_credits > 0.0 {
+            Some((recent_30d_credits * 100.0).round() / 100.0)
+        } else if total_credits > 0.0 {
+            Some((total_credits * 100.0).round() / 100.0)
+        } else {
+            None
+        },
+        credits_unit: Some("credits".into()),
+        primary_used_percent: None,
+        primary_window_label: None,
+        primary_resets_at_ms: None,
+        secondary_used_percent: None,
+        secondary_window_label: None,
+        secondary_resets_at_ms: None,
+        note,
+        updated_at_ms: latest_ts,
+    })
+}
+
+fn sum_credit_json(raw: &str) -> f64 {
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) else {
+        return 0.0;
+    };
+    map.values().filter_map(|v| v.as_f64()).sum()
+}
+
 pub fn detect() -> AgentRuntimeInfo {
     let bin = resolve_binary("codebuddy");
     let version = bin.as_ref().and_then(|p| {
         std_command(p)
             .arg("--version")
             .env("PATH", augmented_path())
+            .env("CODEBUDDY_SKIP_GIT_BASH_CHECK", "1")
             .output()
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
     });
-    let has_projects = codebuddy_home()
+    let has_cb_projects = codebuddy_home()
         .map(|h| h.join("projects").is_dir())
         .unwrap_or(false);
+    let has_wb = workbuddy_home()
+        .map(|h| h.join("workbuddy.db").is_file() || h.join("projects").is_dir())
+        .unwrap_or(false);
+    let (default_model, available_models) = load_models();
+    let quota = load_quota();
+
+    let detail = match (&bin, has_wb) {
+        (Some(p), true) => Some(format!("WorkBuddy + CLI ({})", p.display())),
+        (Some(p), false) => Some(p.display().to_string()),
+        (None, true) => Some("WorkBuddy DB (CLI not in PATH)".into()),
+        (None, false) => None,
+    };
 
     AgentRuntimeInfo {
         agent: AgentKind::Codebuddy,
         display_name: "CodeBuddy".into(),
-        installed: bin.is_some() || has_projects,
+        installed: bin.is_some() || has_cb_projects || has_wb,
         controllable: bin.is_some(),
         version,
-        detail: bin.map(|p| p.display().to_string()),
+        detail,
+        default_model,
+        available_models,
+        quota,
     }
 }
 
@@ -62,6 +394,7 @@ fn active_ps_session_ids() -> HashSet<String> {
     let Ok(out) = std_command(&bin)
         .args(["ps", "--json"])
         .env("PATH", augmented_path())
+        .env("CODEBUDDY_SKIP_GIT_BASH_CHECK", "1")
         .output()
     else {
         return ids;
@@ -84,14 +417,19 @@ fn active_ps_session_ids() -> HashSet<String> {
     ids
 }
 
-fn find_all_session_files() -> Result<Vec<(PathBuf, i64)>> {
-    let projects_dir = codebuddy_home()?.join("projects");
-    if !projects_dir.is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut files = Vec::new();
-    for proj in fs::read_dir(&projects_dir)? {
-        let Ok(proj) = proj else { continue };
+#[derive(Clone, Debug)]
+struct SessionFileEntry {
+    path: PathBuf,
+    mtime_ms: i64,
+    is_workbuddy: bool,
+}
+
+fn scan_projects_dir(base: &Path, is_workbuddy: bool, out: &mut Vec<SessionFileEntry>) {
+    let projects_dir = base.join("projects");
+    let Ok(projs) = fs::read_dir(&projects_dir) else {
+        return;
+    };
+    for proj in projs.flatten() {
         let path = proj.path();
         if !path.is_dir() {
             continue;
@@ -101,40 +439,205 @@ fn find_all_session_files() -> Result<Vec<(PathBuf, i64)>> {
         };
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                let mtime_ms = entry
-                    .metadata()
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0);
-                files.push((p, mtime_ms));
+            if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
             }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            // Skip 0-byte stub JSONL files that produce broken empty UUID rows.
+            if meta.len() == 0 {
+                continue;
+            }
+            let mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            out.push(SessionFileEntry {
+                path: p,
+                mtime_ms,
+                is_workbuddy,
+            });
         }
     }
-    files.sort_by_key(|a| std::cmp::Reverse(a.1));
-    Ok(files)
+}
+
+fn find_all_session_files() -> Vec<SessionFileEntry> {
+    let mut files = Vec::new();
+    if let Ok(wb) = workbuddy_home() {
+        scan_projects_dir(&wb, true, &mut files);
+    }
+    if let Ok(cb) = codebuddy_home() {
+        scan_projects_dir(&cb, false, &mut files);
+    }
+    files.sort_by_key(|a| std::cmp::Reverse(a.mtime_ms));
+    files
+}
+
+#[derive(Clone, Debug)]
+struct WorkBuddyDbMeta {
+    id: String,
+    cwd: String,
+    title: String,
+    status: SessionStatus,
+    model: Option<String>,
+    updated_at_ms: i64,
+    context_usage: Option<ContextUsageInfo>,
+}
+
+fn load_workbuddy_db_sessions(limit: usize) -> HashMap<String, WorkBuddyDbMeta> {
+    let mut map = HashMap::new();
+    let Ok(wb) = workbuddy_home() else {
+        return map;
+    };
+    let db = wb.join("workbuddy.db");
+    if !db.is_file() {
+        return map;
+    }
+    let Ok(conn) = open_ro(&db) else {
+        return map;
+    };
+
+    let sql = "
+        SELECT s.id,
+               COALESCE(s.cwd, ''),
+               COALESCE(NULLIF(s.custom_title, ''), NULLIF(s.title, ''), ''),
+               COALESCE(s.status, ''),
+               s.model,
+               COALESCE(s.last_activity_at, s.updated_at, 0),
+               s.context_window,
+               u.used,
+               u.size,
+               u.credit_json
+        FROM sessions s
+        LEFT JOIN session_usage u ON u.session_id = s.id
+        WHERE s.deleted_at IS NULL
+        ORDER BY COALESCE(s.last_activity_at, s.updated_at, 0) DESC
+        LIMIT ?1
+    ";
+    let Ok(mut stmt) = conn.prepare(sql) else {
+        return map;
+    };
+    let Ok(rows) = stmt.query_map([limit as i64], |row| {
+        let id: String = row.get(0)?;
+        let cwd: String = row.get(1)?;
+        let title: String = row.get(2)?;
+        let status_str: String = row.get(3)?;
+        let model: Option<String> = row.get(4)?;
+        let updated_at_ms: i64 = row.get(5)?;
+        let sess_ctx_win: Option<i64> = row.get(6)?;
+        let used: Option<i64> = row.get(7)?;
+        let size: Option<i64> = row.get(8)?;
+        let credit_json: Option<String> = row.get(9)?;
+
+        let status = match status_str.to_lowercase().as_str() {
+            "working" | "running" | "in_progress" => SessionStatus::Running,
+            "error" | "failed" => SessionStatus::Error,
+            _ => SessionStatus::Idle,
+        };
+        let credits_used = credit_json
+            .as_deref()
+            .map(sum_credit_json)
+            .filter(|c| *c > 0.0)
+            .map(|c| (c * 100.0).round() / 100.0);
+
+        let max_tokens = size
+            .filter(|&s| s > 0)
+            .or_else(|| sess_ctx_win.filter(|&s| s > 0))
+            .map(|s| s as u64)
+            .or_else(|| model_context_window(model.as_deref()));
+
+        let context_usage = used.filter(|&u| u > 0).map(|u| ContextUsageInfo {
+            used_tokens: u as u64,
+            max_tokens,
+            total_tokens: None,
+            cached_tokens: None,
+            output_tokens: None,
+            credits_used,
+        });
+
+        Ok(WorkBuddyDbMeta {
+            id,
+            cwd,
+            title,
+            status,
+            model,
+            updated_at_ms,
+            context_usage,
+        })
+    }) else {
+        return map;
+    };
+
+    for meta in rows.flatten() {
+        map.insert(meta.id.clone(), meta);
+    }
+    map
+}
+
+fn clean_cb_user_text(raw: &str) -> String {
+    let mut s = raw.to_owned();
+    // Strip `<system-reminder ...>...</system-reminder>` blocks injected by WorkBuddy/CodeBuddy.
+    while let Some(start) = s.find("<system-reminder") {
+        if let Some(end_rel) = s[start..].find("</system-reminder>") {
+            let end = start + end_rel + "</system-reminder>".len();
+            s.replace_range(start..end, "");
+        } else {
+            s.truncate(start);
+            break;
+        }
+    }
+    // Strip `<command-message>...</command-message>` wrappers while preserving args.
+    if let Some(args_start) = s.find("<command-args>")
+        && let Some(args_end_rel) = s[args_start + 14..].find("</command-args>")
+    {
+        let args = s[args_start + 14..args_start + 14 + args_end_rel].trim();
+        let cmd_name = s
+            .find("<command-name>")
+            .and_then(|cs| {
+                s[cs + 14..]
+                    .find("</command-name>")
+                    .map(|ce| s[cs + 14..cs + 14 + ce].trim())
+            })
+            .unwrap_or("");
+        if !args.is_empty() {
+            return if cmd_name.is_empty() {
+                args.to_owned()
+            } else {
+                format!("{cmd_name} {args}")
+            };
+        }
+    }
+    s.trim().to_owned()
 }
 
 fn summarize_session_file(
-    path: &Path,
-    mtime_ms: i64,
+    entry: &SessionFileEntry,
     running_ids: &HashSet<String>,
+    wb_meta: Option<&WorkBuddyDbMeta>,
     controllable: bool,
 ) -> Option<AgentSession> {
-    let file = File::open(path).ok()?;
+    let file = File::open(&entry.path).ok()?;
     let reader = StdBufReader::new(file);
 
-    let fallback_id = path.file_stem()?.to_string_lossy().into_owned();
+    let fallback_id = entry.path.file_stem()?.to_string_lossy().into_owned();
     let mut session_id = fallback_id.clone();
-    let mut cwd = String::new();
-    let mut ai_title: Option<String> = None;
+    let mut cwd = wb_meta.map(|m| m.cwd.clone()).unwrap_or_default();
+    let mut ai_title: Option<String> = wb_meta
+        .map(|m| m.title.clone())
+        .filter(|t| !t.trim().is_empty());
+    let mut topic_title: Option<String> = None;
+    let mut summary_title: Option<String> = None;
     let mut first_user: Option<String> = None;
     let mut last_preview: Option<String> = None;
-    let mut model: Option<String> = None;
-    let mut latest_ts = mtime_ms;
+    let mut model: Option<String> = wb_meta.and_then(|m| m.model.clone());
+    let mut latest_ts = entry
+        .mtime_ms
+        .max(wb_meta.map(|m| m.updated_at_ms).unwrap_or(0));
     let mut count = 0usize;
+    let mut context_used: Option<u64> = None;
 
     for line in reader.lines().map_while(Result::ok) {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
@@ -153,11 +656,11 @@ fn summarize_session_file(
         {
             latest_ts = ts;
         }
-        if model.is_none()
-            && let Some(m) = v
-                .get("providerData")
-                .and_then(|p| p.get("model"))
-                .and_then(|x| x.as_str())
+        if let Some(m) = v
+            .get("providerData")
+            .and_then(|p| p.get("model"))
+            .and_then(|x| x.as_str())
+            && !m.trim().is_empty()
         {
             model = Some(m.to_owned());
         }
@@ -170,9 +673,33 @@ fn summarize_session_file(
                     ai_title = Some(t.to_owned());
                 }
             }
+            "topic" => {
+                if let Some(t) = v.get("topic").and_then(|x| x.as_str())
+                    && !t.trim().is_empty()
+                {
+                    topic_title = Some(t.to_owned());
+                }
+            }
+            "summary" => {
+                if let Some(t) = v.get("summary").and_then(|x| x.as_str())
+                    && !t.trim().is_empty()
+                {
+                    summary_title = Some(t.to_owned());
+                }
+            }
+            "context-usage" => {
+                if let Some(tok) = v.get("contextTokens").and_then(|x| x.as_u64()) {
+                    context_used = Some(tok);
+                }
+            }
             "message" => {
                 let role = v.get("role").and_then(|x| x.as_str()).unwrap_or("");
-                let text = extract_cb_content(&v);
+                let raw_text = extract_cb_content(&v);
+                let text = if role == "user" {
+                    clean_cb_user_text(&raw_text)
+                } else {
+                    raw_text
+                };
                 if !text.is_empty() {
                     count += 1;
                     if role == "user" && first_user.is_none() {
@@ -188,15 +715,42 @@ fn summarize_session_file(
         }
     }
 
+    // Skip truly empty / stub sessions that have no messages and no DB record.
+    if count == 0 && wb_meta.is_none() {
+        return None;
+    }
+
     let raw_title = ai_title
+        .or(topic_title)
+        .or(summary_title)
         .or(first_user)
         .unwrap_or_else(|| fallback_id.clone());
     let raw_preview = last_preview.unwrap_or_else(|| raw_title.clone());
     let status = if running_ids.contains(&session_id) {
         SessionStatus::Running
+    } else if let Some(m) = wb_meta {
+        m.status
     } else {
         SessionStatus::Idle
     };
+
+    let clean_model = model.map(|m| normalize_cli_model(&m));
+    let mut context_usage = wb_meta.and_then(|m| m.context_usage.clone());
+    if let Some(used) = context_used {
+        let max_tok = context_usage
+            .as_ref()
+            .and_then(|c| c.max_tokens)
+            .or_else(|| model_context_window(clean_model.as_deref()));
+        let credits_used = context_usage.as_ref().and_then(|c| c.credits_used);
+        context_usage = Some(ContextUsageInfo {
+            used_tokens: used,
+            max_tokens: max_tok,
+            total_tokens: None,
+            cached_tokens: None,
+            output_tokens: None,
+            credits_used,
+        });
+    }
 
     Some(AgentSession {
         id: session_id,
@@ -205,7 +759,7 @@ fn summarize_session_file(
         preview: compact_title(&raw_preview, 140),
         cwd,
         status,
-        model,
+        model: clean_model,
         updated_at_ms: latest_ts,
         message_count: count,
         controllable,
@@ -214,6 +768,13 @@ fn summarize_session_file(
         } else {
             Some("codebuddy CLI not found in PATH".into())
         },
+        context_usage,
+        source: Some(if entry.is_workbuddy {
+            "workbuddy".into()
+        } else {
+            "codebuddy".into()
+        }),
+        queued_count: 0,
     })
 }
 
@@ -221,7 +782,12 @@ fn extract_cb_content(v: &Value) -> String {
     if let Some(arr) = v.get("content").and_then(|x| x.as_array()) {
         let parts: Vec<String> = arr
             .iter()
-            .filter_map(|item| item.get("text").and_then(|x| x.as_str()).map(str::to_owned))
+            .filter_map(|item| {
+                if item.get("type").and_then(|x| x.as_str()) == Some("thinking") {
+                    return None;
+                }
+                item.get("text").and_then(|x| x.as_str()).map(str::to_owned)
+            })
             .collect();
         return parts.join("\n").trim().to_owned();
     }
@@ -237,45 +803,116 @@ fn extract_cb_content(v: &Value) -> String {
 pub fn list_sessions(limit: usize) -> Result<Vec<AgentSession>> {
     let controllable = resolve_binary("codebuddy").is_some();
     let running_ids = active_ps_session_ids();
-    let files = find_all_session_files()?;
-    let mut out = Vec::new();
-    for (path, mtime_ms) in files.into_iter().take(limit.saturating_mul(2)) {
-        if out.len() >= limit {
-            break;
-        }
-        if let Some(sess) = summarize_session_file(&path, mtime_ms, &running_ids, controllable) {
-            out.push(sess);
+    let wb_meta_map = load_workbuddy_db_sessions(limit.saturating_mul(3).max(80));
+    let files = find_all_session_files();
+
+    let mut by_id: HashMap<String, AgentSession> = HashMap::new();
+    for file_entry in files.into_iter().take(limit.saturating_mul(4).max(120)) {
+        let stem = file_entry
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let wb_meta = wb_meta_map.get(stem);
+        if let Some(sess) = summarize_session_file(&file_entry, &running_ids, wb_meta, controllable)
+        {
+            match by_id.get(&sess.id) {
+                Some(existing) if existing.updated_at_ms >= sess.updated_at_ms => {}
+                _ => {
+                    by_id.insert(sess.id.clone(), sess);
+                }
+            }
         }
     }
+
+    // Also include active WorkBuddy DB sessions whose JSONL wasn't in the top scan window.
+    for (id, meta) in wb_meta_map {
+        if by_id.contains_key(&id) || meta.title.trim().is_empty() {
+            continue;
+        }
+        let clean_model = meta.model.as_deref().map(normalize_cli_model);
+        by_id.insert(
+            id.clone(),
+            AgentSession {
+                id,
+                agent: AgentKind::Codebuddy,
+                title: compact_title(&meta.title, 72),
+                preview: compact_title(&meta.title, 140),
+                cwd: meta.cwd,
+                status: meta.status,
+                model: clean_model,
+                updated_at_ms: meta.updated_at_ms,
+                message_count: 0,
+                controllable,
+                control_hint: if controllable {
+                    None
+                } else {
+                    Some("codebuddy CLI not found in PATH".into())
+                },
+                context_usage: meta.context_usage,
+                source: Some("workbuddy".into()),
+                queued_count: 0,
+            },
+        );
+    }
+
+    let mut out: Vec<AgentSession> = by_id.into_values().collect();
+    out.sort_by_key(|s| std::cmp::Reverse(s.updated_at_ms));
+    out.truncate(limit);
     Ok(out)
+}
+
+fn find_session_file(session_id: &str) -> Option<SessionFileEntry> {
+    find_all_session_files().into_iter().find(|f| {
+        f.path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| stem == session_id)
+    })
 }
 
 pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
     let controllable = resolve_binary("codebuddy").is_some();
     let running_ids = active_ps_session_ids();
-    let files = find_all_session_files()?;
+    let wb_meta_map = load_workbuddy_db_sessions(200);
+    let wb_meta = wb_meta_map.get(session_id);
 
-    let found = files.into_iter().find(|(p, _)| {
-        p.file_stem()
-            .and_then(|s| s.to_str())
-            .is_some_and(|stem| stem == session_id)
-    });
-
-    let Some((path, mtime_ms)) = found else {
+    let Some(file_entry) = find_session_file(session_id) else {
+        if let Some(meta) = wb_meta {
+            let clean_model = meta.model.as_deref().map(normalize_cli_model);
+            return Ok(SessionDetail {
+                session: AgentSession {
+                    id: session_id.to_owned(),
+                    agent: AgentKind::Codebuddy,
+                    title: compact_title(&meta.title, 72),
+                    preview: compact_title(&meta.title, 140),
+                    cwd: meta.cwd.clone(),
+                    status: meta.status,
+                    model: clean_model,
+                    updated_at_ms: meta.updated_at_ms,
+                    message_count: 0,
+                    controllable,
+                    control_hint: None,
+                    context_usage: meta.context_usage.clone(),
+                    source: Some("workbuddy".into()),
+                    queued_count: 0,
+                },
+                entries: Vec::new(),
+                queued_prompts: Vec::new(),
+            });
+        }
         bail!("CodeBuddy session '{session_id}' not found");
     };
 
-    let mut session = summarize_session_file(&path, mtime_ms, &running_ids, controllable)
+    let mut session = summarize_session_file(&file_entry, &running_ids, wb_meta, controllable)
         .context("failed to read CodeBuddy session metadata")?;
 
-    let file = File::open(&path)?;
+    let file = File::open(&file_entry.path)?;
     let reader = StdBufReader::new(file);
     let mut all_entries = Vec::new();
     for line in reader.lines().map_while(Result::ok) {
-        if let Ok(v) = serde_json::from_str::<Value>(&line)
-            && let Some(entry) = parse_cb_line(&v)
-        {
-            all_entries.push(entry);
+        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+            all_entries.extend(parse_cb_line(&v));
         }
     }
 
@@ -287,10 +924,12 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
     Ok(SessionDetail {
         session,
         entries: all_entries,
+        queued_prompts: Vec::new(),
     })
 }
 
-fn parse_cb_line(v: &Value) -> Option<TranscriptEntry> {
+fn parse_cb_line(v: &Value) -> Vec<TranscriptEntry> {
+    let mut out = Vec::new();
     let id = v
         .get("id")
         .and_then(|x| x.as_str())
@@ -301,21 +940,26 @@ fn parse_cb_line(v: &Value) -> Option<TranscriptEntry> {
         .get("providerData")
         .and_then(|p| p.get("model"))
         .and_then(|x| x.as_str())
-        .map(str::to_owned);
+        .map(normalize_cli_model);
 
     match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
         "message" => {
             let role = v.get("role").and_then(|x| x.as_str()).unwrap_or("");
-            let text = extract_cb_content(v);
+            let raw_text = extract_cb_content(v);
+            let text = if role == "user" {
+                clean_cb_user_text(&raw_text)
+            } else {
+                raw_text
+            };
             if text.is_empty() {
-                return None;
+                return out;
             }
             let kind = match role {
                 "user" => EntryKind::User,
                 "assistant" => EntryKind::Assistant,
                 _ => EntryKind::System,
             };
-            Some(TranscriptEntry {
+            out.push(TranscriptEntry {
                 id,
                 kind,
                 text,
@@ -325,7 +969,7 @@ fn parse_cb_line(v: &Value) -> Option<TranscriptEntry> {
                 status: v.get("status").and_then(|x| x.as_str()).map(str::to_owned),
                 timestamp_ms: ts,
                 model,
-            })
+            });
         }
         "reasoning" => {
             let mut parts = Vec::new();
@@ -336,21 +980,28 @@ fn parse_cb_line(v: &Value) -> Option<TranscriptEntry> {
                     }
                 }
             }
-            let text = parts.join("\n").trim().to_owned();
-            if text.is_empty() {
-                return None;
+            if parts.is_empty()
+                && let Some(t) = v
+                    .get("providerData")
+                    .and_then(|p| p.get("reasoning"))
+                    .and_then(|x| x.as_str())
+            {
+                parts.push(t.to_owned());
             }
-            Some(TranscriptEntry {
-                id,
-                kind: EntryKind::Thinking,
-                text: truncate_str(&text, 2000),
-                tool_name: None,
-                tool_args: None,
-                tool_output: None,
-                status: None,
-                timestamp_ms: ts,
-                model,
-            })
+            let text = parts.join("\n").trim().to_owned();
+            if !text.is_empty() {
+                out.push(TranscriptEntry {
+                    id,
+                    kind: EntryKind::Thinking,
+                    text: truncate_str(&text, 2000),
+                    tool_name: None,
+                    tool_args: None,
+                    tool_output: None,
+                    status: None,
+                    timestamp_ms: ts,
+                    model,
+                });
+            }
         }
         "function_call" => {
             let name = v
@@ -358,24 +1009,36 @@ fn parse_cb_line(v: &Value) -> Option<TranscriptEntry> {
                 .and_then(|x| x.as_str())
                 .unwrap_or("Tool")
                 .to_owned();
-            let args = v.get("arguments").map(|a| {
-                if let Some(s) = a.as_str() {
-                    truncate_str(s, 1500)
-                } else {
-                    truncate_str(&a.to_string(), 1500)
-                }
-            });
-            Some(TranscriptEntry {
+            let args = v
+                .get("providerData")
+                .and_then(|p| p.get("argumentsDisplayText"))
+                .and_then(|x| x.as_str())
+                .map(|s| truncate_str(s, 1500))
+                .or_else(|| {
+                    v.get("arguments").map(|a| {
+                        if let Some(s) = a.as_str() {
+                            truncate_str(s, 1500)
+                        } else {
+                            truncate_str(&a.to_string(), 1500)
+                        }
+                    })
+                });
+            let label = args
+                .as_deref()
+                .map(|a| compact_title(a, 100))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| name.clone());
+            out.push(TranscriptEntry {
                 id,
                 kind: EntryKind::ToolCall,
-                text: name.clone(),
+                text: label,
                 tool_name: Some(name),
                 tool_args: args,
                 tool_output: None,
                 status: Some("called".into()),
                 timestamp_ms: ts,
                 model,
-            })
+            });
         }
         "function_call_result" => {
             let name = v
@@ -393,7 +1056,7 @@ fn parse_cb_line(v: &Value) -> Option<TranscriptEntry> {
                         truncate_str(&x.to_string(), 3000)
                     }
                 });
-            Some(TranscriptEntry {
+            out.push(TranscriptEntry {
                 id,
                 kind: EntryKind::ToolResult,
                 text: format!("{name} result"),
@@ -403,10 +1066,11 @@ fn parse_cb_line(v: &Value) -> Option<TranscriptEntry> {
                 status: v.get("status").and_then(|x| x.as_str()).map(str::to_owned),
                 timestamp_ms: ts,
                 model,
-            })
+            });
         }
-        _ => None,
+        _ => {}
     }
+    out
 }
 
 pub fn spawn_run(
@@ -418,15 +1082,56 @@ pub fn spawn_run(
     let bin = resolve_binary("codebuddy").context("codebuddy CLI not found in PATH")?;
     let mut cmd = tokio_command(&bin);
     cmd.env("PATH", augmented_path());
+    cmd.env("CODEBUDDY_SKIP_GIT_BASH_CHECK", "1");
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    cmd.args(["-p", "--output-format", "stream-json", "--verbose"]);
-    if let Some(m) = model
-        && !m.trim().is_empty()
+    // Determine whether this session lives in ~/.workbuddy so `--resume` finds it cleanly.
+    let mut use_workbuddy_dir = false;
+    let mut session_model: Option<String> = None;
+    if let Some(sid) = session_id {
+        if let Some(f) = find_session_file(sid) {
+            use_workbuddy_dir = f.is_workbuddy;
+        } else if load_workbuddy_db_sessions(200).contains_key(sid) {
+            use_workbuddy_dir = true;
+        }
+        if let Ok(detail) = get_session(sid, 1) {
+            session_model = detail.session.model;
+        }
+    } else if workbuddy_home()
+        .map(|wb| wb.join("models.json").is_file() || wb.join("workbuddy.db").is_file())
+        .unwrap_or(false)
+        && !codebuddy_home()
+            .map(|cb| cb.join("models.json").is_file())
+            .unwrap_or(false)
     {
-        cmd.args(["--model", m]);
+        use_workbuddy_dir = true;
+    }
+
+    if use_workbuddy_dir && let Ok(wb) = workbuddy_home() {
+        cmd.env("CODEBUDDY_CONFIG_DIR", &wb);
+        cmd.env("WORKBUDDY_CONFIG_DIR", &wb);
+    }
+
+    // Use `-y` so headless remote tool execution isn't blocked by interactive permission prompts.
+    cmd.args(["-p", "--output-format", "stream-json", "--verbose", "-y"]);
+
+    // Resolve model: explicit override > session's existing custom model > configured default custom model.
+    let chosen_model = model
+        .map(normalize_cli_model)
+        .filter(|m| !m.is_empty())
+        .or_else(|| {
+            session_model
+                .map(|m| normalize_cli_model(&m))
+                .filter(|m| !m.is_empty())
+        })
+        .or_else(|| load_models().0);
+
+    if let Some(m) = chosen_model
+        && !m.is_empty()
+    {
+        cmd.args(["--model", &m]);
     }
     if let Some(id) = session_id {
         cmd.args(["--resume", id]);
@@ -461,6 +1166,8 @@ pub async fn stream_child(
         delta_text: None,
         status: Some(SessionStatus::Running),
         error: None,
+        context_usage: None,
+        queued_prompts: None,
     });
 
     let stderr_handle = tokio::spawn(async move {
@@ -478,6 +1185,10 @@ pub async fn stream_child(
     });
 
     let mut cancelled = false;
+    let mut reported_error = false;
+    let mut last_assistant_text = String::new();
+    let mut latest_context: Option<ContextUsageInfo> = None;
+
     loop {
         tokio::select! {
             _ = &mut cancel_rx => {
@@ -506,10 +1217,64 @@ pub async fn stream_child(
                                     delta_text: None,
                                     status: Some(SessionStatus::Running),
                                     error: None,
+                                    context_usage: None,
+                                    queued_prompts: None,
                                 });
                             }
 
-                            if let Some(entry) = parse_cb_stream_event(&v) {
+                            if let Some(ctx) = extract_stream_context_usage(&v) {
+                                latest_context = Some(ctx.clone());
+                                let _ = tx.send(SessionStreamEvent {
+                                    agent: AgentKind::Codebuddy,
+                                    session_id: current_session_id.clone(),
+                                    run_id: Some(run_id.clone()),
+                                    event_type: "usage".into(),
+                                    entry: None,
+                                    delta_text: None,
+                                    status: Some(SessionStatus::Running),
+                                    error: None,
+                                    context_usage: Some(ctx),
+                                    queued_prompts: None,
+                                });
+                            }
+
+                            // Surface structured `result` errors explicitly (e.g. auth required / quota exceeded).
+                            if v.get("type").and_then(|x| x.as_str()) == Some("result")
+                                && v.get("is_error").and_then(|x| x.as_bool()).unwrap_or(false)
+                            {
+                                let err_msg = v
+                                    .get("errors")
+                                    .and_then(|e| e.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|x| x.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join("\n")
+                                    })
+                                    .filter(|s| !s.trim().is_empty())
+                                    .or_else(|| {
+                                        v.get("result")
+                                            .and_then(|x| x.as_str())
+                                            .map(str::to_owned)
+                                    })
+                                    .unwrap_or_else(|| "CodeBuddy execution failed".into());
+                                reported_error = true;
+                                let _ = tx.send(SessionStreamEvent {
+                                    agent: AgentKind::Codebuddy,
+                                    session_id: current_session_id.clone(),
+                                    run_id: Some(run_id.clone()),
+                                    event_type: "error".into(),
+                                    entry: None,
+                                    delta_text: None,
+                                    status: Some(SessionStatus::Error),
+                                    error: Some(err_msg),
+                                    context_usage: latest_context.clone(),
+                                    queued_prompts: None,
+                                });
+                                continue;
+                            }
+
+                            for entry in parse_cb_stream_events(&v, &mut last_assistant_text) {
                                 let _ = tx.send(SessionStreamEvent {
                                     agent: AgentKind::Codebuddy,
                                     session_id: current_session_id.clone(),
@@ -519,6 +1284,8 @@ pub async fn stream_child(
                                     delta_text: None,
                                     status: Some(SessionStatus::Running),
                                     error: None,
+                                    context_usage: latest_context.clone(),
+                                    queued_prompts: None,
                                 });
                             }
                         } else {
@@ -531,6 +1298,8 @@ pub async fn stream_child(
                                 delta_text: Some(format!("{trimmed}\n")),
                                 status: Some(SessionStatus::Running),
                                 error: None,
+                                context_usage: None,
+                                queued_prompts: None,
                             });
                         }
                     }
@@ -564,7 +1333,11 @@ pub async fn stream_child(
             delta_text: None,
             status: Some(SessionStatus::Idle),
             error: None,
+            context_usage: latest_context,
+            queued_prompts: None,
         });
+    } else if reported_error {
+        // Error event already sent from structured stream-json `result`.
     } else if status.success() {
         let _ = tx.send(SessionStreamEvent {
             agent: AgentKind::Codebuddy,
@@ -575,6 +1348,8 @@ pub async fn stream_child(
             delta_text: None,
             status: Some(SessionStatus::Idle),
             error: None,
+            context_usage: latest_context,
+            queued_prompts: None,
         });
     } else {
         let err_msg = if stderr_text.trim().is_empty() {
@@ -591,38 +1366,195 @@ pub async fn stream_child(
             delta_text: None,
             status: Some(SessionStatus::Error),
             error: Some(err_msg),
+            context_usage: latest_context,
+            queued_prompts: None,
         });
     }
     Ok(())
 }
 
-fn parse_cb_stream_event(v: &Value) -> Option<TranscriptEntry> {
-    if let Some(entry) = parse_cb_line(v) {
-        return Some(entry);
+fn extract_stream_context_usage(v: &Value) -> Option<ContextUsageInfo> {
+    let meta = v.get("_meta");
+    let ctx_used = meta
+        .and_then(|m| m.get("codebuddy.ai/contextUsed"))
+        .and_then(|x| x.as_u64());
+    let usage = v.get("usage").or_else(|| {
+        meta.and_then(|m| m.get("codebuddy.ai/turnUsage"))
+            .and_then(|t| t.get("total"))
+            .and_then(|t| t.get("usage"))
+    });
+    let input = usage
+        .and_then(|u| u.get("input_tokens"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let output = usage
+        .and_then(|u| u.get("output_tokens"))
+        .and_then(|x| x.as_u64());
+    let cached = usage
+        .and_then(|u| u.get("cache_read_input_tokens"))
+        .and_then(|x| x.as_u64());
+
+    let max_tokens = v
+        .get("modelUsage")
+        .and_then(|m| m.as_object())
+        .and_then(|obj| obj.values().next())
+        .and_then(|m| m.get("contextWindow"))
+        .and_then(|x| x.as_u64());
+
+    let used_tokens = ctx_used.unwrap_or(input);
+    if used_tokens == 0 && max_tokens.is_none() {
+        return None;
     }
+    Some(ContextUsageInfo {
+        used_tokens,
+        max_tokens,
+        total_tokens: Some(used_tokens + output.unwrap_or(0)),
+        cached_tokens: cached,
+        output_tokens: output,
+        credits_used: None,
+    })
+}
+
+fn parse_cb_stream_events(v: &Value, last_assistant_text: &mut String) -> Vec<TranscriptEntry> {
+    let legacy = parse_cb_line(v);
+    if !legacy.is_empty() {
+        return legacy;
+    }
+
+    let mut out = Vec::new();
     let now_ms = chrono::Utc::now().timestamp_millis();
     match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
         "assistant" => {
-            let msg = v.get("message")?;
-            let text = extract_cb_content(msg);
-            if text.is_empty() {
-                return None;
+            let Some(msg) = v.get("message") else {
+                return out;
+            };
+            let base_id = v
+                .get("uuid")
+                .or_else(|| msg.get("id"))
+                .and_then(|x| x.as_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let model = msg
+                .get("model")
+                .and_then(|x| x.as_str())
+                .map(normalize_cli_model);
+
+            if let Some(arr) = msg.get("content").and_then(|x| x.as_array()) {
+                for (i, block) in arr.iter().enumerate() {
+                    match block.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+                        "thinking" => {
+                            let txt = block
+                                .get("thinking")
+                                .or_else(|| block.get("text"))
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .trim();
+                            if !txt.is_empty() {
+                                out.push(TranscriptEntry {
+                                    id: format!("{base_id}-think-{i}"),
+                                    kind: EntryKind::Thinking,
+                                    text: truncate_str(txt, 2000),
+                                    tool_name: None,
+                                    tool_args: None,
+                                    tool_output: None,
+                                    status: None,
+                                    timestamp_ms: Some(now_ms),
+                                    model: model.clone(),
+                                });
+                            }
+                        }
+                        "tool_use" => {
+                            let name = block
+                                .get("name")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("Tool")
+                                .to_owned();
+                            let args = block
+                                .get("input")
+                                .map(|a| truncate_str(&a.to_string(), 1500));
+                            let label = args
+                                .as_deref()
+                                .map(|a| compact_title(a, 100))
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| name.clone());
+                            out.push(TranscriptEntry {
+                                id: block
+                                    .get("id")
+                                    .and_then(|x| x.as_str())
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| format!("{base_id}-tool-{i}")),
+                                kind: EntryKind::ToolCall,
+                                text: label,
+                                tool_name: Some(name),
+                                tool_args: args,
+                                tool_output: None,
+                                status: Some("running".into()),
+                                timestamp_ms: Some(now_ms),
+                                model: model.clone(),
+                            });
+                        }
+                        "text" | "output_text" => {
+                            let txt = block
+                                .get("text")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .trim();
+                            if !txt.is_empty() {
+                                *last_assistant_text = txt.to_owned();
+                                out.push(TranscriptEntry {
+                                    id: format!("{base_id}-text-{i}"),
+                                    kind: EntryKind::Assistant,
+                                    text: txt.to_owned(),
+                                    tool_name: None,
+                                    tool_args: None,
+                                    tool_output: None,
+                                    status: None,
+                                    timestamp_ms: Some(now_ms),
+                                    model: model.clone(),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
-            Some(TranscriptEntry {
-                id: msg
-                    .get("id")
-                    .and_then(|x| x.as_str())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-                kind: EntryKind::Assistant,
-                text,
-                tool_name: None,
-                tool_args: None,
-                tool_output: None,
-                status: None,
-                timestamp_ms: Some(now_ms),
-                model: msg.get("model").and_then(|x| x.as_str()).map(str::to_owned),
-            })
+        }
+        "user" => {
+            if let Some(arr) = v
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|x| x.as_array())
+            {
+                for (i, block) in arr.iter().enumerate() {
+                    if block.get("type").and_then(|x| x.as_str()) == Some("tool_result") {
+                        let output = block
+                            .get("content")
+                            .map(|c| {
+                                if let Some(s) = c.as_str() {
+                                    truncate_str(s, 2500)
+                                } else {
+                                    truncate_str(&c.to_string(), 2500)
+                                }
+                            })
+                            .unwrap_or_default();
+                        let is_err = block
+                            .get("is_error")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(false);
+                        out.push(TranscriptEntry {
+                            id: format!("cb-toolres-{now_ms}-{i}"),
+                            kind: EntryKind::ToolResult,
+                            text: compact_title(&output, 100),
+                            tool_name: Some("ToolResult".into()),
+                            tool_args: None,
+                            tool_output: Some(output),
+                            status: Some(if is_err { "error" } else { "completed" }.into()),
+                            timestamp_ms: Some(now_ms),
+                            model: None,
+                        });
+                    }
+                }
+            }
         }
         "result" => {
             let text = v
@@ -630,21 +1562,26 @@ fn parse_cb_stream_event(v: &Value) -> Option<TranscriptEntry> {
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .trim();
-            if text.is_empty() {
-                return None;
+            if !text.is_empty() && text != last_assistant_text.trim() {
+                *last_assistant_text = text.to_owned();
+                out.push(TranscriptEntry {
+                    id: v
+                        .get("uuid")
+                        .and_then(|x| x.as_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                    kind: EntryKind::Assistant,
+                    text: text.to_owned(),
+                    tool_name: None,
+                    tool_args: None,
+                    tool_output: None,
+                    status: Some("completed".into()),
+                    timestamp_ms: Some(now_ms),
+                    model: None,
+                });
             }
-            Some(TranscriptEntry {
-                id: uuid::Uuid::new_v4().to_string(),
-                kind: EntryKind::Assistant,
-                text: text.to_owned(),
-                tool_name: None,
-                tool_args: None,
-                tool_output: None,
-                status: Some("completed".into()),
-                timestamp_ms: Some(now_ms),
-                model: None,
-            })
         }
-        _ => None,
+        _ => {}
     }
+    out
 }

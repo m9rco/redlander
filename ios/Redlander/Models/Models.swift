@@ -224,6 +224,185 @@ enum SessionStatus: String, Codable, Hashable {
     }
 }
 
+enum TokenFormatter {
+    static func compact(_ count: UInt64) -> String {
+        if count >= 1_000_000 {
+            let val = Double(count) / 1_000_000.0
+            return val >= 10 ? String(format: "%.0fM", val) : String(format: "%.1fM", val)
+        }
+        if count >= 1_000 {
+            let val = Double(count) / 1_000.0
+            return val >= 100 ? String(format: "%.0fk", val) : String(format: "%.1fk", val)
+        }
+        return "\(count)"
+    }
+
+    static func credits(_ value: Double) -> String {
+        if value >= 10_000 {
+            return String(format: "%.1fk", value / 1_000.0)
+        }
+        if value >= 100 {
+            return String(format: "%.0f", value)
+        }
+        if value == floor(value) {
+            return String(format: "%.0f", value)
+        }
+        return String(format: "%.2f", value)
+    }
+}
+
+struct AgentModelOption: Codable, Identifiable, Hashable {
+    let id: String
+    let displayName: String
+    let provider: String?
+    let contextWindow: UInt64?
+    let isDefault: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case displayName = "display_name"
+        case provider
+        case contextWindow = "context_window"
+        case isDefault = "is_default"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        displayName = try c.decode(String.self, forKey: .displayName)
+        provider = try c.decodeIfPresent(String.self, forKey: .provider)
+        contextWindow = try c.decodeIfPresent(UInt64.self, forKey: .contextWindow)
+        isDefault = try c.decodeIfPresent(Bool.self, forKey: .isDefault) ?? false
+    }
+
+    var shortContextBadge: String? {
+        guard let ctx = contextWindow, ctx > 0 else { return nil }
+        return TokenFormatter.compact(ctx)
+    }
+}
+
+struct AgentQuotaInfo: Codable, Hashable {
+    let planLabel: String?
+    let creditsRemaining: Double?
+    let creditsUsed: Double?
+    let creditsUnit: String?
+    let primaryUsedPercent: Double?
+    let primaryWindowLabel: String?
+    let primaryResetsAtMs: Int64?
+    let secondaryUsedPercent: Double?
+    let secondaryWindowLabel: String?
+    let secondaryResetsAtMs: Int64?
+    let note: String?
+    let updatedAtMs: Int64?
+
+    enum CodingKeys: String, CodingKey {
+        case planLabel = "plan_label"
+        case creditsRemaining = "credits_remaining"
+        case creditsUsed = "credits_used"
+        case creditsUnit = "credits_unit"
+        case primaryUsedPercent = "primary_used_percent"
+        case primaryWindowLabel = "primary_window_label"
+        case primaryResetsAtMs = "primary_resets_at_ms"
+        case secondaryUsedPercent = "secondary_used_percent"
+        case secondaryWindowLabel = "secondary_window_label"
+        case secondaryResetsAtMs = "secondary_resets_at_ms"
+        case note
+        case updatedAtMs = "updated_at_ms"
+    }
+
+    var primaryRemainingPercent: Double? {
+        guard let used = primaryUsedPercent else { return nil }
+        return max(0, min(100, 100.0 - used))
+    }
+
+    var compactBadgeText: String? {
+        if let rem = creditsRemaining {
+            let cr = TokenFormatter.credits(rem)
+            if let usedPct = primaryUsedPercent, let win = primaryWindowLabel {
+                let left = Int(max(0, min(100, 100.0 - usedPct)).rounded())
+                return "\(cr) cr · \(left)% \(win)"
+            }
+            return "\(cr) cr left"
+        }
+        if let usedPct = primaryUsedPercent, let win = primaryWindowLabel {
+            let left = Int(max(0, min(100, 100.0 - usedPct)).rounded())
+            return "\(left)% left (\(win))"
+        }
+        if let used = creditsUsed, used > 0 {
+            return "\(TokenFormatter.credits(used)) cr used"
+        }
+        if let note, !note.isEmpty {
+            return note
+        }
+        return nil
+    }
+
+    var primaryResetDate: Date? {
+        guard let ms = primaryResetsAtMs, ms > 0 else { return nil }
+        return Date(timeIntervalSince1970: Double(ms) / 1000.0)
+    }
+}
+
+struct ContextUsageInfo: Codable, Hashable {
+    let usedTokens: UInt64
+    let maxTokens: UInt64?
+    let totalTokens: UInt64?
+    let cachedTokens: UInt64?
+    let outputTokens: UInt64?
+    let creditsUsed: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case usedTokens = "used_tokens"
+        case maxTokens = "max_tokens"
+        case totalTokens = "total_tokens"
+        case cachedTokens = "cached_tokens"
+        case outputTokens = "output_tokens"
+        case creditsUsed = "credits_used"
+    }
+
+    var usageFraction: Double? {
+        guard let maxTokens, maxTokens > 0, usedTokens > 0 else { return nil }
+        return min(1.0, max(0.0, Double(usedTokens) / Double(maxTokens)))
+    }
+
+    var percentInt: Int? {
+        guard let frac = usageFraction else { return nil }
+        return Int((frac * 100.0).rounded())
+    }
+
+    var compactSummary: String {
+        if let maxTokens, maxTokens > 0, usedTokens > 0 {
+            return "\(TokenFormatter.compact(usedTokens)) / \(TokenFormatter.compact(maxTokens))"
+        }
+        if usedTokens > 0 {
+            return "\(TokenFormatter.compact(usedTokens)) ctx"
+        }
+        if let totalTokens, totalTokens > 0 {
+            return "\(TokenFormatter.compact(totalTokens)) tot"
+        }
+        return "0 ctx"
+    }
+
+    var meterColor: Color {
+        guard let frac = usageFraction else { return .secondary }
+        if frac >= 0.85 { return .red }
+        if frac >= 0.65 { return .orange }
+        return .green
+    }
+}
+
+struct QueuedPrompt: Codable, Identifiable, Hashable {
+    let id: String
+    let prompt: String
+    let model: String?
+    let createdAtMs: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case id, prompt, model
+        case createdAtMs = "created_at_ms"
+    }
+}
+
 struct AgentRuntimeInfo: Codable, Identifiable, Hashable {
     var id: String { agent.rawValue }
     let agent: AgentKind
@@ -232,6 +411,9 @@ struct AgentRuntimeInfo: Codable, Identifiable, Hashable {
     let controllable: Bool
     let version: String?
     let detail: String?
+    let defaultModel: String?
+    let availableModels: [AgentModelOption]
+    let quota: AgentQuotaInfo?
 
     enum CodingKeys: String, CodingKey {
         case agent
@@ -240,6 +422,22 @@ struct AgentRuntimeInfo: Codable, Identifiable, Hashable {
         case controllable
         case version
         case detail
+        case defaultModel = "default_model"
+        case availableModels = "available_models"
+        case quota
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        agent = try c.decode(AgentKind.self, forKey: .agent)
+        displayName = try c.decode(String.self, forKey: .displayName)
+        installed = try c.decode(Bool.self, forKey: .installed)
+        controllable = try c.decode(Bool.self, forKey: .controllable)
+        version = try c.decodeIfPresent(String.self, forKey: .version)
+        detail = try c.decodeIfPresent(String.self, forKey: .detail)
+        defaultModel = try c.decodeIfPresent(String.self, forKey: .defaultModel)
+        availableModels = try c.decodeIfPresent([AgentModelOption].self, forKey: .availableModels) ?? []
+        quota = try c.decodeIfPresent(AgentQuotaInfo.self, forKey: .quota)
     }
 }
 
@@ -277,6 +475,9 @@ struct AgentSession: Codable, Identifiable, Hashable {
     var messageCount: Int
     var controllable: Bool
     var controlHint: String?
+    var contextUsage: ContextUsageInfo?
+    var source: String?
+    var queuedCount: Int
 
     enum CodingKeys: String, CodingKey {
         case id, agent, title, preview, cwd, status, model
@@ -284,11 +485,65 @@ struct AgentSession: Codable, Identifiable, Hashable {
         case messageCount = "message_count"
         case controllable
         case controlHint = "control_hint"
+        case contextUsage = "context_usage"
+        case source
+        case queuedCount = "queued_count"
+    }
+
+    init(
+        id: String,
+        agent: AgentKind,
+        title: String,
+        preview: String,
+        cwd: String,
+        status: SessionStatus,
+        model: String?,
+        updatedAtMs: Int64,
+        messageCount: Int,
+        controllable: Bool,
+        controlHint: String?,
+        contextUsage: ContextUsageInfo? = nil,
+        source: String? = nil,
+        queuedCount: Int = 0
+    ) {
+        self.id = id
+        self.agent = agent
+        self.title = title
+        self.preview = preview
+        self.cwd = cwd
+        self.status = status
+        self.model = model
+        self.updatedAtMs = updatedAtMs
+        self.messageCount = messageCount
+        self.controllable = controllable
+        self.controlHint = controlHint
+        self.contextUsage = contextUsage
+        self.source = source
+        self.queuedCount = queuedCount
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        agent = try c.decode(AgentKind.self, forKey: .agent)
+        title = try c.decode(String.self, forKey: .title)
+        preview = try c.decode(String.self, forKey: .preview)
+        cwd = try c.decode(String.self, forKey: .cwd)
+        status = try c.decode(SessionStatus.self, forKey: .status)
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+        updatedAtMs = try c.decode(Int64.self, forKey: .updatedAtMs)
+        messageCount = try c.decode(Int.self, forKey: .messageCount)
+        controllable = try c.decode(Bool.self, forKey: .controllable)
+        controlHint = try c.decodeIfPresent(String.self, forKey: .controlHint)
+        contextUsage = try c.decodeIfPresent(ContextUsageInfo.self, forKey: .contextUsage)
+        source = try c.decodeIfPresent(String.self, forKey: .source)
+        queuedCount = try c.decodeIfPresent(Int.self, forKey: .queuedCount) ?? 0
     }
 
     var shortCwd: String {
         guard !cwd.isEmpty else { return "~" }
-        let parts = cwd.split(separator: "/")
+        let normalized = cwd.replacingOccurrences(of: "\\", with: "/")
+        let parts = normalized.split(separator: "/")
         if parts.count >= 2 {
             return parts.suffix(2).joined(separator: "/")
         }
@@ -336,15 +591,43 @@ struct TranscriptEntry: Codable, Identifiable, Hashable {
 struct SessionDetail: Codable, Hashable {
     var session: AgentSession
     var entries: [TranscriptEntry]
+    var queuedPrompts: [QueuedPrompt]
+
+    enum CodingKeys: String, CodingKey {
+        case session, entries
+        case queuedPrompts = "queued_prompts"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        session = try c.decode(AgentSession.self, forKey: .session)
+        entries = try c.decode([TranscriptEntry].self, forKey: .entries)
+        queuedPrompts = try c.decodeIfPresent([QueuedPrompt].self, forKey: .queuedPrompts) ?? []
+    }
 }
 
 struct SessionRunResult: Codable, Hashable {
     let sessionId: String
     let runId: String
+    let queued: Bool
+    let queueId: String?
+    let queueLength: Int
 
     enum CodingKeys: String, CodingKey {
         case sessionId = "session_id"
         case runId = "run_id"
+        case queued
+        case queueId = "queue_id"
+        case queueLength = "queue_length"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sessionId = try c.decode(String.self, forKey: .sessionId)
+        runId = try c.decode(String.self, forKey: .runId)
+        queued = try c.decodeIfPresent(Bool.self, forKey: .queued) ?? false
+        queueId = try c.decodeIfPresent(String.self, forKey: .queueId)
+        queueLength = try c.decodeIfPresent(Int.self, forKey: .queueLength) ?? 0
     }
 }
 
@@ -357,6 +640,8 @@ struct SessionStreamEvent: Codable, Hashable {
     let deltaText: String?
     let status: SessionStatus?
     let error: String?
+    let contextUsage: ContextUsageInfo?
+    let queuedPrompts: [QueuedPrompt]?
 
     enum CodingKeys: String, CodingKey {
         case agent
@@ -367,6 +652,8 @@ struct SessionStreamEvent: Codable, Hashable {
         case deltaText = "delta_text"
         case status
         case error
+        case contextUsage = "context_usage"
+        case queuedPrompts = "queued_prompts"
     }
 }
 

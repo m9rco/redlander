@@ -6,7 +6,9 @@ struct SessionListView: View {
 
     @State private var selectedFilter: AgentKind? = nil
     @State private var searchText: String = ""
+    @State private var newSessionAgent: AgentKind? = nil
     @State private var showNewSessionSheet = false
+    @State private var inspectedAgent: AgentKind? = nil
     @State private var pushedSession: AgentSession?
 
     private var filteredSessions: [AgentSession] {
@@ -21,8 +23,13 @@ struct SessionListView: View {
             return session.title.lowercased().contains(q)
                 || session.preview.lowercased().contains(q)
                 || session.cwd.lowercased().contains(q)
+                || (session.model?.lowercased().contains(q) ?? false)
                 || session.agent.displayName.lowercased().contains(q)
         }
+    }
+
+    private var runningCount: Int {
+        store.sessions.filter { $0.status == .running }.count
     }
 
     private func count(for agent: AgentKind?) -> Int {
@@ -31,62 +38,47 @@ struct SessionListView: View {
     }
 
     var body: some View {
-        List {
-            connectionBannerSection
+        ZStack(alignment: .bottomTrailing) {
+            List {
+                connectionDashboardSection
 
-            if let overview = store.hostOverview {
-                agentStatusSection(overview: overview)
+                if let overview = store.hostOverview {
+                    agentCockpitSection(overview: overview)
+                }
+
+                filterSection
+
+                sessionsSection
+            }
+            .listStyle(.insetGrouped)
+            .safeAreaInset(edge: .bottom) {
+                Color.clear.frame(height: 54)
             }
 
-            filterSection
-
-            Section {
-                if store.isLoadingSessions && store.sessions.isEmpty {
-                    HStack {
-                        Spacer()
-                        ProgressView("Decrypting agent sessions…")
-                        Spacer()
-                    }
-                    .padding(.vertical, 24)
-                } else if filteredSessions.isEmpty {
-                    ContentUnavailableView(
-                        "No Active Sessions",
-                        systemImage: "tray",
-                        description: Text("Showing sessions from the last 30 days. Tap compose to start a new Codex, Antigravity, or CodeBuddy task.")
-                    )
-                    .listRowBackground(Color.clear)
-                } else {
-                    ForEach(filteredSessions) { session in
-                        NavigationLink(value: session) {
-                            SessionRowView(session: session)
-                        }
-                    }
+            if store.connectionState.isConnected {
+                Button {
+                    Haptics.impact(.medium)
+                    newSessionAgent = selectedFilter
+                    showNewSessionSheet = true
+                } label: {
+                    Label("New Session", systemImage: "plus")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .background(
+                            (selectedFilter?.tint ?? Color.accentColor).gradient,
+                            in: Capsule()
+                        )
+                        .shadow(color: .black.opacity(0.22), radius: 10, y: 4)
                 }
-            } header: {
-                HStack {
-                    Text("Sessions (\(filteredSessions.count))")
-                    Spacer()
-                    if store.isLoadingSessions {
-                        ProgressView().scaleEffect(0.75)
-                    }
-                }
-            } footer: {
-                HStack {
-                    Text(store.includeOlderSessions ? "Showing all history" : "Filtered to last 30 days")
-                    Spacer()
-                    Button(store.includeOlderSessions ? "Recent 30d only" : "Show older") {
-                        Haptics.selection()
-                        store.includeOlderSessions.toggle()
-                        Task { await store.refreshSessions() }
-                    }
-                    .font(.caption2.weight(.semibold))
-                }
+                .padding(.trailing, 18)
+                .padding(.bottom, 14)
             }
         }
-        .listStyle(.insetGrouped)
         .navigationTitle(host.name)
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $searchText, prompt: "Search sessions, paths, or agents")
+        .searchable(text: $searchText, prompt: "Search sessions, models, or paths")
         .refreshable {
             Haptics.impact(.light)
             await store.refreshSessions()
@@ -98,9 +90,18 @@ struct SessionListView: View {
             ConversationView(initialSession: session, skipInitialFetch: true)
         }
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
                     Haptics.impact(.light)
+                    Task { await store.refreshSessions() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .disabled(!store.connectionState.isConnected)
+
+                Button {
+                    Haptics.impact(.light)
+                    newSessionAgent = selectedFilter
                     showNewSessionSheet = true
                 } label: {
                     Image(systemName: "square.and.pencil")
@@ -109,9 +110,19 @@ struct SessionListView: View {
             }
         }
         .sheet(isPresented: $showNewSessionSheet) {
-            NewSessionSheet { created in
+            NewSessionSheet(initialAgent: newSessionAgent) { created in
                 pushedSession = created
             }
+        }
+        .sheet(item: $inspectedAgent) { kind in
+            AgentInspectorSheet(
+                agent: kind,
+                session: nil,
+                onStartNewSession: { agentKind, _ in
+                    newSessionAgent = agentKind
+                    showNewSessionSheet = true
+                }
+            )
         }
         .task {
             if store.activeHost?.id != host.id || !store.connectionState.isConnected {
@@ -120,19 +131,22 @@ struct SessionListView: View {
         }
     }
 
+    // MARK: - Connection Header
+
     @ViewBuilder
-    private var connectionBannerSection: some View {
+    private var connectionDashboardSection: some View {
         Section {
-            HStack(spacing: 10) {
-                statusDot
-                VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 12) {
+                statusBadgeIcon
+
+                VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Text(statusTitle)
                             .font(.subheadline.weight(.semibold))
                         if case let .connected(_, route) = store.connectionState {
                             Label(route.label, systemImage: route.isLAN ? "bolt.fill" : "cloud.fill")
                                 .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 6)
+                                .padding(.horizontal, 7)
                                 .padding(.vertical, 2)
                                 .background(
                                     (route.isLAN ? Color.green : Color.blue).opacity(0.14),
@@ -141,17 +155,25 @@ struct SessionListView: View {
                                 .foregroundStyle(route.isLAN ? .green : .blue)
                         }
                     }
-                    HStack(spacing: 4) {
+
+                    HStack(spacing: 6) {
                         Image(systemName: "lock.shield.fill")
                             .font(.caption2)
                             .foregroundStyle(.green)
-                        Text("\(activeSubtitle) · E2E Pinned")
+                        Text(activeSubtitle)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                        if runningCount > 0 {
+                            Text("· \(runningCount) active")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.orange)
+                        }
                     }
                 }
+
                 Spacer()
+
                 if case .failed = store.connectionState {
                     Button("Reconnect") {
                         Haptics.impact(.medium)
@@ -159,28 +181,20 @@ struct SessionListView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                } else if case let .connected(_, route) = store.connectionState {
-                    if !route.isLAN, !(store.hostOverview?.lanEndpoints ?? []).isEmpty {
-                        Button {
-                            Haptics.impact(.medium)
-                            Task { await store.connect(to: host, preserveSessionState: true) }
-                        } label: {
-                            Label("LAN", systemImage: "bolt.fill")
-                                .font(.caption2.weight(.semibold))
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.green)
-                        .controlSize(.small)
-                    } else {
-                        Button {
-                            Haptics.impact(.light)
-                            Task { await store.refreshSessions() }
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                } else if case let .connected(_, route) = store.connectionState,
+                          !route.isLAN,
+                          !(store.hostOverview?.lanEndpoints ?? []).isEmpty
+                {
+                    Button {
+                        Haptics.impact(.medium)
+                        Task { await store.connect(to: host, preserveSessionState: true) }
+                    } label: {
+                        Label("LAN", systemImage: "bolt.fill")
+                            .font(.caption2.weight(.semibold))
                     }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                    .controlSize(.small)
                 }
             }
             if case let .failed(reason) = store.connectionState {
@@ -191,6 +205,34 @@ struct SessionListView: View {
         }
     }
 
+    @ViewBuilder
+    private var statusBadgeIcon: some View {
+        switch store.connectionState {
+        case .connected:
+            Image(systemName: "antenna.radiowaves.left.and.right")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.green)
+                .frame(width: 34, height: 34)
+                .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+        case .connecting:
+            ProgressView()
+                .frame(width: 34, height: 34)
+                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+        case .failed:
+            Image(systemName: "wifi.exclamationmark")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.red)
+                .frame(width: 34, height: 34)
+                .background(Color.red.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+        case .disconnected:
+            Image(systemName: "bolt.slash")
+                .font(.subheadline)
+                .foregroundStyle(.gray)
+                .frame(width: 34, height: 34)
+                .background(Color.gray.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+        }
+    }
+
     private var activeSubtitle: String {
         if case let .connected(_, route) = store.connectionState {
             return route.detail
@@ -198,37 +240,36 @@ struct SessionListView: View {
         return host.mode.subtitle
     }
 
+    private var statusTitle: String {
+        switch store.connectionState {
+        case let .connected(ms, _): return "E2E Connected · \(ms)ms"
+        case .connecting: return "Handshaking E2E…"
+        case .failed: return "Disconnected"
+        case .disconnected: return "Offline"
+        }
+    }
+
+    // MARK: - Agent Cockpit Cards (Status + Models + Quota/Credits)
+
     @ViewBuilder
-    private func agentStatusSection(overview: HostOverview) -> some View {
-        Section("Local Agent Runtimes") {
+    private func agentCockpitSection(overview: HostOverview) -> some View {
+        Section {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
                     ForEach(overview.agents) { info in
-                        HStack(spacing: 8) {
-                            Image(systemName: info.agent.iconName)
-                                .font(.subheadline)
-                                .foregroundStyle(info.agent.tint)
-                                .frame(width: 28, height: 28)
-                                .background(info.agent.tint.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(info.displayName)
-                                    .font(.caption.weight(.semibold))
-                                HStack(spacing: 4) {
-                                    Circle()
-                                        .fill(info.controllable ? .green : (info.installed ? .orange : .gray))
-                                        .frame(width: 6, height: 6)
-                                    Text(info.controllable ? "Ready" : (info.installed ? "Read-only" : "Offline"))
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
+                        AgentCockpitCard(
+                            info: info,
+                            sessionCount: count(for: info.agent),
+                            isFiltered: selectedFilter == info.agent,
+                            onInspect: {
+                                Haptics.impact(.light)
+                                inspectedAgent = info.agent
+                            },
+                            onNewSession: {
+                                Haptics.impact(.medium)
+                                newSessionAgent = info.agent
+                                showNewSessionSheet = true
                             }
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12)
-                                .stroke(info.agent.tint.opacity(0.22), lineWidth: 1)
                         )
                     }
                 }
@@ -236,8 +277,19 @@ struct SessionListView: View {
             }
             .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
             .listRowBackground(Color.clear)
+        } header: {
+            HStack {
+                Text("Agents & Quota")
+                Spacer()
+                Text("Tap card for models & credits")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .textCase(nil)
+            }
         }
     }
+
+    // MARK: - Filter Pills
 
     private var filterSection: some View {
         Section {
@@ -265,34 +317,177 @@ struct SessionListView: View {
                     }
                 }
             }
-            .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+            .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
             .listRowBackground(Color.clear)
         }
     }
 
-    @ViewBuilder
-    private var statusDot: some View {
-        switch store.connectionState {
-        case .connected:
-            Circle().fill(.green).frame(width: 10, height: 10)
-        case .connecting:
-            ProgressView().scaleEffect(0.75)
-        case .failed:
-            Circle().fill(.red).frame(width: 10, height: 10)
-        case .disconnected:
-            Circle().fill(.gray).frame(width: 10, height: 10)
-        }
-    }
+    // MARK: - Sessions List
 
-    private var statusTitle: String {
-        switch store.connectionState {
-        case let .connected(ms, _): return "Connected · \(ms) ms"
-        case .connecting: return "Establishing E2E Tunnel…"
-        case .failed: return "Disconnected"
-        case .disconnected: return "Not Connected"
+    private var sessionsSection: some View {
+        Section {
+            if store.isLoadingSessions && store.sessions.isEmpty {
+                HStack {
+                    Spacer()
+                    ProgressView("Decrypting agent sessions…")
+                    Spacer()
+                }
+                .padding(.vertical, 24)
+            } else if filteredSessions.isEmpty {
+                ContentUnavailableView(
+                    "No Active Sessions",
+                    systemImage: "tray",
+                    description: Text("Showing sessions from the last 30 days. Tap New Session to launch a Codex, Antigravity, or CodeBuddy task.")
+                )
+                .listRowBackground(Color.clear)
+            } else {
+                ForEach(filteredSessions) { session in
+                    NavigationLink(value: session) {
+                        SessionRowView(session: session)
+                    }
+                }
+            }
+        } header: {
+            HStack {
+                Text("Sessions (\(filteredSessions.count))")
+                Spacer()
+                if store.isLoadingSessions {
+                    ProgressView().scaleEffect(0.75)
+                }
+            }
+        } footer: {
+            HStack {
+                Text(store.includeOlderSessions ? "Showing all history" : "Active within last 30 days")
+                Spacer()
+                Button(store.includeOlderSessions ? "Recent 30d only" : "Show older") {
+                    Haptics.selection()
+                    store.includeOlderSessions.toggle()
+                    Task { await store.refreshSessions() }
+                }
+                .font(.caption2.weight(.semibold))
+            }
         }
     }
 }
+
+// MARK: - Agent Cockpit Card
+
+private struct AgentCockpitCard: View {
+    let info: AgentRuntimeInfo
+    let sessionCount: Int
+    let isFiltered: Bool
+    let onInspect: () -> Void
+    let onNewSession: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                Image(systemName: info.agent.iconName)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(info.agent.tint)
+                    .frame(width: 30, height: 30)
+                    .background(info.agent.tint.opacity(0.15), in: RoundedRectangle(cornerRadius: 9))
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(info.displayName)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.primary)
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(info.controllable ? .green : (info.installed ? .orange : .gray))
+                            .frame(width: 6, height: 6)
+                        Text(info.controllable ? "Ready · \(sessionCount)" : (info.installed ? "Read-only" : "Offline"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                if info.controllable {
+                    Button(action: onNewSession) {
+                        Image(systemName: "plus")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(info.agent.tint)
+                            .frame(width: 24, height: 24)
+                            .background(info.agent.tint.opacity(0.14), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("New \(info.displayName) Session")
+                }
+            }
+
+            // Default model pill
+            HStack(spacing: 5) {
+                Image(systemName: "cpu")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                Text(info.defaultModel ?? "Default model")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                if !info.availableModels.isEmpty {
+                    Spacer(minLength: 2)
+                    Text("\(info.availableModels.count)m")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
+            // Quota / Credits strip
+            if let quota = info.quota {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 4) {
+                        Image(systemName: quota.creditsRemaining != nil ? "creditcard.fill" : "gauge.medium")
+                            .font(.system(size: 10))
+                            .foregroundStyle(quotaAccent(quota))
+                        Text(quota.compactBadgeText ?? "Active")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(quotaAccent(quota))
+                            .lineLimit(1)
+                    }
+                    if let usedPct = quota.primaryUsedPercent {
+                        let frac = min(1.0, max(0.0, usedPct / 100.0))
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(Color.secondary.opacity(0.16))
+                                Capsule()
+                                    .fill(quotaAccent(quota))
+                                    .frame(width: max(4, geo.size.width * frac))
+                            }
+                        }
+                        .frame(height: 4)
+                    }
+                }
+            }
+        }
+        .padding(11)
+        .frame(width: 196, alignment: .leading)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 15))
+        .overlay(
+            RoundedRectangle(cornerRadius: 15)
+                .stroke(
+                    isFiltered ? info.agent.tint : info.agent.tint.opacity(0.22),
+                    lineWidth: isFiltered ? 1.5 : 1
+                )
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 15))
+        .onTapGesture(perform: onInspect)
+    }
+
+    private func quotaAccent(_ quota: AgentQuotaInfo) -> Color {
+        if let used = quota.primaryUsedPercent {
+            if used >= 90 { return .red }
+            if used >= 70 { return .orange }
+            return .green
+        }
+        if quota.creditsRemaining != nil { return .green }
+        if quota.creditsUsed != nil { return .orange }
+        return .secondary
+    }
+}
+
+// MARK: - Filter Chip
 
 private struct FilterChip: View {
     let title: String
@@ -318,69 +513,142 @@ private struct FilterChip: View {
     }
 }
 
+// MARK: - Session Card Row
+
 private struct SessionRowView: View {
     let session: AgentSession
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 6) {
-                Label(session.agent.shortBadge, systemImage: session.agent.iconName)
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(session.agent.tint.opacity(0.15), in: Capsule())
-                    .foregroundStyle(session.agent.tint)
+    private var accentBarColor: Color {
+        switch session.status {
+        case .running: return .orange
+        case .error: return .red
+        default: return session.agent.tint.opacity(0.55)
+        }
+    }
 
-                if session.status == .running {
-                    HStack(spacing: 4) {
-                        ProgressView().scaleEffect(0.62)
-                        Text("Running")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.orange)
-                    }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.orange.opacity(0.12), in: Capsule())
-                } else if session.status == .error {
-                    Label("Error", systemImage: "exclamationmark.circle.fill")
+    var body: some View {
+        HStack(spacing: 10) {
+            RoundedRectangle(cornerRadius: 2)
+                .fill(accentBarColor)
+                .frame(width: 3.5)
+                .frame(maxHeight: .infinity)
+                .padding(.vertical, 2)
+
+            VStack(alignment: .leading, spacing: 6) {
+                // Header metadata strip
+                HStack(spacing: 6) {
+                    Label(session.agent.shortBadge, systemImage: session.agent.iconName)
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.red)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(session.agent.tint.opacity(0.15), in: Capsule())
+                        .foregroundStyle(session.agent.tint)
+
+                    if session.source == "workbuddy" {
+                        Text("WorkBuddy")
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.purple.opacity(0.12), in: Capsule())
+                            .foregroundStyle(.purple)
+                    }
+
+                    if session.status == .running {
+                        HStack(spacing: 3) {
+                            ProgressView().scaleEffect(0.58)
+                            Text("Running")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.orange)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.12), in: Capsule())
+                    } else if session.status == .error {
+                        Label("Error", systemImage: "exclamationmark.circle.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.red)
+                    }
+
+                    if session.queuedCount > 0 {
+                        Label("\(session.queuedCount)", systemImage: "clock.badge.fill")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.blue.opacity(0.14), in: Capsule())
+                            .foregroundStyle(.blue)
+                    }
+
+                    Spacer()
+
+                    Text(session.updatedDate, style: .relative)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
 
-                Spacer()
-
-                Text(session.updatedDate, style: .relative)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-
-            Text(session.title.isEmpty ? session.id : session.title)
-                .font(.subheadline.weight(.semibold))
-                .lineLimit(2)
-
-            if !session.preview.isEmpty && session.preview != session.title {
-                Text(session.preview)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                // Title & Preview
+                Text(session.title.isEmpty ? session.id : session.title)
+                    .font(.subheadline.weight(.semibold))
                     .lineLimit(2)
-            }
 
-            HStack(spacing: 6) {
-                Image(systemName: "folder.fill")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                Text(session.shortCwd)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                if let model = session.model, !model.isEmpty {
-                    Spacer()
-                    Label(model, systemImage: "cpu")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                if !session.preview.isEmpty && session.preview != session.title {
+                    Text(session.preview)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                // Footer: Workspace + Model + Live Context Usage Bar
+                HStack(spacing: 8) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "folder.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                        Text(session.shortCwd)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    if let model = session.model, !model.isEmpty {
+                        Text(model)
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color(.tertiarySystemFill), in: Capsule())
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if let ctx = session.contextUsage, ctx.usedTokens > 0 {
+                        ContextMiniMeter(context: ctx)
+                    }
                 }
             }
         }
         .padding(.vertical, 4)
+    }
+}
+
+private struct ContextMiniMeter: View {
+    let context: ContextUsageInfo
+
+    var body: some View {
+        HStack(spacing: 5) {
+            if let frac = context.usageFraction {
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.secondary.opacity(0.18))
+                        .frame(width: 28, height: 5)
+                    Capsule()
+                        .fill(context.meterColor)
+                        .frame(width: max(3, 28 * frac), height: 5)
+                }
+            }
+            Text(context.percentInt.map { "\($0)%" } ?? TokenFormatter.compact(context.usedTokens))
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundStyle(context.meterColor)
+        }
     }
 }
