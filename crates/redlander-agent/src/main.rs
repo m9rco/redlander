@@ -64,6 +64,9 @@ enum Command {
     ServePaired {
         /// Path to paired host.json (under ~/.config/redlander/paired/<center>-<port>/host.json)
         config_path: PathBuf,
+        /// Local LAN E2E direct port for low-latency same-Wi-Fi acceleration (0 to disable)
+        #[arg(long, default_value_t = 7890)]
+        lan_port: u16,
     },
 
     /// Serve direct LAN E2E connections (great for local Wi-Fi testing without a public center)
@@ -91,6 +94,9 @@ enum Command {
         agent: Option<AgentArg>,
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Hide inactive sessions older than this many days (0 to include all)
+        #[arg(long, default_value_t = 30)]
+        max_age_days: u32,
         #[arg(long, default_value_t = false)]
         json: bool,
     },
@@ -147,9 +153,13 @@ async fn main() -> Result<()> {
             transport::pair_with_center(&center, port, name, insecure_ws, !no_serve).await?;
         }
 
-        Command::ServePaired { config_path } => {
+        Command::ServePaired {
+            config_path,
+            lan_port,
+        } => {
             let cfg = config::load_paired_config(&config_path)?;
-            transport::serve_paired(cfg).await?;
+            let port_opt = if lan_port == 0 { None } else { Some(lan_port) };
+            transport::serve_paired(cfg, port_opt).await?;
         }
 
         Command::ServeLan {
@@ -190,11 +200,21 @@ async fn main() -> Result<()> {
             }
         }
 
-        Command::Sessions { agent, limit, json } => {
+        Command::Sessions {
+            agent,
+            limit,
+            max_age_days,
+            json,
+        } => {
             let identity = config::load_or_create_host_identity()?;
             let mgr = AgentManager::new(identity.fingerprint());
+            let age_opt = if max_age_days == 0 {
+                None
+            } else {
+                Some(max_age_days)
+            };
             let list = mgr
-                .list_sessions(agent.map(Into::into), limit, false)
+                .list_sessions(agent.map(Into::into), limit, false, age_opt)
                 .await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&list)?);

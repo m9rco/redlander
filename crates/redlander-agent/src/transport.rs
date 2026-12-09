@@ -118,15 +118,40 @@ pub async fn pair_with_center(
     );
 
     if serve_after {
-        serve_paired(paired).await?;
+        serve_paired(paired, Some(7890)).await?;
     }
     Ok(())
 }
 
-/// Maintain 4 standby outbound WSS tunnels to redlander-center (exact tmux-link resilience model).
-pub async fn serve_paired(config: PairedHostConfig) -> Result<()> {
+/// Maintain 4 standby outbound WSS tunnels to redlander-center (exact tmux-link resilience model)
+/// AND optionally listen on a local LAN E2E port (`0.0.0.0:<lan_port>`) so phones on the same Wi-Fi
+/// get sub-10ms LAN-first connections with automatic fallback to the public center.
+pub async fn serve_paired(config: PairedHostConfig, lan_port: Option<u16>) -> Result<()> {
     let identity = Arc::new(load_or_create_host_identity()?);
-    let manager = AgentManager::new(identity.fingerprint());
+    let mut lan_listener: Option<TcpListener> = None;
+    let mut lan_endpoints: Vec<String> = Vec::new();
+
+    if let Some(port) = lan_port
+        && port > 0
+    {
+        match TcpListener::bind(("0.0.0.0", port)).await {
+            Ok(listener) => {
+                if let Some(lan_ip) = detect_lan_ip() {
+                    let url = format!("ws://{lan_ip}:{port}");
+                    eprintln!(
+                        "redlander-agent: LAN-first E2E listener active at {url}/redlander/direct"
+                    );
+                    lan_endpoints.push(url);
+                }
+                lan_listener = Some(listener);
+            }
+            Err(err) => {
+                eprintln!("redlander-agent: optional LAN listener on :{port} skipped ({err})");
+            }
+        }
+    }
+
+    let manager = AgentManager::with_lan_endpoints(identity.fingerprint(), lan_endpoints);
     let tunnel_url = config.ws_url("/redlander/tunnel");
 
     eprintln!(
@@ -135,6 +160,52 @@ pub async fn serve_paired(config: PairedHostConfig) -> Result<()> {
     );
 
     let mut handles = Vec::new();
+
+    // Optional co-hosted LAN E2E direct listener (pre-authorized phones only, full Redlander E2E v1).
+    if let Some(listener) = lan_listener {
+        let id_lan = identity.clone();
+        let mgr_lan = manager.clone();
+        handles.push(tokio::spawn(async move {
+            loop {
+                let Ok((socket, peer_addr)) = listener.accept().await else {
+                    sleep(Duration::from_millis(200)).await;
+                    continue;
+                };
+                let _ = socket.set_nodelay(true);
+                let id_key = id_lan.clone();
+                let mgr = mgr_lan.clone();
+                tokio::spawn(async move {
+                    #[allow(clippy::result_large_err)]
+                    let upgrade = tokio_tungstenite::accept_hdr_async_with_config(
+                        socket,
+                        |req: &WsRequest, response| {
+                            if req.uri().path() == "/redlander/direct" {
+                                Ok(response)
+                            } else {
+                                Err(Response::builder().status(404).body(None).unwrap())
+                            }
+                        },
+                        Some(websocket::ws_config()),
+                    );
+                    if let Ok(Ok(ws)) = timeout(Duration::from_secs(10), upgrade).await {
+                        let stream = websocket::byte_stream(ws);
+                        match handshake_host(stream, &id_key, is_phone_authorized).await {
+                            Ok(e2e_session) => {
+                                if let Err(err) = rpc::serve_connection(e2e_session, mgr).await {
+                                    eprintln!("redlander-agent [lan-fast {peer_addr}]: {err}");
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "redlander-agent [lan-fast {peer_addr}]: handshake rejected: {err}"
+                                );
+                            }
+                        }
+                    }
+                });
+            }
+        }));
+    }
     for slot in 0..STANDBY_TUNNELS {
         let url = tunnel_url.clone();
         let token = config.token.clone();

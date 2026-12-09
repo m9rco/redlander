@@ -7,6 +7,8 @@ struct ConversationView: View {
 
     @State private var draft: String = ""
     @State private var showJumpToBottom = false
+    @State private var showAllToolDetails = false
+    @State private var didInitialScroll = false
     @FocusState private var composerFocused: Bool
 
     private var session: AgentSession {
@@ -26,6 +28,46 @@ struct ConversationView: View {
         QuickChip(title: "Run Tests", icon: "checkmark.seal.fill", prompt: "Run tests and verify"),
         QuickChip(title: "Next Steps", icon: "list.bullet.clipboard", prompt: "Stop and explain next steps"),
     ]
+
+    private enum DisplayItem: Identifiable {
+        case single(TranscriptEntry)
+        case toolGroup(id: String, items: [TranscriptEntry])
+
+        var id: String {
+            switch self {
+            case let .single(e): return e.id
+            case let .toolGroup(id, _): return id
+            }
+        }
+    }
+
+    /// Groups consecutive thinking/tool steps into a sleek collapsible pill when in Clean Mode.
+    private var displayItems: [DisplayItem] {
+        if showAllToolDetails {
+            return store.entries.map { .single($0) }
+        }
+        var out: [DisplayItem] = []
+        var bucket: [TranscriptEntry] = []
+
+        func flushBucket() {
+            guard !bucket.isEmpty else { return }
+            let groupId = "group-\(bucket.first!.id)"
+            out.append(.toolGroup(id: groupId, items: bucket))
+            bucket.removeAll()
+        }
+
+        for entry in store.entries {
+            switch entry.kind {
+            case .thinking, .toolCall, .toolResult, .fileChange:
+                bucket.append(entry)
+            case .user, .assistant, .system, .error:
+                flushBucket()
+                out.append(.single(entry))
+            }
+        }
+        flushBucket()
+        return out
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -88,9 +130,15 @@ struct ConversationView: View {
                             } else if store.entries.isEmpty {
                                 emptyTranscriptView
                             } else {
-                                ForEach(store.entries) { entry in
-                                    EntryBubbleView(entry: entry, agent: session.agent)
-                                        .id(entry.id)
+                                ForEach(displayItems) { item in
+                                    switch item {
+                                    case let .single(entry):
+                                        EntryBubbleView(entry: entry, agent: session.agent)
+                                            .id(entry.id)
+                                    case let .toolGroup(gid, items):
+                                        ToolStepGroupView(entries: items, agent: session.agent)
+                                            .id(gid)
+                                    }
                                 }
                             }
 
@@ -142,10 +190,20 @@ struct ConversationView: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 12)
                     }
+                    .refreshable {
+                        Haptics.impact(.light)
+                        await store.openSession(session)
+                    }
                     .scrollDismissesKeyboard(.interactively)
-                    .onChange(of: store.entries.count) { _, _ in
-                        withAnimation(.easeOut(duration: 0.22)) {
+                    .onChange(of: store.entries.count) { _, newCount in
+                        guard newCount > 0 else { return }
+                        if !didInitialScroll {
+                            didInitialScroll = true
                             proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                        } else {
+                            withAnimation(.easeOut(duration: 0.22)) {
+                                proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                            }
                         }
                     }
                     .onChange(of: store.streamingBuffer) { _, _ in
@@ -179,28 +237,37 @@ struct ConversationView: View {
         .navigationTitle(session.title.isEmpty ? session.agent.displayName : session.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                HStack(spacing: 10) {
-                    if session.status == .running {
-                        Button(role: .destructive) {
-                            Haptics.notify(.warning)
-                            Task { await store.cancelActiveRun() }
-                        } label: {
-                            Label("Stop", systemImage: "stop.circle.fill")
-                                .foregroundStyle(.red)
-                        }
-                    } else {
-                        Button {
-                            Haptics.impact(.light)
-                            Task { await store.openSession(session) }
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                        }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    Haptics.selection()
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showAllToolDetails.toggle()
+                    }
+                } label: {
+                    Image(systemName: showAllToolDetails ? "list.bullet.rectangle.portrait.fill" : "sparkles.rectangle.stack")
+                }
+                .accessibilityLabel(showAllToolDetails ? "Compact Tool Steps" : "Expand All Tool Steps")
+
+                if session.status == .running {
+                    Button(role: .destructive) {
+                        Haptics.notify(.warning)
+                        Task { await store.cancelActiveRun() }
+                    } label: {
+                        Label("Stop", systemImage: "stop.circle.fill")
+                            .foregroundStyle(.red)
+                    }
+                } else {
+                    Button {
+                        Haptics.impact(.light)
+                        Task { await store.openSession(session) }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
                     }
                 }
             }
         }
         .task {
+            didInitialScroll = false
             if !skipInitialFetch {
                 await store.openSession(initialSession)
             }
@@ -226,13 +293,22 @@ struct ConversationView: View {
 
             Spacer()
 
-            HStack(spacing: 4) {
-                Circle()
-                    .fill(statusColor)
-                    .frame(width: 7, height: 7)
-                Text(session.status.label)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
+            if case let .connected(ms, route) = store.connectionState {
+                HStack(spacing: 3) {
+                    Image(systemName: route.isLAN ? "bolt.fill" : "cloud.fill")
+                        .font(.system(size: 9))
+                        .foregroundStyle(route.isLAN ? .green : .blue)
+                    Text("\(route.label) · \(ms)ms")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                HStack(spacing: 4) {
+                    Circle().fill(statusColor).frame(width: 7, height: 7)
+                    Text(session.status.label)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .padding(.horizontal, 12)
@@ -343,6 +419,68 @@ struct ConversationView: View {
     }
 }
 
+/// Collapses consecutive intermediate reasoning / tool steps into a crisp expandable summary pill.
+private struct ToolStepGroupView: View {
+    let entries: [TranscriptEntry]
+    let agent: AgentKind
+
+    @State private var expanded = false
+
+    private var summaryTitle: String {
+        let toolNames = entries.compactMap { e -> String? in
+            if e.kind == .thinking { return "Thinking" }
+            if e.kind == .fileChange { return "FileChange" }
+            return e.toolName
+        }
+        var unique: [String] = []
+        for n in toolNames where !unique.contains(n) {
+            unique.append(n)
+        }
+        let preview = unique.prefix(3).joined(separator: ", ")
+        let suffix = unique.count > 3 ? " +\(unique.count - 3)" : ""
+        return preview.isEmpty ? "\(entries.count) steps" : "\(entries.count) steps · \(preview)\(suffix)"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                Haptics.selection()
+                withAnimation(.spring(duration: 0.22)) {
+                    expanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "gearshape.2.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(summaryTitle)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color(.tertiarySystemFill).opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
+            }
+            .buttonStyle(.plain)
+
+            if expanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(entries) { entry in
+                        EntryBubbleView(entry: entry, agent: agent)
+                    }
+                }
+                .padding(.leading, 8)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+    }
+}
+
 private struct EntryBubbleView: View {
     let entry: TranscriptEntry
     let agent: AgentKind
@@ -367,12 +505,19 @@ private struct EntryBubbleView: View {
                         .padding(.vertical, 10)
                         .background(agent.tint.gradient, in: RoundedRectangle(cornerRadius: 18))
 
-                    if let formattedTime {
-                        Text(formattedTime)
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                            .padding(.trailing, 4)
+                    HStack(spacing: 4) {
+                        if entry.status == "sending" {
+                            ProgressView().scaleEffect(0.55)
+                            Text("Sending…")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        } else if let formattedTime {
+                            Text(formattedTime)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
                     }
+                    .padding(.trailing, 4)
                 }
             }
 
@@ -430,7 +575,7 @@ private struct EntryBubbleView: View {
                     }
                     .padding(.leading, 4)
                 }
-                Spacer(minLength: 16)
+                Spacer(minLength: 10)
             }
 
         case .thinking:

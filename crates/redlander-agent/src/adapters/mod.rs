@@ -21,16 +21,22 @@ use tokio::sync::{Mutex, broadcast, oneshot};
 pub struct AgentManager {
     started_at: Instant,
     fingerprint: String,
+    lan_endpoints: Vec<String>,
     events_tx: broadcast::Sender<SessionStreamEvent>,
     active_runs: Mutex<HashMap<(AgentKind, String), oneshot::Sender<()>>>,
 }
 
 impl AgentManager {
     pub fn new(fingerprint: String) -> Arc<Self> {
+        Self::with_lan_endpoints(fingerprint, Vec::new())
+    }
+
+    pub fn with_lan_endpoints(fingerprint: String, lan_endpoints: Vec<String>) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(512);
         Arc::new(Self {
             started_at: Instant::now(),
             fingerprint,
+            lan_endpoints,
             events_tx,
             active_runs: Mutex::new(HashMap::new()),
         })
@@ -52,6 +58,7 @@ impl AgentManager {
             fingerprint: self.fingerprint.clone(),
             uptime_secs: self.started_at.elapsed().as_secs(),
             agents,
+            lan_endpoints: self.lan_endpoints.clone(),
         }
     }
 
@@ -60,6 +67,7 @@ impl AgentManager {
         filter_agent: Option<AgentKind>,
         limit: usize,
         include_archived: bool,
+        max_age_days: Option<u32>,
     ) -> Result<Vec<AgentSession>> {
         let limit = limit.clamp(1, 200);
         let running_keys: HashSet<(AgentKind, String)> =
@@ -90,6 +98,12 @@ impl AgentManager {
             if running_keys.contains(&(sess.agent, sess.id.clone())) {
                 sess.status = SessionStatus::Running;
             }
+        }
+        if let Some(days) = max_age_days
+            && days > 0
+        {
+            let cutoff_ms = chrono::Utc::now().timestamp_millis() - (days as i64) * 86_400_000;
+            all.retain(|s| s.status == SessionStatus::Running || s.updated_at_ms >= cutoff_ms);
         }
         all.sort_by_key(|a| std::cmp::Reverse(a.updated_at_ms));
         all.truncate(limit);
@@ -124,7 +138,7 @@ impl AgentManager {
     }
 
     pub async fn list_workspaces(&self) -> Result<Vec<String>> {
-        let sessions = self.list_sessions(None, 80, false).await?;
+        let sessions = self.list_sessions(None, 80, false, Some(30)).await?;
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for s in sessions {

@@ -291,7 +291,12 @@ fn parse_first_workspace(raw: &str) -> String {
     if let Ok(arr) = serde_json::from_str::<Vec<String>>(raw)
         && let Some(first) = arr.first()
     {
-        let stripped = first.strip_prefix("file://").unwrap_or(first);
+        let stripped = first
+            .strip_prefix("file://")
+            .unwrap_or(first)
+            .replace("%3A", ":")
+            .replace("%3a", ":")
+            .replace("%20", " ");
         // Convert Windows file:///C:/... URIs to C:/...
         if stripped.len() >= 3
             && stripped.starts_with('/')
@@ -300,7 +305,7 @@ fn parse_first_workspace(raw: &str) -> String {
         {
             return stripped[1..].to_owned();
         }
-        return stripped.to_owned();
+        return stripped;
     }
     String::new()
 }
@@ -318,12 +323,16 @@ fn parse_sqlite_timestamp_ms(s: &str) -> i64 {
 }
 
 pub fn transcript_path(session_id: &str) -> Result<PathBuf> {
-    Ok(agv_home()?
+    let logs_dir = agv_home()?
         .join("brain")
         .join(session_id)
         .join(".system_generated")
-        .join("logs")
-        .join("transcript.jsonl"))
+        .join("logs");
+    let full = logs_dir.join("transcript_full.jsonl");
+    if full.is_file() {
+        return Ok(full);
+    }
+    Ok(logs_dir.join("transcript.jsonl"))
 }
 
 pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
@@ -460,17 +469,34 @@ pub fn parse_agv_step(v: &Value) -> Vec<TranscriptEntry> {
                 }
             }
         }
+        "SYSTEM_MESSAGE" => {
+            if let Some(raw) = v.get("content").and_then(|x| x.as_str())
+                && let Some(msg) = extract_remote_user_message(raw)
+            {
+                out.push(TranscriptEntry {
+                    id: format!("agv-step-{step_idx}-remote-user"),
+                    kind: EntryKind::User,
+                    text: msg,
+                    tool_name: None,
+                    tool_args: None,
+                    tool_output: None,
+                    status,
+                    timestamp_ms: ts_ms,
+                    model: None,
+                });
+            }
+        }
         "GENERIC" => {
             if let Some(content) = v.get("content").and_then(|x| x.as_str()) {
-                let trimmed = content.trim();
-                if !trimmed.is_empty() {
+                let cleaned = strip_agv_tool_boilerplate(content);
+                if !cleaned.is_empty() {
                     out.push(TranscriptEntry {
                         id: format!("agv-step-{step_idx}-result"),
                         kind: EntryKind::ToolResult,
-                        text: compact_title(trimmed, 120),
+                        text: compact_title(&cleaned, 120),
                         tool_name: Some("Output".into()),
                         tool_args: None,
-                        tool_output: Some(truncate_str(trimmed, 2500)),
+                        tool_output: Some(truncate_str(&cleaned, 2500)),
                         status,
                         timestamp_ms: ts_ms,
                         model: None,
@@ -481,6 +507,39 @@ pub fn parse_agv_step(v: &Value) -> Vec<TranscriptEntry> {
         _ => {}
     }
     out
+}
+
+fn extract_remote_user_message(raw: &str) -> Option<String> {
+    // Parse messages sent via `agentapi send-message` (sender=system ... content=...)
+    let idx = raw.find(" content=")?;
+    let rest = &raw[idx + 9..];
+    let body = rest
+        .split("</SYSTEM_MESSAGE>")
+        .next()
+        .unwrap_or(rest)
+        .trim();
+    if body.is_empty()
+        || body.starts_with("[Notice]")
+        || body.starts_with("Task id ")
+        || body.starts_with("Background command is still running")
+    {
+        return None;
+    }
+    Some(body.to_owned())
+}
+
+fn strip_agv_tool_boilerplate(raw: &str) -> String {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            !l.is_empty()
+                && !l.starts_with("Created At:")
+                && !l.starts_with("Completed At:")
+                && *l != "OK"
+        })
+        .collect();
+    lines.join("\n")
 }
 
 fn clean_user_request_xml(raw: &str) -> String {

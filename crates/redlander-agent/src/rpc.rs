@@ -174,7 +174,7 @@ async fn dispatch(
                     serde_json::from_value(params)?
                 };
                 let sessions = manager
-                    .list_sessions(p.agent, p.limit, p.include_archived)
+                    .list_sessions(p.agent, p.limit, p.include_archived, p.max_age_days)
                     .await?;
                 Ok(json!({ "sessions": sessions }))
             }

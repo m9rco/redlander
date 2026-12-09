@@ -58,6 +58,8 @@ pub struct HostOverview {
     pub fingerprint: String,
     pub uptime_secs: u64,
     pub agents: Vec<AgentRuntimeInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lan_endpoints: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -173,10 +175,17 @@ pub struct SessionListParams {
     pub limit: usize,
     #[serde(default)]
     pub include_archived: bool,
+    /// Exclude inactive sessions older than this many days (default: 30; set 0 to disable).
+    #[serde(default = "default_max_age_days")]
+    pub max_age_days: Option<u32>,
 }
 
 fn default_list_limit() -> usize {
     60
+}
+
+fn default_max_age_days() -> Option<u32> {
+    Some(30)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

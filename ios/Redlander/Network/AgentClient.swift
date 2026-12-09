@@ -1,6 +1,30 @@
 import CryptoKit
 import Foundation
 
+enum ActiveRoute: Equatable, Sendable {
+    case lan(String)
+    case center(String)
+
+    var label: String {
+        switch self {
+        case .lan: return "LAN"
+        case .center: return "Center"
+        }
+    }
+
+    var isLAN: Bool {
+        if case .lan = self { return true }
+        return false
+    }
+
+    var detail: String {
+        switch self {
+        case let .lan(url): return url
+        case let .center(host): return host
+        }
+    }
+}
+
 enum AgentClientError: LocalizedError {
     case notConnected
     case invalidURL
@@ -82,16 +106,68 @@ actor AgentClient {
         )
     }
 
-    func connect(to host: HostProfile) async throws {
+    /// Connects with LAN-first fast probe (750ms) when cached LAN URLs exist, falling back to public center.
+    func connect(to host: HostProfile, preferLAN: Bool = true) async throws -> ActiveRoute {
         disconnect(notify: false)
 
+        let identity = try IdentityKeychain.shared.signingKey()
+
+        // 1. If we have cached LAN endpoints and this is a center-paired host, probe LAN first (fast path).
+        if preferLAN, case .center = host.mode, !host.cachedLanURLs.isEmpty {
+            for base in host.cachedLanURLs {
+                let clean = base.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                guard let lanURL = URL(string: "\(clean)/redlander/direct") else { continue }
+                if let (ws, state) = try? await performHandshakeWithTimeout(
+                    url: lanURL,
+                    identity: identity,
+                    expectedPin: host.pin,
+                    timeoutSeconds: 0.75
+                ) {
+                    self.stream = ws
+                    self.cipher = state
+                    startReceiveLoop(stream: ws, cipher: state)
+                    return .lan(clean)
+                }
+            }
+        }
+
+        // 2. Connect via primary configured mode (public center WSS or explicit LAN).
         guard let url = host.mode.directSocketURL else {
             throw AgentClientError.invalidURL
         }
-        let identity = try IdentityKeychain.shared.signingKey()
-        let ephemeral = Curve25519.KeyAgreement.PrivateKey()
+        let (ws, state) = try await performHandshakeWithTimeout(
+            url: url,
+            identity: identity,
+            expectedPin: host.pin,
+            timeoutSeconds: 12.0
+        )
+        self.stream = ws
+        self.cipher = state
+        startReceiveLoop(stream: ws, cipher: state)
 
-        let ws = WebSocketByteStream(url: url)
+        switch host.mode {
+        case let .center(centerHost, _, _, _):
+            return .center(centerHost)
+        case let .lan(wsBaseURL):
+            return .lan(wsBaseURL)
+        }
+    }
+
+    private func performHandshakeWithTimeout(
+        url: URL,
+        identity: Curve25519.Signing.PrivateKey,
+        expectedPin: String,
+        timeoutSeconds: TimeInterval
+    ) async throws -> (WebSocketByteStream, E2ECipherState) {
+        let ephemeral = Curve25519.KeyAgreement.PrivateKey()
+        let ws = WebSocketByteStream(url: url, timeoutInterval: max(2.0, timeoutSeconds))
+
+        let timeoutTask = Task {
+            try await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+            ws.close()
+        }
+        defer { timeoutTask.cancel() }
+
         do {
             let clientHello = try RedlanderCrypto.buildClientHello(
                 clientIdentity: identity,
@@ -104,11 +180,9 @@ actor AgentClient {
                 serverHello: serverHello,
                 clientIdentity: identity,
                 clientEphemeral: ephemeral,
-                expectedHostPin: host.pin
+                expectedHostPin: expectedPin
             )
-            self.stream = ws
-            self.cipher = state
-            startReceiveLoop(stream: ws, cipher: state)
+            return (ws, state)
         } catch {
             ws.close()
             throw error
@@ -250,8 +324,15 @@ actor AgentClient {
         return try JSONDecoder().decode(Resp.self, from: data).workspaces
     }
 
-    func listSessions(agent: AgentKind? = nil, limit: Int = 80) async throws -> [AgentSession] {
-        var params: [String: Any] = ["limit": limit]
+    func listSessions(
+        agent: AgentKind? = nil,
+        limit: Int = 80,
+        maxAgeDays: Int = 30
+    ) async throws -> [AgentSession] {
+        var params: [String: Any] = [
+            "limit": limit,
+            "max_age_days": maxAgeDays,
+        ]
         if let agent {
             params["agent"] = agent.rawValue
         }

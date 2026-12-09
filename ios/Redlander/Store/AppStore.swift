@@ -4,12 +4,17 @@ import SwiftUI
 enum ConnectionState: Equatable {
     case disconnected
     case connecting
-    case connected(latencyMs: Int)
+    case connected(latencyMs: Int, route: ActiveRoute)
     case failed(String)
 
     var isConnected: Bool {
         if case .connected = self { return true }
         return false
+    }
+
+    var activeRoute: ActiveRoute? {
+        if case let .connected(_, route) = self { return route }
+        return nil
     }
 }
 
@@ -24,6 +29,8 @@ final class AppStore: ObservableObject {
     @Published var workspaces: [String] = []
     @Published var sessions: [AgentSession] = []
     @Published var isLoadingSessions = false
+    /// By default only sessions active within the last 30 days are surfaced.
+    @Published var includeOlderSessions = false
 
     @Published var activeSession: AgentSession?
     @Published var entries: [TranscriptEntry] = []
@@ -69,7 +76,7 @@ final class AppStore: ObservableObject {
         importBootstrapHostIfPresent()
     }
 
-    /// Imports optional public host profile pushed via `devicectl` (`Documents/redlander-bootstrap-host.json`).
+    /// Imports optional public host profile(s) pushed via `devicectl` (`Documents/redlander-bootstrap-host.json`).
     private func importBootstrapHostIfPresent() {
         guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
             return
@@ -88,6 +95,7 @@ final class AppStore: ObservableObject {
             let port: Int
             let host_id: String
             let insecure_ws: Bool?
+            let lan_urls: [String]?
         }
         let items: [BootstrapHost]
         if let list = try? JSONDecoder().decode([BootstrapHost].self, from: data) {
@@ -107,7 +115,8 @@ final class AppStore: ObservableObject {
                     port: item.port,
                     hostId: item.host_id,
                     insecureWS: item.insecure_ws ?? false
-                )
+                ),
+                cachedLanURLs: item.lan_urls ?? []
             )
             addOrUpdateHost(profile)
         }
@@ -133,7 +142,11 @@ final class AppStore: ObservableObject {
 
     func addOrUpdateHost(_ host: HostProfile) {
         if let idx = hosts.firstIndex(where: { $0.pin == host.pin && $0.mode == host.mode }) {
-            hosts[idx] = host
+            var merged = host
+            if merged.cachedLanURLs.isEmpty {
+                merged.cachedLanURLs = hosts[idx].cachedLanURLs
+            }
+            hosts[idx] = merged
         } else {
             hosts.insert(host, at: 0)
         }
@@ -172,7 +185,11 @@ final class AppStore: ObservableObject {
         return profile
     }
 
-    // MARK: - Connection Lifecycle
+    // MARK: - Connection Lifecycle (LAN-first with automatic Center fallback)
+
+    private var effectiveMaxAgeDays: Int {
+        includeOlderSessions ? 0 : 30
+    }
 
     func connect(to host: HostProfile, preserveSessionState: Bool = false) async {
         if isConnecting && activeHost?.id == host.id {
@@ -181,8 +198,10 @@ final class AppStore: ObservableObject {
         isConnecting = true
         defer { isConnecting = false }
 
-        let switchingHost = activeHost?.id != host.id
-        activeHost = host
+        // Always read the latest saved version (so newly cached LAN URLs are picked up).
+        let latestHost = hosts.first(where: { $0.id == host.id }) ?? host
+        let switchingHost = activeHost?.id != latestHost.id
+        activeHost = latestHost
         connectionState = .connecting
         if switchingHost || !preserveSessionState {
             hostOverview = nil
@@ -203,20 +222,25 @@ final class AppStore: ObservableObject {
                 try? await Task.sleep(nanoseconds: delayNs)
             }
             do {
-                try await client.connect(to: host)
+                let route = try await client.connect(to: latestHost, preferLAN: true)
                 let latency = try await client.pingLatencyMs()
-                connectionState = .connected(latencyMs: latency)
+                connectionState = .connected(latencyMs: latency, route: route)
 
-                var updatedHost = host
+                async let infoTask = client.hostInfo()
+                async let sessionsTask = client.listSessions(limit: 80, maxAgeDays: effectiveMaxAgeDays)
+                async let workspacesTask = client.listWorkspaces()
+
+                let overview = try? await infoTask
+                hostOverview = overview
+
+                var updatedHost = latestHost
                 updatedHost.lastConnectedAt = Date()
+                if let discoveredLan = overview?.lanEndpoints, !discoveredLan.isEmpty {
+                    updatedHost.cachedLanURLs = discoveredLan
+                }
                 addOrUpdateHost(updatedHost)
                 activeHost = updatedHost
 
-                async let infoTask = client.hostInfo()
-                async let sessionsTask = client.listSessions(limit: 80)
-                async let workspacesTask = client.listWorkspaces()
-
-                hostOverview = try? await infoTask
                 sessions = try await sessionsTask
                 workspaces = (try? await workspacesTask) ?? []
                 isLoadingSessions = false
@@ -234,7 +258,6 @@ final class AppStore: ObservableObject {
                 return
             } catch {
                 lastError = error
-                // Never retry cryptographic identity / pinning failures.
                 if let cryptoErr = error as? RedlanderCryptoError {
                     switch cryptoErr {
                     case .fingerprintMismatch, .invalidServerSignature:
@@ -254,10 +277,10 @@ final class AppStore: ObservableObject {
     /// Probes an active socket after foregrounding or automatically reconnects if dropped.
     func reconnectIfNeeded() async {
         guard let host = activeHost, !isConnecting else { return }
-        if connectionState.isConnected {
+        if case let .connected(_, route) = connectionState {
             do {
                 let latency = try await client.pingLatencyMs()
-                connectionState = .connected(latencyMs: latency)
+                connectionState = .connected(latencyMs: latency, route: route)
                 return
             } catch {
                 // Socket went stale while backgrounded; fall through to reconnect cleanly.
@@ -286,13 +309,18 @@ final class AppStore: ObservableObject {
             }
             return
         }
+        let currentRoute = connectionState.activeRoute ?? .center(activeHost?.mode.subtitle ?? "")
         isLoadingSessions = true
         defer { isLoadingSessions = false }
         do {
             async let pingTask = client.pingLatencyMs()
-            async let listTask = client.listSessions(agent: agent, limit: 80)
+            async let listTask = client.listSessions(
+                agent: agent,
+                limit: 80,
+                maxAgeDays: effectiveMaxAgeDays
+            )
             let (latency, list) = try await (pingTask, listTask)
-            connectionState = .connected(latencyMs: latency)
+            connectionState = .connected(latencyMs: latency, route: currentRoute)
             sessions = list
         } catch {
             if let host = activeHost {
@@ -346,6 +374,23 @@ final class AppStore: ObservableObject {
         guard !trimmed.isEmpty, var session = activeSession else { return }
         conversationError = nil
 
+        // Optimistically show the user's bubble immediately for crisp mobile feel.
+        let optimisticId = "local-optimistic-\(UUID().uuidString)"
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        entries.append(
+            TranscriptEntry(
+                id: optimisticId,
+                kind: .user,
+                text: trimmed,
+                toolName: nil,
+                toolArgs: nil,
+                toolOutput: nil,
+                status: "sending",
+                timestampMs: nowMs,
+                model: nil
+            )
+        )
+
         session.status = .running
         activeSession = session
         updateSessionInList(session)
@@ -359,6 +404,7 @@ final class AppStore: ObservableObject {
                 model: model
             )
         } catch {
+            entries.removeAll { $0.id == optimisticId }
             session.status = .error
             activeSession = session
             updateSessionInList(session)
@@ -391,7 +437,7 @@ final class AppStore: ObservableObject {
         activeSession = placeholder
         entries = [
             TranscriptEntry(
-                id: "local-init-\(res.runId)",
+                id: "local-optimistic-\(res.runId)",
                 kind: .user,
                 text: trimmed,
                 toolName: nil,
@@ -420,7 +466,6 @@ final class AppStore: ObservableObject {
     // MARK: - Live Streaming Events
 
     private func handleStreamEvent(_ event: SessionStreamEvent) {
-        // Rebind temporary pending-<runId> ID to the real backend session/thread ID.
         if event.eventType == "session.bound",
            let current = activeSession,
            current.agent == event.agent,
@@ -474,7 +519,16 @@ final class AppStore: ObservableObject {
             if !streamingBuffer.isEmpty && entry.kind == .assistant {
                 streamingBuffer = ""
             }
-            if let existingIdx = entries.firstIndex(where: { $0.id == entry.id }) {
+            // Replace matching optimistic user bubble instead of duplicating it.
+            if entry.kind == .user,
+               let optIdx = entries.lastIndex(where: {
+                   $0.id.hasPrefix("local-optimistic-")
+                       && $0.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                           == entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
+               })
+            {
+                entries[optIdx] = entry
+            } else if let existingIdx = entries.firstIndex(where: { $0.id == entry.id }) {
                 entries[existingIdx] = entry
             } else {
                 entries.append(entry)

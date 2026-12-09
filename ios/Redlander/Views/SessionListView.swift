@@ -50,9 +50,9 @@ struct SessionListView: View {
                     .padding(.vertical, 24)
                 } else if filteredSessions.isEmpty {
                     ContentUnavailableView(
-                        "No Sessions",
+                        "No Active Sessions",
                         systemImage: "tray",
-                        description: Text("Tap the compose icon to start a new Codex, Antigravity, or CodeBuddy task on \(host.name).")
+                        description: Text("Showing sessions from the last 30 days. Tap compose to start a new Codex, Antigravity, or CodeBuddy task.")
                     )
                     .listRowBackground(Color.clear)
                 } else {
@@ -69,6 +69,17 @@ struct SessionListView: View {
                     if store.isLoadingSessions {
                         ProgressView().scaleEffect(0.75)
                     }
+                }
+            } footer: {
+                HStack {
+                    Text(store.includeOlderSessions ? "Showing all history" : "Filtered to last 30 days")
+                    Spacer()
+                    Button(store.includeOlderSessions ? "Recent 30d only" : "Show older") {
+                        Haptics.selection()
+                        store.includeOlderSessions.toggle()
+                        Task { await store.refreshSessions() }
+                    }
+                    .font(.caption2.weight(.semibold))
                 }
             }
         }
@@ -115,13 +126,26 @@ struct SessionListView: View {
             HStack(spacing: 10) {
                 statusDot
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(statusTitle)
-                        .font(.subheadline.weight(.semibold))
+                    HStack(spacing: 6) {
+                        Text(statusTitle)
+                            .font(.subheadline.weight(.semibold))
+                        if case let .connected(_, route) = store.connectionState {
+                            Label(route.label, systemImage: route.isLAN ? "bolt.fill" : "cloud.fill")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    (route.isLAN ? Color.green : Color.blue).opacity(0.14),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(route.isLAN ? .green : .blue)
+                        }
+                    }
                     HStack(spacing: 4) {
                         Image(systemName: "lock.shield.fill")
                             .font(.caption2)
                             .foregroundStyle(.green)
-                        Text("\(host.mode.subtitle) · E2E Pinned")
+                        Text("\(activeSubtitle) · E2E Pinned")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -135,15 +159,28 @@ struct SessionListView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                } else if case .connected = store.connectionState {
-                    Button {
-                        Haptics.impact(.light)
-                        Task { await store.refreshSessions() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
+                } else if case let .connected(_, route) = store.connectionState {
+                    if !route.isLAN, !(store.hostOverview?.lanEndpoints ?? []).isEmpty {
+                        Button {
+                            Haptics.impact(.medium)
+                            Task { await store.connect(to: host, preserveSessionState: true) }
+                        } label: {
+                            Label("LAN", systemImage: "bolt.fill")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.green)
+                        .controlSize(.small)
+                    } else {
+                        Button {
+                            Haptics.impact(.light)
+                            Task { await store.refreshSessions() }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
                 }
             }
             if case let .failed(reason) = store.connectionState {
@@ -152,6 +189,13 @@ struct SessionListView: View {
                     .foregroundStyle(.red)
             }
         }
+    }
+
+    private var activeSubtitle: String {
+        if case let .connected(_, route) = store.connectionState {
+            return route.detail
+        }
+        return host.mode.subtitle
     }
 
     @ViewBuilder
@@ -242,7 +286,7 @@ struct SessionListView: View {
 
     private var statusTitle: String {
         switch store.connectionState {
-        case let .connected(ms): return "Connected · \(ms) ms"
+        case let .connected(ms, _): return "Connected · \(ms) ms"
         case .connecting: return "Establishing E2E Tunnel…"
         case .failed: return "Disconnected"
         case .disconnected: return "Not Connected"

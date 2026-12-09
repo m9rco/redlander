@@ -2,12 +2,14 @@ import Foundation
 
 enum TransportStreamError: LocalizedError {
     case closed
+    case timedOut
     case invalidFrameSize(Int)
     case nonBinaryMessage
 
     var errorDescription: String? {
         switch self {
         case .closed: return "WebSocket connection closed."
+        case .timedOut: return "Connection timed out."
         case let .invalidFrameSize(size): return "Invalid wire frame size (\(size))."
         case .nonBinaryMessage: return "Expected binary WebSocket frame."
         }
@@ -22,12 +24,12 @@ final class WebSocketByteStream: NSObject, URLSessionDelegate, URLSessionWebSock
     private var pingTask: Task<Void, Never>?
     private let targetHost: String
 
-    init(url: URL) {
+    init(url: URL, timeoutInterval: TimeInterval = 20) {
         self.targetHost = url.host ?? ""
         super.init()
         let config = URLSessionConfiguration.ephemeral
         config.waitsForConnectivity = false
-        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForRequest = timeoutInterval
         self.session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         self.task = session.webSocketTask(with: url)
         self.task.maximumMessageSize = 5 * 1024 * 1024

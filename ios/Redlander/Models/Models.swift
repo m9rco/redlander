@@ -43,6 +43,11 @@ struct HostProfile: Identifiable, Codable, Hashable {
     var pin: String
     var mode: HostConnectionMode
     var lastConnectedAt: Date?
+    var cachedLanURLs: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, user, pin, mode, lastConnectedAt, cachedLanURLs
+    }
 
     init(
         id: UUID = UUID(),
@@ -50,7 +55,8 @@ struct HostProfile: Identifiable, Codable, Hashable {
         user: String,
         pin: String,
         mode: HostConnectionMode,
-        lastConnectedAt: Date? = nil
+        lastConnectedAt: Date? = nil,
+        cachedLanURLs: [String] = []
     ) {
         self.id = id
         self.name = name
@@ -58,6 +64,18 @@ struct HostProfile: Identifiable, Codable, Hashable {
         self.pin = pin
         self.mode = mode
         self.lastConnectedAt = lastConnectedAt
+        self.cachedLanURLs = cachedLanURLs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        user = try c.decode(String.self, forKey: .user)
+        pin = try c.decode(String.self, forKey: .pin)
+        mode = try c.decode(HostConnectionMode.self, forKey: .mode)
+        lastConnectedAt = try c.decodeIfPresent(Date.self, forKey: .lastConnectedAt)
+        cachedLanURLs = try c.decodeIfPresent([String].self, forKey: .cachedLanURLs) ?? []
     }
 
     var shortFingerprint: String {
@@ -234,6 +252,7 @@ struct HostOverview: Codable, Hashable {
     let fingerprint: String
     let uptimeSecs: UInt64
     let agents: [AgentRuntimeInfo]
+    let lanEndpoints: [String]?
 
     enum CodingKeys: String, CodingKey {
         case hostName = "host_name"
@@ -242,6 +261,7 @@ struct HostOverview: Codable, Hashable {
         case fingerprint
         case uptimeSecs = "uptime_secs"
         case agents
+        case lanEndpoints = "lan_endpoints"
     }
 }
 

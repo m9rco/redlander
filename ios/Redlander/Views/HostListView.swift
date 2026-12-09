@@ -132,13 +132,24 @@ struct HostListView: View {
 private struct HostRowView: View {
     let host: HostProfile
 
+    private var hostIcon: String {
+        let lower = host.name.lowercased()
+        if lower.contains("win") || lower.contains("pc") {
+            return "pc"
+        }
+        if lower.contains("mb") || lower.contains("book") {
+            return "laptopcomputer"
+        }
+        return "macstudio.fill"
+    }
+
     var body: some View {
         HStack(spacing: 14) {
             ZStack {
                 RoundedRectangle(cornerRadius: 12)
                     .fill(Color.accentColor.gradient.opacity(0.16))
                     .frame(width: 46, height: 46)
-                Image(systemName: "macstudio.fill")
+                Image(systemName: hostIcon)
                     .font(.title3)
                     .foregroundStyle(Color.accentColor)
             }
@@ -147,11 +158,20 @@ private struct HostRowView: View {
                 HStack(spacing: 6) {
                     Text(host.name)
                         .font(.headline)
-                    Label(host.mode.badgeText, systemImage: host.mode.badgeText == "Center" ? "cloud.fill" : "wifi")
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Color.secondary.opacity(0.14), in: Capsule())
+                    if !host.cachedLanURLs.isEmpty, case .center = host.mode {
+                        Label("LAN-First", systemImage: "bolt.horizontal.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.green)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.green.opacity(0.14), in: Capsule())
+                    } else {
+                        Label(host.mode.badgeText, systemImage: host.mode.badgeText == "Center" ? "cloud.fill" : "wifi")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.secondary.opacity(0.14), in: Capsule())
+                    }
                 }
                 Text("\(host.user) @ \(host.mode.subtitle)")
                     .font(.caption)
