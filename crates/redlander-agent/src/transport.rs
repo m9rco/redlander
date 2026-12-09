@@ -161,6 +161,7 @@ pub async fn serve_paired(config: PairedHostConfig) -> Result<()> {
                             Err(err) => {
                                 // Idle timeout or unauthorized probe: replenish slot cleanly.
                                 eprintln!("redlander-agent [slot {slot}]: standby reset ({err})");
+                                sleep(Duration::from_millis(200)).await;
                             }
                         }
                     }

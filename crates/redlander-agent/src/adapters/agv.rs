@@ -66,19 +66,29 @@ fn load_daemon_hub_config() -> Option<AgvBridgeConfig> {
         }
     }
     candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut fallback: Option<AgvBridgeConfig> = None;
     for (_, path) in candidates {
         if let Ok(bytes) = std::fs::read(path)
             && let Ok(hub) = serde_json::from_slice::<DaemonHubFile>(&bytes)
             && hub.http_port > 0
             && !hub.csrf_token.trim().is_empty()
         {
-            return Some(AgvBridgeConfig {
+            let cfg = AgvBridgeConfig {
                 ls_address: format!("127.0.0.1:{}", hub.http_port),
                 csrf_token: hub.csrf_token,
-            });
+            };
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], hub.http_port));
+            if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(150))
+                .is_ok()
+            {
+                return Some(cfg);
+            }
+            if fallback.is_none() {
+                fallback = Some(cfg);
+            }
         }
     }
-    None
+    fallback
 }
 
 fn load_bridge_config() -> Option<AgvBridgeConfig> {
@@ -140,7 +150,17 @@ fn has_python_sdk() -> bool {
 pub fn detect() -> AgentRuntimeInfo {
     #[cfg(target_os = "macos")]
     let app_installed = Path::new("/Applications/Antigravity.app").exists();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    let app_installed = std::env::var("LOCALAPPDATA")
+        .map(|d| {
+            PathBuf::from(d)
+                .join("Programs")
+                .join("Antigravity")
+                .join("Antigravity.exe")
+                .exists()
+        })
+        .unwrap_or(false);
+    #[cfg(not(any(target_os = "macos", windows)))]
     let app_installed = false;
     let db_exists = agv_home()
         .map(|h| h.join("conversation_summaries.db").exists())
@@ -175,7 +195,11 @@ pub fn detect() -> AgentRuntimeInfo {
         installed: app_installed || db_exists || agy_cli.is_some() || py_sdk,
         controllable,
         version: if app_installed {
-            Some("Antigravity.app".into())
+            Some(if cfg!(windows) {
+                "Antigravity.exe".into()
+            } else {
+                "Antigravity.app".into()
+            })
         } else {
             None
         },
@@ -267,7 +291,16 @@ fn parse_first_workspace(raw: &str) -> String {
     if let Ok(arr) = serde_json::from_str::<Vec<String>>(raw)
         && let Some(first) = arr.first()
     {
-        return first.strip_prefix("file://").unwrap_or(first).to_owned();
+        let stripped = first.strip_prefix("file://").unwrap_or(first);
+        // Convert Windows file:///C:/... URIs to C:/...
+        if stripped.len() >= 3
+            && stripped.starts_with('/')
+            && stripped.as_bytes()[1].is_ascii_alphabetic()
+            && stripped.as_bytes()[2] == b':'
+        {
+            return stripped[1..].to_owned();
+        }
+        return stripped.to_owned();
     }
     String::new()
 }
@@ -582,14 +615,32 @@ pub async fn send_message(
         bail!("Antigravity daemon is not running or bridge is not configured.");
     };
 
-    let agentapi = agv_home()?.join("bin").join("agentapi");
+    let bin_dir = agv_home()?.join("bin");
+    #[cfg(windows)]
+    let agentapi = {
+        let bat = bin_dir.join("agentapi.bat");
+        if bat.is_file() {
+            bat
+        } else {
+            bin_dir.join("agentapi.exe")
+        }
+    };
+    #[cfg(not(windows))]
+    let agentapi = bin_dir.join("agentapi");
     anyhow::ensure!(
         agentapi.is_file(),
         "Antigravity agentapi helper not found at {}",
         agentapi.display()
     );
 
-    let mut cmd = Command::new(agentapi);
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("cmd.exe");
+        c.arg("/C").arg(&agentapi);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = Command::new(&agentapi);
     cmd.env("ANTIGRAVITY_LS_ADDRESS", &bridge.ls_address)
         .env("ANTIGRAVITY_CSRF_TOKEN", &bridge.csrf_token)
         .arg("send-message")

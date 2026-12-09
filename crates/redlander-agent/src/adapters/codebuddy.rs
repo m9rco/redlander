@@ -2,7 +2,7 @@
 
 use crate::{
     adapters::codex::{compact_title, truncate_str},
-    config::{augmented_path, home_dir, resolve_binary},
+    config::{augmented_path, home_dir, resolve_binary, std_command, tokio_command},
 };
 use anyhow::{Context, Result, bail};
 use redlander_core::protocol::{
@@ -20,7 +20,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    process::{Child, Command},
+    process::Child,
     sync::broadcast,
 };
 
@@ -32,7 +32,7 @@ fn codebuddy_home() -> Result<PathBuf> {
 pub fn detect() -> AgentRuntimeInfo {
     let bin = resolve_binary("codebuddy");
     let version = bin.as_ref().and_then(|p| {
-        std::process::Command::new(p)
+        std_command(p)
             .arg("--version")
             .env("PATH", augmented_path())
             .output()
@@ -59,7 +59,7 @@ fn active_ps_session_ids() -> HashSet<String> {
     let Some(bin) = resolve_binary("codebuddy") else {
         return ids;
     };
-    let Ok(out) = std::process::Command::new(bin)
+    let Ok(out) = std_command(&bin)
         .args(["ps", "--json"])
         .env("PATH", augmented_path())
         .output()
@@ -416,7 +416,7 @@ pub fn spawn_run(
     model: Option<&str>,
 ) -> Result<Child> {
     let bin = resolve_binary("codebuddy").context("codebuddy CLI not found in PATH")?;
-    let mut cmd = Command::new(bin);
+    let mut cmd = tokio_command(&bin);
     cmd.env("PATH", augmented_path());
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())

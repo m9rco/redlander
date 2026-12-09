@@ -1,4 +1,4 @@
-//! WebSocket byte-stream adapter with keepalive pings and optional mTLS client enforcement.
+//! WebSocket byte-stream adapter with keepalive pings, liveness tracking, and optional mTLS enforcement.
 
 use anyhow::{Result, bail};
 use futures_util::{SinkExt, StreamExt};
@@ -12,19 +12,31 @@ use tokio_tungstenite::{
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 
+struct AliveGuard(Arc<AtomicBool>);
+
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub fn ws_config() -> WebSocketConfig {
     WebSocketConfig::default()
         .max_message_size(Some(5 * 1024 * 1024))
         .max_frame_size(Some(5 * 1024 * 1024))
 }
 
-/// Convert a WebSocketStream into a backpressured AsyncRead + AsyncWrite DuplexStream.
-pub fn byte_stream<S>(socket: WebSocketStream<S>) -> DuplexStream
+/// Convert a WebSocketStream into a backpressured AsyncRead + AsyncWrite DuplexStream
+/// paired with an atomic liveness flag that flips to `false` as soon as the socket closes.
+pub fn byte_stream_with_liveness<S>(socket: WebSocketStream<S>) -> (DuplexStream, Arc<AtomicBool>)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let alive = Arc::new(AtomicBool::new(true));
+    let guard_flag = alive.clone();
     let (client, pump) = tokio::io::duplex(256 * 1024);
     tokio::spawn(async move {
+        let _guard = AliveGuard(guard_flag);
         let (mut tx, mut rx) = socket.split();
         let (mut input, mut output) = tokio::io::split(pump);
 
@@ -69,7 +81,15 @@ where
             _ = download => {},
         }
     });
-    client
+    (client, alive)
+}
+
+/// Convert a WebSocketStream into a backpressured AsyncRead + AsyncWrite DuplexStream.
+pub fn byte_stream<S>(socket: WebSocketStream<S>) -> DuplexStream
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    byte_stream_with_liveness(socket).0
 }
 
 #[allow(deprecated)]

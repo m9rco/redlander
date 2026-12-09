@@ -36,6 +36,7 @@ final class AppStore: ObservableObject {
 
     private let client = AgentClient()
     private var activeSubscribedKey: (AgentKind, String)?
+    private var isConnecting = false
 
     init() {
         loadHosts()
@@ -88,21 +89,28 @@ final class AppStore: ObservableObject {
             let host_id: String
             let insecure_ws: Bool?
         }
-        guard let item = try? JSONDecoder().decode(BootstrapHost.self, from: data) else {
+        let items: [BootstrapHost]
+        if let list = try? JSONDecoder().decode([BootstrapHost].self, from: data) {
+            items = list
+        } else if let single = try? JSONDecoder().decode(BootstrapHost.self, from: data) {
+            items = [single]
+        } else {
             return
         }
-        let profile = HostProfile(
-            name: item.name,
-            user: item.user,
-            pin: item.pin,
-            mode: .center(
-                host: item.center,
-                port: item.port,
-                hostId: item.host_id,
-                insecureWS: item.insecure_ws ?? false
+        for item in items {
+            let profile = HostProfile(
+                name: item.name,
+                user: item.user,
+                pin: item.pin,
+                mode: .center(
+                    host: item.center,
+                    port: item.port,
+                    hostId: item.host_id,
+                    insecureWS: item.insecure_ws ?? false
+                )
             )
-        )
-        addOrUpdateHost(profile)
+            addOrUpdateHost(profile)
+        }
         try? FileManager.default.removeItem(at: file)
     }
 
@@ -166,39 +174,100 @@ final class AppStore: ObservableObject {
 
     // MARK: - Connection Lifecycle
 
-    func connect(to host: HostProfile) async {
+    func connect(to host: HostProfile, preserveSessionState: Bool = false) async {
+        if isConnecting && activeHost?.id == host.id {
+            return
+        }
+        isConnecting = true
+        defer { isConnecting = false }
+
+        let switchingHost = activeHost?.id != host.id
         activeHost = host
         connectionState = .connecting
-        hostOverview = nil
-        sessions = []
-        workspaces = []
+        if switchingHost || !preserveSessionState {
+            hostOverview = nil
+            sessions = []
+            workspaces = []
+            activeSession = nil
+            entries = []
+            streamingBuffer = ""
+            activeSubscribedKey = nil
+        }
         isLoadingSessions = true
 
-        do {
-            try await client.connect(to: host)
-            let latency = try await client.pingLatencyMs()
-            connectionState = .connected(latencyMs: latency)
+        let retryDelaysNs: [UInt64] = [0, 350_000_000, 800_000_000]
+        var lastError: Error?
 
-            var updatedHost = host
-            updatedHost.lastConnectedAt = Date()
-            addOrUpdateHost(updatedHost)
-            activeHost = updatedHost
+        for (attempt, delayNs) in retryDelaysNs.enumerated() {
+            if delayNs > 0 {
+                try? await Task.sleep(nanoseconds: delayNs)
+            }
+            do {
+                try await client.connect(to: host)
+                let latency = try await client.pingLatencyMs()
+                connectionState = .connected(latencyMs: latency)
 
-            async let infoTask = client.hostInfo()
-            async let sessionsTask = client.listSessions(limit: 80)
-            async let workspacesTask = client.listWorkspaces()
+                var updatedHost = host
+                updatedHost.lastConnectedAt = Date()
+                addOrUpdateHost(updatedHost)
+                activeHost = updatedHost
 
-            hostOverview = try? await infoTask
-            sessions = try await sessionsTask
-            workspaces = (try? await workspacesTask) ?? []
-            isLoadingSessions = false
-        } catch {
-            isLoadingSessions = false
-            connectionState = .failed(error.localizedDescription)
+                async let infoTask = client.hostInfo()
+                async let sessionsTask = client.listSessions(limit: 80)
+                async let workspacesTask = client.listWorkspaces()
+
+                hostOverview = try? await infoTask
+                sessions = try await sessionsTask
+                workspaces = (try? await workspacesTask) ?? []
+                isLoadingSessions = false
+
+                // If we reconnected while viewing a conversation, seamlessly refresh & resubscribe.
+                if let current = activeSession {
+                    if let detail = try? await client.getSession(agent: current.agent, sessionId: current.id) {
+                        activeSession = detail.session
+                        entries = detail.entries
+                        conversationError = nil
+                    }
+                    try? await client.subscribe(agent: current.agent, sessionId: current.id)
+                    activeSubscribedKey = (current.agent, current.id)
+                }
+                return
+            } catch {
+                lastError = error
+                // Never retry cryptographic identity / pinning failures.
+                if let cryptoErr = error as? RedlanderCryptoError {
+                    switch cryptoErr {
+                    case .fingerprintMismatch, .invalidServerSignature:
+                        break
+                    default:
+                        if attempt < retryDelaysNs.count - 1 { continue }
+                    }
+                    break
+                }
+            }
         }
+
+        isLoadingSessions = false
+        connectionState = .failed(lastError?.localizedDescription ?? "Connection failed.")
+    }
+
+    /// Probes an active socket after foregrounding or automatically reconnects if dropped.
+    func reconnectIfNeeded() async {
+        guard let host = activeHost, !isConnecting else { return }
+        if connectionState.isConnected {
+            do {
+                let latency = try await client.pingLatencyMs()
+                connectionState = .connected(latencyMs: latency)
+                return
+            } catch {
+                // Socket went stale while backgrounded; fall through to reconnect cleanly.
+            }
+        }
+        await connect(to: host, preserveSessionState: true)
     }
 
     func disconnect() {
+        isConnecting = false
         activeSubscribedKey = nil
         activeSession = nil
         entries = []
@@ -211,7 +280,12 @@ final class AppStore: ObservableObject {
     }
 
     func refreshSessions(agent: AgentKind? = nil) async {
-        guard connectionState.isConnected else { return }
+        if !connectionState.isConnected {
+            if let host = activeHost {
+                await connect(to: host, preserveSessionState: true)
+            }
+            return
+        }
         isLoadingSessions = true
         defer { isLoadingSessions = false }
         do {
@@ -221,7 +295,11 @@ final class AppStore: ObservableObject {
             connectionState = .connected(latencyMs: latency)
             sessions = list
         } catch {
-            alertMessage = "Failed to refresh sessions: \(error.localizedDescription)"
+            if let host = activeHost {
+                await connect(to: host, preserveSessionState: true)
+            } else {
+                alertMessage = "Failed to refresh sessions: \(error.localizedDescription)"
+            }
         }
     }
 

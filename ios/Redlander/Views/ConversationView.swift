@@ -31,6 +31,33 @@ struct ConversationView: View {
         VStack(spacing: 0) {
             agentHeaderStrip
 
+            if !store.connectionState.isConnected {
+                HStack(spacing: 8) {
+                    if case .connecting = store.connectionState {
+                        ProgressView().scaleEffect(0.75)
+                        Text("Reconnecting E2E tunnel…")
+                            .font(.caption.weight(.medium))
+                    } else {
+                        Image(systemName: "wifi.exclamationmark")
+                            .foregroundStyle(.orange)
+                        Text("Connection dropped")
+                            .font(.caption.weight(.medium))
+                        Spacer()
+                        Button("Reconnect") {
+                            Haptics.impact(.medium)
+                            Task { await store.reconnectIfNeeded() }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.12))
+            }
+
             if let hint = session.controlHint, !session.controllable {
                 HStack(spacing: 8) {
                     Image(systemName: "eye.fill")

@@ -106,6 +106,9 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
         .open(&tmp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
+    drop(file);
+    #[cfg(windows)]
+    let _ = fs::remove_file(path);
     fs::rename(tmp, path)?;
     Ok(())
 }
@@ -289,7 +292,10 @@ pub fn augmented_path() -> String {
         parts.extend([
             format!("{profile}\\.local\\bin"),
             format!("{profile}\\.cargo\\bin"),
+            format!("{profile}\\sdk\\cargo\\bin"),
+            format!("{profile}\\sdk\\node"),
             format!("{profile}\\.volta\\bin"),
+            format!("{profile}\\.gemini\\antigravity\\bin"),
             format!("{appdata}\\npm"),
             format!("{local}\\Programs\\Python\\Python313\\Scripts"),
             format!("{system_root}\\System32"),
@@ -311,6 +317,46 @@ pub fn augmented_path() -> String {
         }
     }
     parts.join(sep)
+}
+
+#[cfg(windows)]
+pub fn std_command(bin: &Path) -> std::process::Command {
+    let ext = bin
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if matches!(ext.as_deref(), Some("cmd" | "bat")) {
+        let mut cmd = std::process::Command::new("cmd.exe");
+        cmd.arg("/C").arg(bin);
+        cmd
+    } else {
+        std::process::Command::new(bin)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn std_command(bin: &Path) -> std::process::Command {
+    std::process::Command::new(bin)
+}
+
+#[cfg(windows)]
+pub fn tokio_command(bin: &Path) -> tokio::process::Command {
+    let ext = bin
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if matches!(ext.as_deref(), Some("cmd" | "bat")) {
+        let mut cmd = tokio::process::Command::new("cmd.exe");
+        cmd.arg("/C").arg(bin);
+        cmd
+    } else {
+        tokio::process::Command::new(bin)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn tokio_command(bin: &Path) -> tokio::process::Command {
+    tokio::process::Command::new(bin)
 }
 
 #[cfg(not(windows))]

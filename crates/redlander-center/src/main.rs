@@ -104,8 +104,8 @@ async fn main() -> Result<()> {
             if let Ok(Ok(ws)) = timeout(Duration::from_secs(10), upgrade).await
                 && let Some(path) = matched_path
             {
-                let stream = redlander_core::websocket::byte_stream(ws);
-                if let Err(err) = broker.handle(&path, &device_id, stream).await {
+                let (stream, alive) = redlander_core::websocket::byte_stream_with_liveness(ws);
+                if let Err(err) = broker.handle(&path, &device_id, stream, alive).await {
                     eprintln!("redlander-center [{path}]: {err}");
                 }
             }

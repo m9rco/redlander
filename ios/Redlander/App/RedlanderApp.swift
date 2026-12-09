@@ -15,6 +15,9 @@ struct RedlanderApp: App {
                 .onChange(of: scenePhase) { _, newPhase in
                     if newPhase == .active {
                         store.refreshDeviceIdentityAndBootstrap()
+                        Task {
+                            await store.reconnectIfNeeded()
+                        }
                     }
                 }
         }
