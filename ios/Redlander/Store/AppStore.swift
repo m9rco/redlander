@@ -478,6 +478,22 @@ final class AppStore: ObservableObject {
         }
     }
 
+    /// Lightweight background poll for SessionListView while any session is `.running`,
+    /// so completed sessions immediately clear their Running badge and stop ticking.
+    func refreshSessionsSilently() async {
+        guard connectionState.isConnected, !isLoadingSessions else { return }
+        if let list = try? await client.listSessions(
+            limit: 80,
+            includeArchived: false,
+            maxAgeDays: effectiveMaxAgeDays
+        ) {
+            sessions = list
+            if let hid = activeHost?.id {
+                cachedSessionsByHost[hid] = list
+            }
+        }
+    }
+
     func loadArchivedSessions() async {
         guard connectionState.isConnected else { return }
         isLoadingArchived = true

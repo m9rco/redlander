@@ -173,6 +173,15 @@ struct SessionListView: View {
                 await store.connect(to: host)
             } else {
                 await store.reconnectIfNeeded()
+                await store.refreshSessionsSilently()
+            }
+        }
+        .task(id: "\(runningCount)-\(store.connectionState.isConnected)") {
+            guard runningCount > 0, store.connectionState.isConnected else { return }
+            while !Task.isCancelled && runningCount > 0 && store.connectionState.isConnected {
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                if Task.isCancelled { break }
+                await store.refreshSessionsSilently()
             }
         }
     }
@@ -728,9 +737,15 @@ private struct SessionRowView: View {
 
                     Spacer()
 
-                    Text(session.updatedDate, style: .relative)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    if session.status == .running {
+                        Text(session.updatedDate, style: .relative)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.orange)
+                    } else {
+                        Text(Self.staticTimestamp(for: session.updatedDate))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 // Title & Preview
@@ -786,6 +801,18 @@ private struct SessionRowView: View {
             }
         }
         .padding(.vertical, 4)
+    }
+
+    /// Formats a non-ticking static timestamp for finished/idle sessions so timers stop immediately when a session ends.
+    private static func staticTimestamp(for date: Date) -> String {
+        let cal = Calendar.current
+        if cal.isDateInToday(date) {
+            return date.formatted(date: .omitted, time: .shortened)
+        }
+        if cal.isDateInYesterday(date) {
+            return "Yesterday \(date.formatted(date: .omitted, time: .shortened))"
+        }
+        return date.formatted(.dateTime.month(.twoDigits).day(.twoDigits))
     }
 }
 
