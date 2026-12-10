@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import SwiftUI
 
 enum ConnectionState: Equatable {
@@ -46,9 +47,16 @@ final class AppStore: ObservableObject {
 
     @Published var incomingInvite: PairingInvite?
     @Published var alertMessage: String?
+    /// Live network interface state from NWPathMonitor for instant Wi-Fi <-> Cellular handover.
+    @Published var isOnWiFi: Bool = true
+    @Published var isNetworkAvailable: Bool = true
 
     private let client = AgentClient()
+    private let pathMonitor = NWPathMonitor()
+    private let pathMonitorQueue = DispatchQueue(label: "dev.redlander.network-monitor")
+    private var hasReceivedInitialPath = false
     private var activeSubscribedKey: (AgentKind, String)?
+    private var connectGeneration: Int = 0
     private var isConnecting = false
     /// Stale-while-revalidate memory caches so switching hosts or reopening chats renders at 0ms.
     private var cachedOverviewByHost: [UUID: HostOverview] = [:]
@@ -58,6 +66,7 @@ final class AppStore: ObservableObject {
     init() {
         loadHosts()
         refreshDeviceIdentityAndBootstrap()
+        startNetworkMonitor()
 
         Task { [weak self] in
             guard let self else { return }
@@ -69,14 +78,64 @@ final class AppStore: ObservableObject {
                 },
                 onDisconnect: { [weak self] reason in
                     Task { @MainActor in
+                        guard let self else { return }
                         if let reason {
-                            self?.connectionState = .failed(reason)
+                            self.connectionState = .failed(reason)
+                            // If we lost a LAN socket while off Wi-Fi, automatically fall over to public Center!
+                            if let host = self.activeHost, !self.isOnWiFi, self.isNetworkAvailable, !self.isConnecting {
+                                Task { @MainActor [weak self] in
+                                    await self?.connect(to: host, preferLAN: false, preserveSessionState: true)
+                                }
+                            }
                         } else {
-                            self?.connectionState = .disconnected
+                            self.connectionState = .disconnected
                         }
                     }
                 }
             )
+        }
+    }
+
+    private func startNetworkMonitor() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let available = (path.status == .satisfied)
+            let onWiFi = path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet)
+            Task { @MainActor [weak self] in
+                self?.handleNetworkPathChange(available: available, onWiFi: onWiFi)
+            }
+        }
+        pathMonitor.start(queue: pathMonitorQueue)
+    }
+
+    private func handleNetworkPathChange(available: Bool, onWiFi: Bool) {
+        let wasAvailable = isNetworkAvailable
+        let wasWiFi = isOnWiFi
+        isNetworkAvailable = available
+        isOnWiFi = onWiFi
+
+        guard hasReceivedInitialPath else {
+            hasReceivedInitialPath = true
+            return
+        }
+        guard let host = activeHost else { return }
+
+        // Left Wi-Fi while connected over LAN -> immediately tear down dead LAN socket & dial Center!
+        if wasWiFi && !onWiFi, available {
+            if case let .connected(_, route) = connectionState, route.isLAN {
+                Task { @MainActor [weak self] in
+                    await self?.connect(to: host, preferLAN: false, preserveSessionState: true, force: true)
+                }
+                return
+            }
+        }
+
+        // Network recovered (e.g. cellular came up or switched Wi-Fi) while disconnected/failed -> auto-reconnect!
+        if available && (!wasAvailable || wasWiFi != onWiFi) {
+            if case .failed = connectionState {
+                Task { @MainActor [weak self] in
+                    await self?.connect(to: host, preferLAN: onWiFi, preserveSessionState: true, force: true)
+                }
+            }
         }
     }
 
@@ -201,12 +260,23 @@ final class AppStore: ObservableObject {
         includeOlderSessions ? 0 : 30
     }
 
-    func connect(to host: HostProfile, preserveSessionState: Bool = false) async {
-        if isConnecting && activeHost?.id == host.id {
+    func connect(
+        to host: HostProfile,
+        preferLAN: Bool? = nil,
+        preserveSessionState: Bool = false,
+        force: Bool = false
+    ) async {
+        if isConnecting && activeHost?.id == host.id && !force {
             return
         }
+        connectGeneration += 1
+        let myGen = connectGeneration
         isConnecting = true
-        defer { isConnecting = false }
+        defer {
+            if connectGeneration == myGen {
+                isConnecting = false
+            }
+        }
 
         // Always read the latest saved version (so newly cached LAN URLs are picked up).
         let latestHost = hosts.first(where: { $0.id == host.id }) ?? host
@@ -227,23 +297,28 @@ final class AppStore: ObservableObject {
         }
         isLoadingSessions = sessions.isEmpty
 
+        let useLAN = preferLAN ?? isOnWiFi
         let retryDelaysNs: [UInt64] = [0, 350_000_000, 800_000_000]
         var lastError: Error?
 
         for (attempt, delayNs) in retryDelaysNs.enumerated() {
+            guard connectGeneration == myGen else { return }
             if delayNs > 0 {
                 try? await Task.sleep(nanoseconds: delayNs)
+                guard connectGeneration == myGen else { return }
             }
             do {
-                let route = try await client.connect(to: latestHost, preferLAN: true)
+                let route = try await client.connect(to: latestHost, preferLAN: useLAN)
+                guard connectGeneration == myGen else { return }
 
-                // Pipeline ping + info + sessions + workspaces concurrently (saves a full RTT!).
-                async let pingTask = client.pingLatencyMs()
+                // Pipeline ping + info + sessions + workspaces concurrently (FIFO AEAD write queue guarantees nonce order).
+                async let pingTask = client.pingLatencyMs(timeoutSeconds: 6.0)
                 async let infoTask = client.hostInfo()
                 async let sessionsTask = client.listSessions(limit: 80, maxAgeDays: effectiveMaxAgeDays)
                 async let workspacesTask = client.listWorkspaces()
 
                 let latency = try await pingTask
+                guard connectGeneration == myGen else { return }
                 connectionState = .connected(latencyMs: latency, route: route)
 
                 let overview = try? await infoTask
@@ -261,6 +336,7 @@ final class AppStore: ObservableObject {
                 activeHost = updatedHost
 
                 let loadedSessions = try await sessionsTask
+                guard connectGeneration == myGen else { return }
                 sessions = loadedSessions
                 cachedSessionsByHost[latestHost.id] = loadedSessions
                 workspaces = (try? await workspacesTask) ?? []
@@ -293,23 +369,41 @@ final class AppStore: ObservableObject {
             }
         }
 
+        guard connectGeneration == myGen else { return }
         isLoadingSessions = false
-        connectionState = .failed(lastError?.localizedDescription ?? "Connection failed.")
+        connectionState = .failed(friendlyConnectionError(lastError, host: latestHost))
+    }
+
+    private func friendlyConnectionError(_ error: Error?, host: HostProfile) -> String {
+        guard let error else { return "Connection failed." }
+        let nsErr = error as NSError
+        if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorNotConnectedToInternet && !isOnWiFi {
+            return "Network unavailable on Cellular. Check iOS Settings → Redlander → Wireless Data → WLAN & Cellular."
+        }
+        if case .center = host.mode, !RelayClientCertificateStore.shared.hasActiveIdentity {
+            return "\(error.localizedDescription) (mTLS client cert missing — re-enroll device)"
+        }
+        return error.localizedDescription
     }
 
     /// Probes an active socket after foregrounding or automatically reconnects if dropped.
     func reconnectIfNeeded() async {
         guard let host = activeHost, !isConnecting else { return }
         if case let .connected(_, route) = connectionState {
+            // If we were on LAN but are no longer on Wi-Fi, skip probing the dead LAN socket!
+            if route.isLAN && !isOnWiFi {
+                await connect(to: host, preferLAN: false, preserveSessionState: true, force: true)
+                return
+            }
             do {
-                let latency = try await client.pingLatencyMs()
+                let latency = try await client.pingLatencyMs(timeoutSeconds: 3.0)
                 connectionState = .connected(latencyMs: latency, route: route)
                 return
             } catch {
-                // Socket went stale while backgrounded; fall through to reconnect cleanly.
+                // Socket went stale while backgrounded or after network switch; fall through to reconnect cleanly.
             }
         }
-        await connect(to: host, preserveSessionState: true)
+        await connect(to: host, preferLAN: isOnWiFi, preserveSessionState: true, force: true)
     }
 
     func disconnect() {
@@ -329,15 +423,19 @@ final class AppStore: ObservableObject {
     func refreshSessions(agent: AgentKind? = nil) async {
         if !connectionState.isConnected {
             if let host = activeHost {
-                await connect(to: host, preserveSessionState: true)
+                await connect(to: host, preferLAN: isOnWiFi, preserveSessionState: true, force: true)
             }
+            return
+        }
+        if case let .connected(_, route) = connectionState, route.isLAN && !isOnWiFi, let host = activeHost {
+            await connect(to: host, preferLAN: false, preserveSessionState: true, force: true)
             return
         }
         let currentRoute = connectionState.activeRoute ?? .center(activeHost?.mode.subtitle ?? "")
         isLoadingSessions = true
         defer { isLoadingSessions = false }
         do {
-            async let pingTask = client.pingLatencyMs()
+            async let pingTask = client.pingLatencyMs(timeoutSeconds: 3.5)
             async let infoTask = client.hostInfo(refresh: true)
             async let listTask = client.listSessions(
                 agent: agent,
@@ -355,7 +453,7 @@ final class AppStore: ObservableObject {
             }
         } catch {
             if let host = activeHost {
-                await connect(to: host, preserveSessionState: true)
+                await connect(to: host, preferLAN: isOnWiFi, preserveSessionState: true, force: true)
             } else {
                 alertMessage = "Failed to refresh sessions: \(error.localizedDescription)"
             }

@@ -46,7 +46,10 @@ actor AgentClient {
     private var stream: WebSocketByteStream?
     private var cipher: E2ECipherState?
     private var receiveTask: Task<Void, Never>?
+    private var writeTask: Task<Void, Never>?
+    private var writeContinuation: AsyncStream<(String, Data)>.Continuation?
     private var pending: [String: CheckedContinuation<Data, Error>] = [:]
+    private var pendingTimeouts: [String: Task<Void, Never>] = [:]
     private var nextId: Int = 1
 
     private var eventHandler: (@Sendable (SessionStreamEvent) -> Void)?
@@ -135,12 +138,12 @@ actor AgentClient {
                 )
                 self.stream = winner.stream
                 self.cipher = winner.cipher
-                startReceiveLoop(stream: winner.stream, cipher: winner.cipher)
+                startIO(stream: winner.stream, cipher: winner.cipher)
                 return winner.route
             }
         }
 
-        // Direct single-endpoint connect (explicit LAN host or center host without cached LAN endpoints).
+        // Direct single-endpoint connect (explicit LAN host or center host off-Wi-Fi / without cached LAN endpoints).
         let (ws, state) = try await performHandshakeWithTimeout(
             url: primaryURL,
             identity: identity,
@@ -149,7 +152,7 @@ actor AgentClient {
         )
         self.stream = ws
         self.cipher = state
-        startReceiveLoop(stream: ws, cipher: state)
+        startIO(stream: ws, cipher: state)
 
         switch host.mode {
         case let .center(centerHost, _, _, _):
@@ -257,9 +260,15 @@ actor AgentClient {
     func disconnect(notify: Bool = false) {
         receiveTask?.cancel()
         receiveTask = nil
+        writeContinuation?.finish()
+        writeContinuation = nil
+        writeTask?.cancel()
+        writeTask = nil
         stream?.close()
         stream = nil
         cipher = nil
+        for (_, t) in pendingTimeouts { t.cancel() }
+        pendingTimeouts.removeAll()
         let waiters = pending
         pending.removeAll()
         for (_, cont) in waiters {
@@ -270,7 +279,25 @@ actor AgentClient {
         }
     }
 
-    private func startReceiveLoop(stream: WebSocketByteStream, cipher: E2ECipherState) {
+    private func startIO(stream: WebSocketByteStream, cipher: E2ECipherState) {
+        let (outStream, outCont) = AsyncStream<(String, Data)>.makeStream()
+        writeContinuation = outCont
+
+        // Strictly serialize WebSocket writes in FIFO sendSeq order so concurrent pipelined RPCs
+        // can never reorder ChaCha20-Poly1305 nonces over high-latency cellular/WAN links!
+        writeTask = Task { [weak self] in
+            for await (id, ciphertext) in outStream {
+                if Task.isCancelled { break }
+                do {
+                    try await stream.writeLengthPrefixed(ciphertext)
+                } catch {
+                    await self?.failPending(id: id, error: error)
+                    await self?.handleStreamFailure(error)
+                    break
+                }
+            }
+        }
+
         receiveTask = Task { [weak self] in
             do {
                 while !Task.isCancelled {
@@ -296,6 +323,7 @@ actor AgentClient {
         }
 
         if kind == "response", let id = obj["id"] as? String {
+            pendingTimeouts.removeValue(forKey: id)?.cancel()
             guard let cont = pending.removeValue(forKey: id) else { return }
             let ok = obj["ok"] as? Bool ?? false
             if ok {
@@ -325,9 +353,17 @@ actor AgentClient {
     }
 
     private func handleStreamFailure(_ error: Error) {
+        receiveTask?.cancel()
+        receiveTask = nil
+        writeContinuation?.finish()
+        writeContinuation = nil
+        writeTask?.cancel()
+        writeTask = nil
         stream?.close()
         stream = nil
         cipher = nil
+        for (_, t) in pendingTimeouts { t.cancel() }
+        pendingTimeouts.removeAll()
         let waiters = pending
         pending.removeAll()
         for (_, cont) in waiters {
@@ -336,8 +372,12 @@ actor AgentClient {
         disconnectHandler?(error.localizedDescription)
     }
 
-    func callRaw(method: String, params: [String: Any] = [:]) async throws -> Data {
-        guard let stream, let cipher else {
+    func callRaw(
+        method: String,
+        params: [String: Any] = [:],
+        timeoutSeconds: TimeInterval = 20.0
+    ) async throws -> Data {
+        guard stream != nil, let cipher, let writeCont = writeContinuation else {
             throw AgentClientError.notConnected
         }
         let id = "ios-\(nextId)"
@@ -354,17 +394,17 @@ actor AgentClient {
 
         return try await withCheckedThrowingContinuation { continuation in
             pending[id] = continuation
-            Task {
-                do {
-                    try await stream.writeLengthPrefixed(ciphertext)
-                } catch {
-                    self.failPending(id: id, error: error)
-                }
+            pendingTimeouts[id] = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(max(1.0, timeoutSeconds) * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                await self?.failPending(id: id, error: TransportStreamError.timedOut)
             }
+            writeCont.yield((id, ciphertext))
         }
     }
 
     private func failPending(id: String, error: Error) {
+        pendingTimeouts.removeValue(forKey: id)?.cancel()
         if let cont = pending.removeValue(forKey: id) {
             cont.resume(throwing: error)
         }
@@ -372,9 +412,13 @@ actor AgentClient {
 
     // MARK: - Typed RPC Helpers
 
-    func pingLatencyMs() async throws -> Int {
+    func pingLatencyMs(timeoutSeconds: TimeInterval = 4.0) async throws -> Int {
         let start = Date()
-        let data = try await callRaw(method: "ping", params: ["caps": ["deflate"]])
+        let data = try await callRaw(
+            method: "ping",
+            params: ["caps": ["deflate"]],
+            timeoutSeconds: timeoutSeconds
+        )
         if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let caps = obj["caps"] as? [String],
            caps.contains("deflate")

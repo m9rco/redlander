@@ -171,6 +171,8 @@ struct SessionListView: View {
         .task {
             if store.activeHost?.id != host.id || !store.connectionState.isConnected {
                 await store.connect(to: host)
+            } else {
+                await store.reconnectIfNeeded()
             }
         }
     }
@@ -221,23 +223,37 @@ struct SessionListView: View {
                 if case .failed = store.connectionState {
                     Button("Reconnect") {
                         Haptics.impact(.medium)
-                        Task { await store.connect(to: host) }
+                        Task { await store.connect(to: host, preferLAN: store.isOnWiFi, preserveSessionState: true, force: true) }
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                 } else if case let .connected(_, route) = store.connectionState,
                           !route.isLAN,
+                          store.isOnWiFi,
                           !(store.hostOverview?.lanEndpoints ?? []).isEmpty
                 {
                     Button {
                         Haptics.impact(.medium)
-                        Task { await store.connect(to: host, preserveSessionState: true) }
+                        Task { await store.connect(to: host, preferLAN: true, preserveSessionState: true, force: true) }
                     } label: {
                         Label("LAN", systemImage: "bolt.fill")
                             .font(.caption2.weight(.semibold))
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.green)
+                    .controlSize(.small)
+                } else if case let .connected(_, route) = store.connectionState,
+                          route.isLAN,
+                          case .center = host.mode
+                {
+                    Button {
+                        Haptics.impact(.medium)
+                        Task { await store.connect(to: host, preferLAN: false, preserveSessionState: true, force: true) }
+                    } label: {
+                        Label("Center", systemImage: "cloud.fill")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
             }

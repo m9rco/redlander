@@ -17,15 +17,18 @@ enum TransportStreamError: LocalizedError {
 }
 
 /// High-throughput adapter over URLSessionWebSocketTask compatible with redlander-core.
-/// Uses an O(1) read cursor (avoiding O(N^2) Data.removeFirst shifts) and single-message binary
-/// writes up to 512 KiB for minimal syscall/framing overhead.
-final class WebSocketByteStream: NSObject, URLSessionDelegate, URLSessionWebSocketDelegate {
+/// Uses an O(1) read cursor (avoiding O(N^2) Data.removeFirst shifts), single-message binary
+/// writes up to 512 KiB, thread-safe close(), active keepalive dead-socket detection, and
+/// session + task-level mTLS client certificate presentation.
+final class WebSocketByteStream: NSObject, URLSessionDelegate, URLSessionTaskDelegate, URLSessionWebSocketDelegate {
     private var session: URLSession!
     private var task: URLSessionWebSocketTask!
     private var buffer = Data()
     private var readOffset: Int = 0
     private var pingTask: Task<Void, Never>?
     private let targetHost: String
+    private let closeLock = NSLock()
+    private var isClosed = false
 
     init(url: URL, timeoutInterval: TimeInterval = 20) {
         self.targetHost = url.host ?? ""
@@ -33,6 +36,8 @@ final class WebSocketByteStream: NSObject, URLSessionDelegate, URLSessionWebSock
         let config = URLSessionConfiguration.ephemeral
         config.waitsForConnectivity = false
         config.timeoutIntervalForRequest = timeoutInterval
+        config.timeoutIntervalForResource = max(60, timeoutInterval * 4)
+        config.allowsCellularAccess = true
         config.allowsExpensiveNetworkAccess = true
         config.allowsConstrainedNetworkAccess = true
         self.session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
@@ -45,14 +50,48 @@ final class WebSocketByteStream: NSObject, URLSessionDelegate, URLSessionWebSock
     private func startKeepalive() {
         pingTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
                 guard let self, !Task.isCancelled else { break }
-                self.task.sendPing { _ in }
+                let alive = await self.sendPingWithTimeout(seconds: 5.0)
+                if !alive {
+                    self.close()
+                    break
+                }
+            }
+        }
+    }
+
+    private func sendPingWithTimeout(seconds: TimeInterval) async -> Bool {
+        await withCheckedContinuation { continuation in
+            let lock = NSLock()
+            var finished = false
+            func finish(_ ok: Bool) {
+                lock.lock()
+                defer { lock.unlock() }
+                guard !finished else { return }
+                finished = true
+                continuation.resume(returning: ok)
+            }
+
+            let timer = DispatchWorkItem { finish(false) }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + seconds, execute: timer)
+
+            self.task.sendPing { error in
+                timer.cancel()
+                finish(error == nil)
             }
         }
     }
 
     func close() {
+        closeLock.lock()
+        if isClosed {
+            closeLock.unlock()
+            return
+        }
+        isClosed = true
+        closeLock.unlock()
+
         pingTask?.cancel()
         pingTask = nil
         task.cancel(with: .normalClosure, reason: nil)
@@ -135,11 +174,10 @@ final class WebSocketByteStream: NSObject, URLSessionDelegate, URLSessionWebSock
         return out
     }
 
-    // MARK: - mTLS Client Certificate Challenge (for public redlander-center behind nginx)
+    // MARK: - mTLS Client Certificate Challenge (session-level & task-level for public center behind nginx)
 
-    func urlSession(
-        _ session: URLSession,
-        didReceive challenge: URLAuthenticationChallenge,
+    private func handleChallenge(
+        _ challenge: URLAuthenticationChallenge,
         completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
         if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodClientCertificate {
@@ -149,5 +187,22 @@ final class WebSocketByteStream: NSObject, URLSessionDelegate, URLSessionWebSock
             }
         }
         completionHandler(.performDefaultHandling, nil)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        handleChallenge(challenge, completionHandler: completionHandler)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        handleChallenge(challenge, completionHandler: completionHandler)
     }
 }
