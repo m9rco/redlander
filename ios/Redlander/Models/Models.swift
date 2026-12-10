@@ -817,6 +817,99 @@ struct FileChunkResult: Codable, Hashable {
     }
 }
 
+// MARK: - Workspace Git Inspector Models (1:1 with redlander-core/src/protocol.rs)
+
+struct GitFileChange: Codable, Identifiable, Hashable {
+    var id: String { "\(code)::\(path)" }
+    let path: String
+    let code: String
+    let staged: Bool
+    let unstaged: Bool
+    let untracked: Bool
+
+    var shortBadge: String {
+        if untracked { return "??" }
+        let trimmed = code.trimmingCharacters(in: .whitespaces)
+        return trimmed.isEmpty ? "M" : trimmed
+    }
+
+    var badgeColor: Color {
+        if untracked { return .green }
+        if code.contains("D") { return .red }
+        if code.contains("A") { return .green }
+        if code.contains("U") { return .purple }
+        return .orange
+    }
+
+    var filename: String {
+        let norm = path.replacingOccurrences(of: "\\", with: "/")
+        return norm.split(separator: "/").last.map(String.init) ?? path
+    }
+
+    var directoryPath: String? {
+        let norm = path.replacingOccurrences(of: "\\", with: "/")
+        guard let slash = norm.lastIndex(of: "/") else { return nil }
+        return String(norm[..<slash])
+    }
+}
+
+struct GitCommitSummary: Codable, Identifiable, Hashable {
+    var id: String { hash }
+    let hash: String
+    let shortHash: String
+    let subject: String
+    let relativeTime: String
+    let author: String
+
+    enum CodingKeys: String, CodingKey {
+        case hash, subject, author
+        case shortHash = "short_hash"
+        case relativeTime = "relative_time"
+    }
+}
+
+struct GitStatusResult: Codable, Hashable {
+    let isRepo: Bool
+    let root: String
+    let branch: String
+    let ahead: Int
+    let behind: Int
+    let files: [GitFileChange]
+    let recentCommits: [GitCommitSummary]
+
+    enum CodingKeys: String, CodingKey {
+        case root, branch, ahead, behind, files
+        case isRepo = "is_repo"
+        case recentCommits = "recent_commits"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        isRepo = try c.decodeIfPresent(Bool.self, forKey: .isRepo) ?? false
+        root = try c.decodeIfPresent(String.self, forKey: .root) ?? ""
+        branch = try c.decodeIfPresent(String.self, forKey: .branch) ?? ""
+        ahead = try c.decodeIfPresent(Int.self, forKey: .ahead) ?? 0
+        behind = try c.decodeIfPresent(Int.self, forKey: .behind) ?? 0
+        files = try c.decodeIfPresent([GitFileChange].self, forKey: .files) ?? []
+        recentCommits = try c.decodeIfPresent([GitCommitSummary].self, forKey: .recentCommits) ?? []
+    }
+}
+
+struct GitDiffResult: Codable, Hashable {
+    let diff: String
+    let truncated: Bool
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        diff = try c.decodeIfPresent(String.self, forKey: .diff) ?? ""
+        truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case diff, truncated
+    }
+}
+
 enum InlineMediaKind: Hashable {
     case image
     case video

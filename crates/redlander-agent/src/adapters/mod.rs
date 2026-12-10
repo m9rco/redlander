@@ -4,15 +4,16 @@ pub mod agv;
 pub mod codebuddy;
 pub mod codex;
 
-use crate::config::{config_root, current_user, default_host_name, home_dir};
+use crate::config::{config_root, current_user, default_host_name, home_dir, std_command};
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose};
 use redlander_core::protocol::{
     AgentKind, AgentSession, AttachmentPayload, EntryKind, FileChunkParams, FileChunkResult,
-    FileDirEntry, FileReadParams, FileReadResult, HostOverview, QueuedPrompt, SessionCreateParams,
-    SessionDetail, SessionRunResult, SessionSendParams, SessionStatus, SessionStreamEvent,
-    TranscriptEntry,
+    FileDirEntry, FileReadParams, FileReadResult, GitCommitSummary, GitDiffParams, GitDiffResult,
+    GitFileChange, GitStatusResult, HostOverview, QueuedPrompt, SessionCreateParams, SessionDetail,
+    SessionRunResult, SessionSendParams, SessionStatus, SessionStreamEvent, TranscriptEntry,
 };
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
@@ -272,6 +273,15 @@ impl AgentManager {
         tokio::task::spawn_blocking(move || read_host_file_chunk(params)).await?
     }
 
+    pub async fn git_status(&self, cwd: &str) -> Result<GitStatusResult> {
+        let dir = cwd.to_owned();
+        tokio::task::spawn_blocking(move || run_git_status(&dir)).await?
+    }
+
+    pub async fn git_diff(&self, params: GitDiffParams) -> Result<GitDiffResult> {
+        tokio::task::spawn_blocking(move || run_git_diff(params)).await?
+    }
+
     pub async fn get_session(
         &self,
         agent: AgentKind,
@@ -279,7 +289,7 @@ impl AgentManager {
         limit: usize,
     ) -> Result<SessionDetail> {
         let sid = session_id.to_owned();
-        let limit = limit.clamp(1, 500);
+        let limit = limit.clamp(1, 2000);
         let is_running = self
             .active_runs
             .lock()
@@ -1344,6 +1354,29 @@ pub fn read_host_file(params: FileReadParams) -> Result<FileReadResult> {
     let is_image = mime.starts_with("image/") && mime != "image/svg+xml";
     let is_video_or_audio = mime.starts_with("video/") || mime.starts_with("audio/");
     if is_image {
+        // Fast cached JPEG thumbnail path for inline chat previews (~25-45 KB instead of 3 MB PNGs!).
+        if let Some(req_max_px) = params.thumbnail_max_px
+            && req_max_px > 0
+            && meta.len() <= 32 * 1024 * 1024
+            && let Some(thumb_bytes) = make_cached_jpeg_thumbnail(&canonical, &meta, req_max_px)
+        {
+            return Ok(FileReadResult {
+                path: display_path,
+                filename,
+                is_directory: false,
+                is_binary: true,
+                mime_type: "image/jpeg".into(),
+                size_bytes: meta.len(),
+                truncated: false,
+                total_lines: None,
+                start_line: None,
+                end_line: None,
+                content: None,
+                data_base64: Some(general_purpose::STANDARD.encode(&thumb_bytes)),
+                entries: Vec::new(),
+            });
+        }
+
         // Inline up to 8 MiB directly in one RPC; larger images return metadata so iOS streams via file.read_chunk.
         let inline_cap = 8 * 1024 * 1024u64;
         if meta.len() <= inline_cap {
@@ -1538,6 +1571,286 @@ pub fn read_host_file_chunk(params: FileChunkParams) -> Result<FileChunkResult> 
     })
 }
 
+/// Generates & disk-caches a fast JPEG thumbnail scaled to fit within `max_px`.
+fn make_cached_jpeg_thumbnail(
+    path: &std::path::Path,
+    meta: &std::fs::Metadata,
+    max_px: u32,
+) -> Option<Vec<u8>> {
+    let clamped = max_px.clamp(120, 1280);
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut hasher = Sha256::new();
+    hasher.update(path.to_string_lossy().as_bytes());
+    hasher.update(mtime_ms.to_le_bytes());
+    hasher.update(meta.len().to_le_bytes());
+    hasher.update(clamped.to_le_bytes());
+    let key = format!("{:x}", hasher.finalize());
+
+    let cache_dir = config_root().ok().map(|r| r.join("thumb-cache"));
+    let cache_file = cache_dir.as_ref().map(|d| d.join(format!("{key}.jpg")));
+    if let Some(ref cf) = cache_file
+        && let Ok(cached) = std::fs::read(cf)
+        && !cached.is_empty()
+    {
+        return Some(cached);
+    }
+
+    let img = image::open(path).ok()?;
+    let resized = if img.width() > clamped || img.height() > clamped {
+        img.resize(clamped, clamped, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgb = resized.to_rgb8();
+    let mut out = Vec::with_capacity(32 * 1024);
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 78);
+    encoder.encode_image(&rgb).ok()?;
+
+    if let (Some(dir), Some(cf)) = (cache_dir, cache_file)
+        && std::fs::create_dir_all(&dir).is_ok()
+    {
+        let _ = std::fs::write(cf, &out);
+    }
+    Some(out)
+}
+
+// MARK: - Workspace Git Inspector (`git.status` & `git.diff`)
+
+fn run_git_cmd(cwd: &std::path::Path, args: &[&str]) -> Result<std::process::Output> {
+    std_command(std::path::Path::new("git"))
+        .arg("-c")
+        .arg("core.quotepath=false")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .output()
+        .with_context(|| format!("failed to invoke git in {}", cwd.display()))
+}
+
+pub fn run_git_status(raw_cwd: &str) -> Result<GitStatusResult> {
+    let cwd = normalize_host_path(raw_cwd);
+    if cwd.as_os_str().is_empty() || !cwd.exists() {
+        return Ok(GitStatusResult {
+            is_repo: false,
+            root: raw_cwd.to_owned(),
+            branch: String::new(),
+            ahead: 0,
+            behind: 0,
+            files: Vec::new(),
+            recent_commits: Vec::new(),
+        });
+    }
+
+    let top = run_git_cmd(&cwd, &["rev-parse", "--show-toplevel"])?;
+    if !top.status.success() {
+        return Ok(GitStatusResult {
+            is_repo: false,
+            root: cwd.display().to_string(),
+            branch: String::new(),
+            ahead: 0,
+            behind: 0,
+            files: Vec::new(),
+            recent_commits: Vec::new(),
+        });
+    }
+    let root = String::from_utf8_lossy(&top.stdout).trim().to_owned();
+    let root_path = PathBuf::from(&root);
+
+    let branch_out = run_git_cmd(&root_path, &["branch", "--show-current"])?;
+    let mut branch = String::from_utf8_lossy(&branch_out.stdout)
+        .trim()
+        .to_owned();
+    if branch.is_empty()
+        && let Ok(head_out) = run_git_cmd(&root_path, &["rev-parse", "--short", "HEAD"])
+        && head_out.status.success()
+    {
+        branch = format!(
+            "detached@{}",
+            String::from_utf8_lossy(&head_out.stdout).trim()
+        );
+    }
+
+    let (mut ahead, mut behind) = (0u32, 0u32);
+    if let Ok(ab) = run_git_cmd(
+        &root_path,
+        &["rev-list", "--left-right", "--count", "HEAD...@{u}"],
+    ) && ab.status.success()
+    {
+        let s = String::from_utf8_lossy(&ab.stdout);
+        let parts: Vec<&str> = s.split_whitespace().collect();
+        if parts.len() == 2 {
+            ahead = parts[0].parse().unwrap_or(0);
+            behind = parts[1].parse().unwrap_or(0);
+        }
+    }
+
+    let status_out = run_git_cmd(
+        &root_path,
+        &["status", "--porcelain=v1", "-uall", "--no-renames"],
+    )?;
+    let mut files = Vec::new();
+    for line in String::from_utf8_lossy(&status_out.stdout).lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let code = &line[0..2];
+        let mut path = line[3..].trim().to_owned();
+        if path.starts_with('"') && path.ends_with('"') && path.len() >= 2 {
+            path = path[1..path.len() - 1].to_owned();
+        }
+        let bytes = code.as_bytes();
+        let untracked = code == "??";
+        let staged = !untracked && bytes[0] != b' ';
+        let unstaged = !untracked && bytes[1] != b' ';
+        files.push(GitFileChange {
+            path,
+            code: code.to_owned(),
+            staged,
+            unstaged,
+            untracked,
+        });
+        if files.len() >= 250 {
+            break;
+        }
+    }
+
+    let log_out = run_git_cmd(
+        &root_path,
+        &[
+            "log",
+            "-n",
+            "12",
+            "--pretty=format:%H%x1f%h%x1f%s%x1f%cr%x1f%an",
+        ],
+    )?;
+    let mut recent_commits = Vec::new();
+    if log_out.status.success() {
+        for line in String::from_utf8_lossy(&log_out.stdout).lines() {
+            let parts: Vec<&str> = line.split('\x1f').collect();
+            if parts.len() >= 5 {
+                recent_commits.push(GitCommitSummary {
+                    hash: parts[0].to_owned(),
+                    short_hash: parts[1].to_owned(),
+                    subject: parts[2].to_owned(),
+                    relative_time: parts[3].to_owned(),
+                    author: parts[4].to_owned(),
+                });
+            }
+        }
+    }
+
+    Ok(GitStatusResult {
+        is_repo: true,
+        root,
+        branch,
+        ahead,
+        behind,
+        files,
+        recent_commits,
+    })
+}
+
+pub fn run_git_diff(params: GitDiffParams) -> Result<GitDiffResult> {
+    let cwd = normalize_host_path(&params.cwd);
+    anyhow::ensure!(cwd.exists(), "workspace does not exist: {}", cwd.display());
+    let top = run_git_cmd(&cwd, &["rev-parse", "--show-toplevel"])?;
+    anyhow::ensure!(
+        top.status.success(),
+        "not a git repository: {}",
+        cwd.display()
+    );
+    let root = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
+
+    let max_diff_bytes = 512 * 1024;
+    let raw_bytes: Vec<u8> = if let Some(ref commit) = params.commit
+        && !commit.trim().is_empty()
+    {
+        let out = run_git_cmd(&root, &["show", "--stat", "--patch", commit.trim()])?;
+        anyhow::ensure!(
+            out.status.success(),
+            "git show failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    } else if let Some(ref rel_path) = params.path
+        && !rel_path.trim().is_empty()
+    {
+        let rel = rel_path.trim();
+        let mut args = vec!["diff"];
+        if params.staged {
+            args.push("--cached");
+        }
+        args.push("--");
+        args.push(rel);
+        let out = run_git_cmd(&root, &args)?;
+        if out.stdout.is_empty() && !params.staged {
+            // Try staged diff or synthesize a diff for an untracked file.
+            let staged_out = run_git_cmd(&root, &["diff", "--cached", "--", rel])?;
+            if !staged_out.stdout.is_empty() {
+                staged_out.stdout
+            } else {
+                let full_file = root.join(rel);
+                if full_file.is_file() && !is_blocked_secret_path(&full_file) {
+                    let bytes = std::fs::read(&full_file).unwrap_or_default();
+                    let probe = bytes.len().min(4096);
+                    if bytes[..probe].contains(&0) {
+                        format!(
+                            "diff --git a/{rel} b/{rel}\nnew binary file ({} bytes)\n",
+                            bytes.len()
+                        )
+                        .into_bytes()
+                    } else {
+                        let text = String::from_utf8_lossy(&bytes);
+                        let mut synth = format!(
+                            "diff --git a/{rel} b/{rel}\nnew file\n--- /dev/null\n+++ b/{rel}\n"
+                        );
+                        let lines: Vec<&str> = text.lines().collect();
+                        synth.push_str(&format!("@@ -0,0 +1,{} @@\n", lines.len()));
+                        for l in lines {
+                            synth.push('+');
+                            synth.push_str(l);
+                            synth.push('\n');
+                            if synth.len() > max_diff_bytes {
+                                break;
+                            }
+                        }
+                        synth.into_bytes()
+                    }
+                } else {
+                    Vec::new()
+                }
+            }
+        } else {
+            out.stdout
+        }
+    } else {
+        if params.staged {
+            run_git_cmd(&root, &["diff", "--cached"])?.stdout
+        } else {
+            let out = run_git_cmd(&root, &["diff", "HEAD"])?;
+            if out.status.success() {
+                out.stdout
+            } else {
+                run_git_cmd(&root, &["diff"])?.stdout
+            }
+        }
+    };
+
+    let truncated = raw_bytes.len() > max_diff_bytes;
+    let slice = if truncated {
+        &raw_bytes[..max_diff_bytes]
+    } else {
+        &raw_bytes[..]
+    };
+    let diff = String::from_utf8_lossy(slice).into_owned();
+    Ok(GitDiffResult { diff, truncated })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1575,6 +1888,7 @@ mod tests {
             start_line: Some(1),
             end_line: Some(2),
             max_bytes: 65536,
+            thumbnail_max_px: None,
         })
         .unwrap();
         assert!(!res.is_directory);
@@ -1588,11 +1902,33 @@ mod tests {
             start_line: None,
             end_line: None,
             max_bytes: 65536,
+            thumbnail_max_px: None,
         })
         .unwrap();
         assert!(dres.is_directory);
         assert_eq!(dres.entries.len(), 1);
         assert_eq!(dres.entries[0].name, "hello.rs");
+
+        // Verify thumbnail generation for PNG images
+        let png = dir.join("sample.png");
+        let img = image::RgbImage::from_fn(800, 600, |x, y| {
+            image::Rgb([(x % 255) as u8, (y % 255) as u8, 128])
+        });
+        img.save(&png).unwrap();
+        let thumb = read_host_file(FileReadParams {
+            path: png.display().to_string(),
+            start_line: None,
+            end_line: None,
+            max_bytes: 65536,
+            thumbnail_max_px: Some(320),
+        })
+        .unwrap();
+        assert_eq!(thumb.mime_type, "image/jpeg");
+        let thumb_bytes = general_purpose::STANDARD
+            .decode(thumb.data_base64.unwrap())
+            .unwrap();
+        let decoded = image::load_from_memory(&thumb_bytes).unwrap();
+        assert!(decoded.width() <= 320 && decoded.height() <= 320);
 
         // Verify video metadata & chunked binary streaming
         let vid = dir.join("clip.mp4");
@@ -1603,6 +1939,7 @@ mod tests {
             start_line: None,
             end_line: None,
             max_bytes: 65536,
+            thumbnail_max_px: None,
         })
         .unwrap();
         assert_eq!(meta.mime_type, "video/mp4");
@@ -1630,6 +1967,63 @@ mod tests {
         assert!(c2.eof);
         let b2 = general_purpose::STANDARD.decode(&c2.data_base64).unwrap();
         assert_eq!(b1.len() + b2.len(), 10_000);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_status_and_diff_work_in_temp_repo() {
+        let dir = std::env::temp_dir().join(format!("redlander-git-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let init = run_git_cmd(&dir, &["init"]);
+        if init.is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let _ = run_git_cmd(&dir, &["config", "user.email", "test@redlander.dev"]);
+        let _ = run_git_cmd(&dir, &["config", "user.name", "Redlander Test"]);
+
+        let f1 = dir.join("tracked.txt");
+        std::fs::write(&f1, "line1\nline2\n").unwrap();
+        let _ = run_git_cmd(&dir, &["add", "tracked.txt"]);
+        let _ = run_git_cmd(&dir, &["commit", "-m", "initial commit"]);
+
+        std::fs::write(&f1, "line1\nline2 modified\n").unwrap();
+        let f2 = dir.join("new_note.md");
+        std::fs::write(&f2, "# Hello\n").unwrap();
+
+        let status = run_git_status(&dir.display().to_string()).unwrap();
+        assert!(status.is_repo);
+        assert_eq!(status.files.len(), 2);
+        assert_eq!(status.recent_commits.len(), 1);
+        assert_eq!(status.recent_commits[0].subject, "initial commit");
+
+        let diff_tracked = run_git_diff(GitDiffParams {
+            cwd: dir.display().to_string(),
+            path: Some("tracked.txt".to_owned()),
+            staged: false,
+            commit: None,
+        })
+        .unwrap();
+        assert!(diff_tracked.diff.contains("+line2 modified"));
+
+        let diff_untracked = run_git_diff(GitDiffParams {
+            cwd: dir.display().to_string(),
+            path: Some("new_note.md".to_owned()),
+            staged: false,
+            commit: None,
+        })
+        .unwrap();
+        assert!(diff_untracked.diff.contains("+# Hello"));
+
+        let diff_commit = run_git_diff(GitDiffParams {
+            cwd: dir.display().to_string(),
+            path: None,
+            staged: false,
+            commit: Some(status.recent_commits[0].hash.clone()),
+        })
+        .unwrap();
+        assert!(diff_commit.diff.contains("initial commit"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

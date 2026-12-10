@@ -1,8 +1,10 @@
+import AVFoundation
 import AVKit
 import CryptoKit
 import SafariServices
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// In-memory + temp-disk cache for fetched remote host images and streamed videos so
 /// scrolling or reopening screenshots/recordings is instantaneous.
@@ -13,28 +15,243 @@ final class RemoteMediaCache {
     private let diskDir: URL
 
     private init() {
-        imageCache.countLimit = 80
-        imageCache.totalCostLimit = 80 * 1024 * 1024
+        imageCache.countLimit = 120
+        imageCache.totalCostLimit = 96 * 1024 * 1024
         diskDir = FileManager.default.temporaryDirectory.appendingPathComponent("redlander-media-cache", isDirectory: true)
         try? FileManager.default.createDirectory(at: diskDir, withIntermediateDirectories: true)
     }
 
-    private func hashKey(hostScope: String, path: String) -> String {
-        let digest = SHA256.hash(data: Data("\(hostScope)::\(path)".utf8))
+    private func hashKey(hostScope: String, path: String, variant: String = "full") -> String {
+        let digest = SHA256.hash(data: Data("\(hostScope)::\(variant)::\(path)".utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
-    func image(hostScope: String, path: String) -> UIImage? {
-        imageCache.object(forKey: hashKey(hostScope: hostScope, path: path) as NSString)
+    func image(hostScope: String, path: String, variant: String = "full") -> UIImage? {
+        imageCache.object(forKey: hashKey(hostScope: hostScope, path: path, variant: variant) as NSString)
     }
 
-    func store(image: UIImage, hostScope: String, path: String) {
+    func store(image: UIImage, hostScope: String, path: String, variant: String = "full") {
         let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
-        imageCache.setObject(image, forKey: hashKey(hostScope: hostScope, path: path) as NSString, cost: max(1, cost))
+        imageCache.setObject(
+            image,
+            forKey: hashKey(hostScope: hostScope, path: path, variant: variant) as NSString,
+            cost: max(1, cost)
+        )
     }
 
     func diskURL(hostScope: String, path: String, ext: String) -> URL {
-        diskDir.appendingPathComponent("\(hashKey(hostScope: hostScope, path: path)).\(ext)")
+        diskDir.appendingPathComponent("\(hashKey(hostScope: hostScope, path: path, variant: "disk")).\(ext)")
+    }
+}
+
+/// Thread-safe deduplicating 512 KiB block fetcher backing `RemoteVideoResourceLoader`.
+private actor RemoteVideoBlockCache {
+    private let blockSize: Int64 = 512 * 1024
+    private let path: String
+    private let totalSize: Int64
+    private let fetchChunk: @Sendable (String, UInt64, Int) async throws -> FileChunkResult
+
+    private let cache = NSCache<NSNumber, NSData>()
+    private var inFlight: [Int64: Task<Data, Error>] = [:]
+
+    init(
+        path: String,
+        totalSize: Int64,
+        fetchChunk: @escaping @Sendable (String, UInt64, Int) async throws -> FileChunkResult
+    ) {
+        self.path = path
+        self.totalSize = totalSize
+        self.fetchChunk = fetchChunk
+        cache.countLimit = 72
+        cache.totalCostLimit = 36 * 1024 * 1024
+    }
+
+    func block(at index: Int64) async throws -> Data {
+        let key = NSNumber(value: index)
+        if let hit = cache.object(forKey: key) {
+            return Data(referencing: hit)
+        }
+        if let existing = inFlight[index] {
+            return try await existing.value
+        }
+
+        let offset = index * blockSize
+        if offset >= totalSize {
+            return Data()
+        }
+        let reqLen = Int(min(blockSize, totalSize - offset))
+        let p = path
+        let fetcher = fetchChunk
+
+        let task = Task<Data, Error> {
+            let res = try await fetcher(p, UInt64(offset), reqLen)
+            guard let decoded = Data(base64Encoded: res.dataBase64) else {
+                throw AgentClientError.rpcError("Corrupt video stream chunk at offset \(offset).")
+            }
+            return decoded
+        }
+        inFlight[index] = task
+
+        do {
+            let data = try await task.value
+            inFlight.removeValue(forKey: index)
+            if !data.isEmpty {
+                cache.setObject(data as NSData, forKey: key, cost: data.count)
+            }
+            return data
+        } catch {
+            inFlight.removeValue(forKey: index)
+            throw error
+        }
+    }
+
+    func cancelAll() {
+        for (_, task) in inFlight {
+            task.cancel()
+        }
+        inFlight.removeAll()
+        cache.removeAllObjects()
+    }
+}
+
+/// Streams remote host `.mp4` / `.mov` / `.m4v` / audio files on-demand over E2E `file.read_chunk`
+/// byte ranges so 10-60 MB recordings start playing in seconds and support instant scrubbing.
+final class RemoteVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
+    private let totalSize: Int64
+    private let contentTypeUTI: String
+    private let blockSize: Int64 = 512 * 1024
+    private let blockCache: RemoteVideoBlockCache
+    private let queue = DispatchQueue(label: "dev.redlander.video-stream-loader")
+    private var activeTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+
+    let streamingURL: URL
+
+    init(
+        path: String,
+        filename: String,
+        mimeType: String,
+        totalSize: UInt64,
+        fetchChunk: @escaping @Sendable (String, UInt64, Int) async throws -> FileChunkResult
+    ) {
+        self.totalSize = Int64(totalSize)
+        let ext = (filename as NSString).pathExtension.lowercased()
+        let safeExt = ext.isEmpty ? "mp4" : ext
+        if let ut = UTType(filenameExtension: safeExt) {
+            self.contentTypeUTI = ut.identifier
+        } else if let ut = UTType(mimeType: mimeType) {
+            self.contentTypeUTI = ut.identifier
+        } else {
+            self.contentTypeUTI = UTType.mpeg4Movie.identifier
+        }
+        self.streamingURL = URL(string: "redlander-stream://host/\(UUID().uuidString).\(safeExt)")!
+        self.blockCache = RemoteVideoBlockCache(
+            path: path,
+            totalSize: Int64(totalSize),
+            fetchChunk: fetchChunk
+        )
+        super.init()
+    }
+
+    func makeAsset() -> AVURLAsset {
+        let asset = AVURLAsset(url: streamingURL)
+        asset.resourceLoader.setDelegate(self, queue: queue)
+        return asset
+    }
+
+    func cancelAll() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            for (_, task) in self.activeTasks {
+                task.cancel()
+            }
+            self.activeTasks.removeAll()
+            let bc = self.blockCache
+            Task { await bc.cancelAll() }
+        }
+    }
+
+    func resourceLoader(
+        _ resourceLoader: AVAssetResourceLoader,
+        shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest
+    ) -> Bool {
+        if let info = loadingRequest.contentInformationRequest {
+            info.contentType = contentTypeUTI
+            info.contentLength = totalSize
+            info.isByteRangeAccessSupported = true
+        }
+
+        guard let dataRequest = loadingRequest.dataRequest else {
+            loadingRequest.finishLoading()
+            return true
+        }
+
+        let reqKey = ObjectIdentifier(loadingRequest)
+        let requestedStart = dataRequest.currentOffset
+        let targetEnd: Int64 = dataRequest.requestsAllDataToEndOfResource
+            ? totalSize
+            : min(totalSize, dataRequest.requestedOffset + Int64(dataRequest.requestedLength))
+
+        if requestedStart >= targetEnd {
+            loadingRequest.finishLoading()
+            return true
+        }
+
+        let bc = blockCache
+        let bSize = blockSize
+        let loaderQueue = queue
+
+        let task = Task { [weak self] in
+            var cursor = requestedStart
+            do {
+                while cursor < targetEnd {
+                    if Task.isCancelled || loadingRequest.isCancelled { return }
+                    let blockIndex = cursor / bSize
+                    let blockData = try await bc.block(at: blockIndex)
+                    if Task.isCancelled || loadingRequest.isCancelled { return }
+                    if blockData.isEmpty { break }
+
+                    let blockOffset = Int(cursor - blockIndex * bSize)
+                    guard blockOffset < blockData.count else { break }
+                    let needed = Int(min(Int64(blockData.count - blockOffset), targetEnd - cursor))
+                    guard needed > 0 else { break }
+
+                    let slice = blockData.subdata(in: blockOffset..<(blockOffset + needed))
+                    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                        loaderQueue.async {
+                            if !loadingRequest.isCancelled {
+                                dataRequest.respond(with: slice)
+                            }
+                            cont.resume()
+                        }
+                    }
+                    cursor += Int64(slice.count)
+                }
+
+                loaderQueue.async {
+                    self?.activeTasks.removeValue(forKey: reqKey)
+                    if !loadingRequest.isCancelled {
+                        loadingRequest.finishLoading()
+                    }
+                }
+            } catch {
+                loaderQueue.async {
+                    self?.activeTasks.removeValue(forKey: reqKey)
+                    if !loadingRequest.isCancelled {
+                        loadingRequest.finishLoading(with: error)
+                    }
+                }
+            }
+        }
+        activeTasks[reqKey] = task
+        return true
+    }
+
+    func resourceLoader(
+        _ resourceLoader: AVAssetResourceLoader,
+        didCancel loadingRequest: AVAssetResourceLoadingRequest
+    ) {
+        let reqKey = ObjectIdentifier(loadingRequest)
+        activeTasks.removeValue(forKey: reqKey)?.cancel()
     }
 }
 
@@ -216,6 +433,8 @@ struct RemoteFileViewerSheet: View {
     @State private var loadedImage: UIImage?
     @State private var localMediaURL: URL?
     @State private var avPlayer: AVPlayer?
+    @State private var videoResourceLoader: RemoteVideoResourceLoader?
+    @State private var isStreamingVideo = false
     @State private var downloadReceived: Int64 = 0
     @State private var downloadTotal: Int64 = 0
     @State private var isDownloadingMedia = false
@@ -393,6 +612,15 @@ struct RemoteFileViewerSheet: View {
                         ShareLink(item: fileURL) {
                             Image(systemName: "square.and.arrow.up")
                         }
+                    } else if avPlayer != nil, let res = result {
+                        Button {
+                            Haptics.impact(.light)
+                            Task { await downloadStreamingMediaForShare(res) }
+                        } label: {
+                            Image(systemName: "square.and.arrow.down")
+                        }
+                        .disabled(isDownloadingMedia)
+                        .accessibilityLabel("Download Video for Sharing")
                     } else if isMarkdownFile && result?.content != nil {
                         Button {
                             Haptics.selection()
@@ -500,6 +728,14 @@ struct RemoteFileViewerSheet: View {
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(Color(.tertiarySystemFill), in: Capsule())
+                }
+                if isStreamingVideo {
+                    Label("Streaming", systemImage: "dot.radiowaves.left.and.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.green)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.green.opacity(0.14), in: Capsule())
                 }
                 Text(ByteCountFormatter.string(fromByteCount: Int64(res.sizeBytes), countStyle: .file))
                     .font(.caption2.monospacedDigit())
@@ -641,6 +877,33 @@ struct RemoteFileViewerSheet: View {
     private func stopPlayback() {
         avPlayer?.pause()
         avPlayer = nil
+        videoResourceLoader?.cancelAll()
+        videoResourceLoader = nil
+        isStreamingVideo = false
+    }
+
+    private func downloadStreamingMediaForShare(_ res: FileReadResult) async {
+        guard !isDownloadingMedia else { return }
+        isDownloadingMedia = true
+        downloadReceived = 0
+        downloadTotal = Int64(res.sizeBytes)
+        do {
+            let fileURL = try await store.downloadRemoteBinaryFile(
+                path: currentTarget.path,
+                preferredFilename: res.filename,
+                onProgress: { rec, tot in
+                    downloadReceived = rec
+                    downloadTotal = max(tot, Int64(res.sizeBytes))
+                }
+            )
+            localMediaURL = fileURL
+            isDownloadingMedia = false
+            isStreamingVideo = false
+            Haptics.notify(.success)
+        } catch {
+            isDownloadingMedia = false
+            errorMessage = error.localizedDescription
+        }
     }
 
     private func loadCurrent() async {
@@ -670,12 +933,60 @@ struct RemoteFileViewerSheet: View {
             {
                 loadedImage = img
                 if let scope = store.activeHost?.id.uuidString {
-                    RemoteMediaCache.shared.store(image: img, hostScope: scope, path: currentTarget.path)
+                    RemoteMediaCache.shared.store(image: img, hostScope: scope, path: currentTarget.path, variant: "full")
                 }
                 return
             }
 
-            // 2. Video, audio, or large image (> 8 MiB) -> chunked E2E download with progress bar
+            // 2. Natively playable video / audio -> instant streaming via AVAssetResourceLoaderDelegate
+            //    (unless the full file is already cached on disk, in which case play locally at 0ms).
+            if (isVideoMime || isAudioMime) && isNativelyPlayableVideo && res.sizeBytes > 0 {
+                try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+                let hostScope = store.activeHost?.id.uuidString ?? "host"
+                let ext = (res.filename as NSString).pathExtension.lowercased()
+                let cachedURL = RemoteMediaCache.shared.diskURL(
+                    hostScope: hostScope,
+                    path: currentTarget.path,
+                    ext: ext.isEmpty ? "mp4" : ext
+                )
+                if FileManager.default.fileExists(atPath: cachedURL.path),
+                   let attrs = try? FileManager.default.attributesOfItem(atPath: cachedURL.path),
+                   let sz = attrs[.size] as? NSNumber,
+                   sz.uint64Value == res.sizeBytes
+                {
+                    localMediaURL = cachedURL
+                    isStreamingVideo = false
+                    let player = AVPlayer(url: cachedURL)
+                    avPlayer = player
+                    player.play()
+                    return
+                }
+
+                let capturedStore = store
+                let loader = RemoteVideoResourceLoader(
+                    path: currentTarget.path,
+                    filename: res.filename,
+                    mimeType: res.mimeType,
+                    totalSize: res.sizeBytes,
+                    fetchChunk: { path, offset, length in
+                        try await capturedStore.readRemoteFileChunk(
+                            path: path,
+                            offset: offset,
+                            length: length
+                        )
+                    }
+                )
+                videoResourceLoader = loader
+                isStreamingVideo = true
+                let item = AVPlayerItem(asset: loader.makeAsset())
+                let player = AVPlayer(playerItem: item)
+                player.automaticallyWaitsToMinimizeStalling = true
+                avPlayer = player
+                player.play()
+                return
+            }
+
+            // 3. Large images (> 8 MiB) or non-native containers (.mkv/.webm/.avi) -> full chunked download
             if isImageMime || isVideoMime || isAudioMime {
                 isDownloadingMedia = true
                 downloadTotal = Int64(res.sizeBytes)
@@ -694,15 +1005,11 @@ struct RemoteFileViewerSheet: View {
                     if let data = try? Data(contentsOf: fileURL), let img = UIImage(data: data) {
                         loadedImage = img
                         if let scope = store.activeHost?.id.uuidString {
-                            RemoteMediaCache.shared.store(image: img, hostScope: scope, path: currentTarget.path)
+                            RemoteMediaCache.shared.store(image: img, hostScope: scope, path: currentTarget.path, variant: "full")
                         }
                     } else {
                         errorMessage = "Downloaded image could not be decoded."
                     }
-                } else if isNativelyPlayableVideo {
-                    let player = AVPlayer(url: fileURL)
-                    avPlayer = player
-                    player.play()
                 }
             }
         } catch {

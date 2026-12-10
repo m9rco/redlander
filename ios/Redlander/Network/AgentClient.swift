@@ -479,7 +479,8 @@ actor AgentClient {
         path: String,
         startLine: Int? = nil,
         endLine: Int? = nil,
-        maxBytes: Int = 512 * 1024
+        maxBytes: Int = 512 * 1024,
+        thumbnailMaxPx: Int? = nil
     ) async throws -> FileReadResult {
         var params: [String: Any] = [
             "path": path,
@@ -487,6 +488,7 @@ actor AgentClient {
         ]
         if let startLine { params["start_line"] = startLine }
         if let endLine { params["end_line"] = endLine }
+        if let thumbnailMaxPx { params["thumbnail_max_px"] = thumbnailMaxPx }
         let data = try await callRaw(method: "file.read", params: params, timeoutSeconds: 30.0)
         return try JSONDecoder().decode(FileReadResult.self, from: data)
     }
@@ -506,6 +508,35 @@ actor AgentClient {
             timeoutSeconds: 35.0
         )
         return try JSONDecoder().decode(FileChunkResult.self, from: data)
+    }
+
+    func gitStatus(cwd: String) async throws -> GitStatusResult {
+        let data = try await callRaw(
+            method: "git.status",
+            params: ["cwd": cwd],
+            timeoutSeconds: 15.0
+        )
+        return try JSONDecoder().decode(GitStatusResult.self, from: data)
+    }
+
+    func gitDiff(
+        cwd: String,
+        path: String? = nil,
+        staged: Bool = false,
+        commit: String? = nil
+    ) async throws -> GitDiffResult {
+        var params: [String: Any] = [
+            "cwd": cwd,
+            "staged": staged,
+        ]
+        if let path, !path.isEmpty { params["path"] = path }
+        if let commit, !commit.isEmpty { params["commit"] = commit }
+        let data = try await callRaw(
+            method: "git.diff",
+            params: params,
+            timeoutSeconds: 20.0
+        )
+        return try JSONDecoder().decode(GitDiffResult.self, from: data)
     }
 
     func getSession(agent: AgentKind, sessionId: String, limit: Int = 150) async throws -> SessionDetail {

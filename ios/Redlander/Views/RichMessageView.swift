@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 
 /// Full native SwiftUI Markdown renderer supporting headings, lists, checklists,
@@ -70,16 +71,66 @@ struct RichMessageView: View {
         }
     }
 
-    private var blocks: [Block] {
-        Self.parseBlocks(text)
+    // MARK: - LRU Parse & Inline Markdown Caches
+
+    private final class ParsedMessageBox {
+        let blocks: [Block]
+        let extraMedia: [InlineMediaRef]
+        init(blocks: [Block], extraMedia: [InlineMediaRef]) {
+            self.blocks = blocks
+            self.extraMedia = extraMedia
+        }
     }
 
-    private var extraGalleryMedia: [InlineMediaRef] {
-        let alreadyInline = Set(blocks.compactMap { b -> String? in
+    private final class InlineMarkdownBox {
+        let attributed: AttributedString?
+        let hasLinks: Bool
+        init(attributed: AttributedString?, hasLinks: Bool) {
+            self.attributed = attributed
+            self.hasLinks = hasLinks
+        }
+    }
+
+    private static let parsedMessageCache: NSCache<NSString, ParsedMessageBox> = {
+        let c = NSCache<NSString, ParsedMessageBox>()
+        c.countLimit = 300
+        return c
+    }()
+
+    private static let inlineMarkdownCache: NSCache<NSString, InlineMarkdownBox> = {
+        let c = NSCache<NSString, InlineMarkdownBox>()
+        c.countLimit = 800
+        return c
+    }()
+
+    private static func hashKey(_ prefix: String, _ text: String) -> NSString {
+        let digest = SHA256.hash(data: Data(text.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return "\(prefix):\(text.utf8.count):\(hex)" as NSString
+    }
+
+    private var parsedMessage: ParsedMessageBox {
+        let key = Self.hashKey("msg", text)
+        if let hit = Self.parsedMessageCache.object(forKey: key) {
+            return hit
+        }
+        let parsedBlocks = Self.parseBlocks(text)
+        let alreadyInline = Set(parsedBlocks.compactMap { b -> String? in
             if case let .media(_, item) = b { return item.rawTarget }
             return nil
         })
-        return Self.extractMediaRefs(from: text, excluding: alreadyInline)
+        let extra = Self.extractMediaRefs(from: text, excluding: alreadyInline)
+        let box = ParsedMessageBox(blocks: parsedBlocks, extraMedia: extra)
+        Self.parsedMessageCache.setObject(box, forKey: key)
+        return box
+    }
+
+    private var blocks: [Block] {
+        parsedMessage.blocks
+    }
+
+    private var extraGalleryMedia: [InlineMediaRef] {
+        parsedMessage.extraMedia
     }
 
     var body: some View {
@@ -268,6 +319,14 @@ struct RichMessageView: View {
     }
 
     static func buildInlineMarkdown(_ raw: String, isUserBubble: Bool = false) -> (text: Text, hasLinks: Bool) {
+        let cacheKey = hashKey(isUserBubble ? "u" : "a", raw)
+        if let hit = inlineMarkdownCache.object(forKey: cacheKey) {
+            if let attr = hit.attributed {
+                return (Text(attr), hit.hasLinks)
+            }
+            return (Text(raw), false)
+        }
+
         let prepared = sanitizeMarkdownLinks(raw)
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace
@@ -316,8 +375,13 @@ struct RichMessageView: View {
                     attr[run.range].foregroundColor = isUserBubble ? Color.white : Color.accentColor
                 }
             }
+            inlineMarkdownCache.setObject(
+                InlineMarkdownBox(attributed: attr, hasLinks: hasLinks),
+                forKey: cacheKey
+            )
             return (Text(attr), hasLinks)
         }
+        inlineMarkdownCache.setObject(InlineMarkdownBox(attributed: nil, hasLinks: false), forKey: cacheKey)
         return (Text(raw), false)
     }
 
@@ -1406,7 +1470,8 @@ private struct InlineMediaCardView: View {
         guard item.kind == .image, case let .hostPath(path) = item.source else { return }
         if hostImage != nil { return }
         if let scope = store.activeHost?.id.uuidString,
-           let cached = RemoteMediaCache.shared.image(hostScope: scope, path: path)
+           let cached = RemoteMediaCache.shared.image(hostScope: scope, path: path, variant: "full")
+               ?? RemoteMediaCache.shared.image(hostScope: scope, path: path, variant: "thumb-480")
         {
             hostImage = cached
             return
@@ -1415,7 +1480,7 @@ private struct InlineMediaCardView: View {
         isLoading = true
         loadFailed = false
         do {
-            hostImage = try await store.fetchRemoteImage(path: path)
+            hostImage = try await store.fetchRemoteImage(path: path, thumbnailMaxPx: 480)
         } catch {
             loadFailed = true
         }

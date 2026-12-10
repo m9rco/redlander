@@ -44,8 +44,19 @@ final class AppStore: ObservableObject {
     @Published var queuedPrompts: [QueuedPrompt] = []
     @Published var selectedModelOverrides: [String: String] = [:]
     @Published var isLoadingConversation = false
+    @Published var loadedEntryLimit: Int = 150
+    @Published var isLoadingEarlierEntries = false
+    @Published var hasReachedHistoryStart = false
     @Published var streamingBuffer: String = ""
     @Published var conversationError: String?
+
+    var canLoadEarlierEntries: Bool {
+        !hasReachedHistoryStart
+            && !isLoadingConversation
+            && !entries.isEmpty
+            && entries.count >= loadedEntryLimit
+            && loadedEntryLimit < 2000
+    }
 
     @Published var incomingInvite: PairingInvite?
     @Published var alertMessage: String?
@@ -346,9 +357,14 @@ final class AppStore: ObservableObject {
 
                 // If we reconnected while viewing a conversation, seamlessly refresh & resubscribe.
                 if let current = activeSession {
-                    if let detail = try? await client.getSession(agent: current.agent, sessionId: current.id) {
+                    if let detail = try? await client.getSession(
+                        agent: current.agent,
+                        sessionId: current.id,
+                        limit: loadedEntryLimit
+                    ) {
                         activeSession = detail.session
                         entries = detail.entries
+                        hasReachedHistoryStart = detail.entries.count < loadedEntryLimit || loadedEntryLimit >= 2000
                         cachedEntriesBySession[modelKey(for: current)] = detail.entries
                         queuedPrompts = detail.queuedPrompts
                         conversationError = nil
@@ -550,23 +566,56 @@ final class AppStore: ObservableObject {
     func readRemoteFile(
         path: String,
         startLine: Int? = nil,
-        endLine: Int? = nil
+        endLine: Int? = nil,
+        thumbnailMaxPx: Int? = nil
     ) async throws -> FileReadResult {
-        try await client.readFile(path: path, startLine: startLine, endLine: endLine)
+        try await client.readFile(
+            path: path,
+            startLine: startLine,
+            endLine: endLine,
+            thumbnailMaxPx: thumbnailMaxPx
+        )
     }
 
-    /// Loads & caches a remote host image (inline <= 8 MiB or chunked for larger collages).
-    func fetchRemoteImage(path: String) async throws -> UIImage {
+    func readRemoteFileChunk(
+        path: String,
+        offset: UInt64,
+        length: Int = 512 * 1024
+    ) async throws -> FileChunkResult {
+        try await client.readFileChunk(path: path, offset: offset, length: length)
+    }
+
+    func fetchGitStatus(cwd: String) async throws -> GitStatusResult {
+        try await client.gitStatus(cwd: cwd)
+    }
+
+    func fetchGitDiff(
+        cwd: String,
+        path: String? = nil,
+        staged: Bool = false,
+        commit: String? = nil
+    ) async throws -> GitDiffResult {
+        try await client.gitDiff(cwd: cwd, path: path, staged: staged, commit: commit)
+    }
+
+    /// Loads & caches a remote host image. When `thumbnailMaxPx` is set, asks the host for a fast
+    /// server-cached JPEG thumbnail (~30 KB instead of 3 MB PNGs) while keeping full-res cached separately.
+    func fetchRemoteImage(path: String, thumbnailMaxPx: Int? = nil) async throws -> UIImage {
         let hostScope = activeHost?.id.uuidString ?? "host"
-        if let cached = RemoteMediaCache.shared.image(hostScope: hostScope, path: path) {
+        // If full-resolution is already cached in memory, return it immediately even for thumbnails.
+        if let fullCached = RemoteMediaCache.shared.image(hostScope: hostScope, path: path, variant: "full") {
+            return fullCached
+        }
+        let variant = thumbnailMaxPx.map { "thumb-\($0)" } ?? "full"
+        if let cached = RemoteMediaCache.shared.image(hostScope: hostScope, path: path, variant: variant) {
             return cached
         }
-        let res = try await client.readFile(path: path)
+        let res = try await client.readFile(path: path, thumbnailMaxPx: thumbnailMaxPx)
         if let b64 = res.dataBase64,
            let data = Data(base64Encoded: b64),
            let img = UIImage(data: data)
         {
-            RemoteMediaCache.shared.store(image: img, hostScope: hostScope, path: path)
+            RemoteMediaCache.shared.store(image: img, hostScope: hostScope, path: path, variant: variant)
             return img
         }
         let localURL = try await downloadRemoteBinaryFile(
@@ -578,7 +627,7 @@ final class AppStore: ObservableObject {
         guard let img = UIImage(data: data) else {
             throw AgentClientError.rpcError("Unable to decode image (\(res.filename)).")
         }
-        RemoteMediaCache.shared.store(image: img, hostScope: hostScope, path: path)
+        RemoteMediaCache.shared.store(image: img, hostScope: hostScope, path: path, variant: "full")
         return img
     }
 
@@ -707,14 +756,18 @@ final class AppStore: ObservableObject {
         activeSession = session
         entries = cachedEntriesBySession[cacheKey] ?? []
         queuedPrompts = []
+        loadedEntryLimit = 150
+        isLoadingEarlierEntries = false
+        hasReachedHistoryStart = false
         streamingBuffer = ""
         conversationError = nil
         isLoadingConversation = entries.isEmpty
 
         do {
-            let detail = try await client.getSession(agent: session.agent, sessionId: session.id)
+            let detail = try await client.getSession(agent: session.agent, sessionId: session.id, limit: loadedEntryLimit)
             activeSession = detail.session
             entries = detail.entries
+            hasReachedHistoryStart = detail.entries.count < loadedEntryLimit
             cachedEntriesBySession[cacheKey] = detail.entries
             queuedPrompts = detail.queuedPrompts
             try? await client.subscribe(agent: session.agent, sessionId: session.id)
@@ -726,11 +779,48 @@ final class AppStore: ObservableObject {
         }
     }
 
+    /// Expands the loaded transcript window backwards (150 -> 400 -> 1000 -> 2000) without losing scroll position.
+    func loadEarlierEntries() async {
+        guard let session = activeSession, !isLoadingEarlierEntries, !hasReachedHistoryStart else { return }
+        let nextLimit: Int = {
+            if loadedEntryLimit < 400 { return 400 }
+            if loadedEntryLimit < 1000 { return 1000 }
+            return 2000
+        }()
+        isLoadingEarlierEntries = true
+        defer { isLoadingEarlierEntries = false }
+
+        let oldCount = entries.count
+        do {
+            let detail = try await client.getSession(
+                agent: session.agent,
+                sessionId: session.id,
+                limit: nextLimit
+            )
+            // Guard against switching sessions while the request was in flight.
+            guard activeSession?.id == session.id, activeSession?.agent == session.agent else { return }
+            loadedEntryLimit = nextLimit
+            activeSession = detail.session
+            entries = detail.entries
+            cachedEntriesBySession[modelKey(for: session)] = detail.entries
+            queuedPrompts = detail.queuedPrompts
+            if detail.entries.count <= oldCount || detail.entries.count < nextLimit || nextLimit >= 2000 {
+                hasReachedHistoryStart = true
+            }
+            Haptics.selection()
+        } catch {
+            conversationError = error.localizedDescription
+        }
+    }
+
     func closeActiveSession() async {
         await unsubscribeActive()
         activeSession = nil
         entries = []
         queuedPrompts = []
+        loadedEntryLimit = 150
+        isLoadingEarlierEntries = false
+        hasReachedHistoryStart = false
         streamingBuffer = ""
         conversationError = nil
     }

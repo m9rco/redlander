@@ -9,9 +9,10 @@ use anyhow::Result;
 use redlander_core::{
     crypto::EncryptedSession,
     protocol::{
-        AgentKind, FileChunkParams, FileReadParams, SessionArchiveParams, SessionCreateParams,
-        SessionGetParams, SessionListParams, SessionQueueRemoveParams, SessionSendParams,
-        SessionStatus, SessionStreamEvent, SessionTargetParams, WireEnvelope,
+        AgentKind, FileChunkParams, FileReadParams, GitDiffParams, GitStatusParams,
+        SessionArchiveParams, SessionCreateParams, SessionGetParams, SessionListParams,
+        SessionQueueRemoveParams, SessionSendParams, SessionStatus, SessionStreamEvent,
+        SessionTargetParams, WireEnvelope,
     },
 };
 use serde_json::{Value, json};
@@ -25,7 +26,16 @@ use tokio::{
     sync::Mutex,
 };
 
-type PollSeenMap = Arc<Mutex<HashMap<(AgentKind, String), (usize, SessionStatus, u64, u64)>>>;
+#[derive(Clone, Debug)]
+struct PollState {
+    last_entry_id: Option<String>,
+    last_entry_len: usize,
+    status: SessionStatus,
+    used_tokens: u64,
+    change_sig: u64,
+}
+
+type PollSeenMap = Arc<Mutex<HashMap<(AgentKind, String), PollState>>>;
 
 pub async fn serve_connection<S>(
     session: EncryptedSession<S>,
@@ -86,16 +96,14 @@ where
                     continue;
                 }
                 let change_sig = mgr_poll.session_change_signature(agent, &sid).await;
-                if let Some((_, prev_status, _, prev_sig)) =
-                    seen_poll.lock().await.get(&(agent, sid.clone())).copied()
-                    && prev_sig != 0
-                    && change_sig == prev_sig
-                    && prev_status != SessionStatus::Running
+                if let Some(prev_state) = seen_poll.lock().await.get(&(agent, sid.clone())).cloned()
+                    && prev_state.change_sig != 0
+                    && change_sig == prev_state.change_sig
+                    && prev_state.status != SessionStatus::Running
                 {
                     continue;
                 }
                 if let Ok(detail) = mgr_poll.get_session(agent, &sid, 200).await {
-                    let count = detail.entries.len();
                     let cur_status = detail.session.status;
                     let cur_used = detail
                         .session
@@ -103,18 +111,50 @@ where
                         .as_ref()
                         .map(|c| c.used_tokens)
                         .unwrap_or(0);
+                    let cur_last_id = detail.entries.last().map(|e| e.id.clone());
+                    let cur_last_len = detail.entries.last().map(|e| e.text.len()).unwrap_or(0);
+                    let next_state = PollState {
+                        last_entry_id: cur_last_id.clone(),
+                        last_entry_len: cur_last_len,
+                        status: cur_status,
+                        used_tokens: cur_used,
+                        change_sig,
+                    };
                     let prev = {
                         let mut map = seen_poll.lock().await;
-                        let p = map.get(&(agent, sid.clone())).copied();
-                        map.insert(
-                            (agent, sid.clone()),
-                            (count, cur_status, cur_used, change_sig),
-                        );
+                        let p = map.get(&(agent, sid.clone())).cloned();
+                        map.insert((agent, sid.clone()), next_state);
                         p
                     };
-                    if let Some((prev_count, prev_status, prev_used, _)) = prev {
-                        if count > prev_count {
-                            for entry in &detail.entries[prev_count..] {
+                    if let Some(prev_state) = prev {
+                        // Diff by last seen entry ID (works reliably even when total history > 200 entries!).
+                        let mut to_emit: Vec<&redlander_core::protocol::TranscriptEntry> =
+                            Vec::new();
+                        if let Some(ref prev_id) = prev_state.last_entry_id {
+                            if let Some(pos) = detail.entries.iter().rposition(|e| &e.id == prev_id)
+                            {
+                                if detail.entries[pos].text.len() != prev_state.last_entry_len {
+                                    to_emit.push(&detail.entries[pos]);
+                                }
+                                for entry in &detail.entries[(pos + 1)..] {
+                                    to_emit.push(entry);
+                                }
+                            } else if !detail.entries.is_empty() {
+                                // More than 200 entries arrived since last poll; emit the latest tail.
+                                let start = detail.entries.len().saturating_sub(12);
+                                for entry in &detail.entries[start..] {
+                                    to_emit.push(entry);
+                                }
+                            }
+                        } else {
+                            let start = detail.entries.len().saturating_sub(12);
+                            for entry in &detail.entries[start..] {
+                                to_emit.push(entry);
+                            }
+                        }
+
+                        if !to_emit.is_empty() {
+                            for entry in to_emit {
                                 let ev = SessionStreamEvent {
                                     agent,
                                     session_id: sid.clone(),
@@ -134,7 +174,9 @@ where
                                     }
                                 }
                             }
-                        } else if cur_status != prev_status || cur_used != prev_used {
+                        } else if cur_status != prev_state.status
+                            || cur_used != prev_state.used_tokens
+                        {
                             let ev = SessionStreamEvent {
                                 agent,
                                 session_id: sid.clone(),
@@ -209,7 +251,16 @@ async fn dispatch(
             "ping" => Ok(json!({
                 "ts": chrono::Utc::now().timestamp_millis(),
                 "host": crate::config::default_host_name(),
-                "caps": ["deflate", "concurrent_rpc", "ring_chacha20", "file_read", "file_chunk", "session_archive"],
+                "caps": [
+                    "deflate",
+                    "concurrent_rpc",
+                    "ring_chacha20",
+                    "file_read",
+                    "file_chunk",
+                    "thumbnails",
+                    "session_archive",
+                    "git_inspector"
+                ],
             })),
 
             "host.info" => {
@@ -252,7 +303,13 @@ async fn dispatch(
                     .unwrap_or(0);
                 poll_seen.lock().await.insert(
                     (p.agent, p.session_id),
-                    (detail.entries.len(), detail.session.status, used, sig),
+                    PollState {
+                        last_entry_id: detail.entries.last().map(|e| e.id.clone()),
+                        last_entry_len: detail.entries.last().map(|e| e.text.len()).unwrap_or(0),
+                        status: detail.session.status,
+                        used_tokens: used,
+                        change_sig: sig,
+                    },
                 );
                 Ok(serde_json::to_value(detail)?)
             }
@@ -275,7 +332,17 @@ async fn dispatch(
                         .unwrap_or(0);
                     poll_seen.lock().await.insert(
                         (p.agent, p.session_id),
-                        (detail.entries.len(), detail.session.status, used, sig),
+                        PollState {
+                            last_entry_id: detail.entries.last().map(|e| e.id.clone()),
+                            last_entry_len: detail
+                                .entries
+                                .last()
+                                .map(|e| e.text.len())
+                                .unwrap_or(0),
+                            status: detail.session.status,
+                            used_tokens: used,
+                            change_sig: sig,
+                        },
                     );
                 }
                 Ok(json!({ "subscribed": true }))
@@ -375,6 +442,18 @@ async fn dispatch(
             "file.read_chunk" => {
                 let p: FileChunkParams = serde_json::from_value(params)?;
                 let res = manager.read_file_chunk(p).await?;
+                Ok(serde_json::to_value(res)?)
+            }
+
+            "git.status" => {
+                let p: GitStatusParams = serde_json::from_value(params)?;
+                let res = manager.git_status(&p.cwd).await?;
+                Ok(serde_json::to_value(res)?)
+            }
+
+            "git.diff" => {
+                let p: GitDiffParams = serde_json::from_value(params)?;
+                let res = manager.git_diff(p).await?;
                 Ok(serde_json::to_value(res)?)
             }
 

@@ -17,6 +17,7 @@ struct ConversationView: View {
     @State private var showAllToolDetails = false
     @State private var didInitialScroll = false
     @State private var showInspectorSheet = false
+    @State private var showWorkspaceExplorer = false
     @State private var showNewSessionSheet = false
     @State private var newSessionAgent: AgentKind? = nil
     @State private var newSessionCwd: String? = nil
@@ -144,6 +145,16 @@ struct ConversationView: View {
         }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
+                if !session.cwd.isEmpty {
+                    Button {
+                        Haptics.impact(.light)
+                        showWorkspaceExplorer = true
+                    } label: {
+                        Image(systemName: "folder.badge.gearshape")
+                    }
+                    .accessibilityLabel("Workspace Git & Files")
+                }
+
                 Button {
                     Haptics.selection()
                     withAnimation(.easeInOut(duration: 0.2)) {
@@ -193,6 +204,9 @@ struct ConversationView: View {
                     showNewSessionSheet = true
                 }
             )
+        }
+        .sheet(isPresented: $showWorkspaceExplorer) {
+            WorkspaceExplorerSheet(initialCwd: session.cwd)
         }
         .sheet(isPresented: $showNewSessionSheet) {
             NewSessionSheet(
@@ -293,10 +307,34 @@ struct ConversationView: View {
                 .background(session.agent.tint.opacity(0.15), in: Capsule())
                 .foregroundStyle(session.agent.tint)
 
-            Label(session.shortCwd, systemImage: "folder.fill")
-                .font(.caption2.monospaced())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            if !session.cwd.isEmpty {
+                Button {
+                    Haptics.impact(.light)
+                    showWorkspaceExplorer = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "folder.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.blue)
+                        Text(session.shortCwd)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3.5)
+                    .background(Color(.tertiarySystemFill).opacity(0.8), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            } else {
+                Label(session.shortCwd, systemImage: "folder.fill")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
 
             Spacer(minLength: 4)
 
@@ -442,6 +480,44 @@ struct ConversationView: View {
                         } else if store.entries.isEmpty {
                             emptyTranscriptView
                         } else {
+                            if store.canLoadEarlierEntries || store.isLoadingEarlierEntries {
+                                HStack {
+                                    Spacer()
+                                    Button {
+                                        let anchorId = displayItems.first?.id
+                                        Haptics.impact(.light)
+                                        Task {
+                                            await store.loadEarlierEntries()
+                                            if let anchorId {
+                                                proxy.scrollTo(anchorId, anchor: .top)
+                                            }
+                                        }
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            if store.isLoadingEarlierEntries {
+                                                ProgressView()
+                                                    .scaleEffect(0.75)
+                                                Text("Loading earlier messages…")
+                                            } else {
+                                                Image(systemName: "clock.arrow.circlepath")
+                                                Text("Load Earlier Messages")
+                                            }
+                                        }
+                                        .font(.caption.weight(.semibold))
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 7)
+                                        .background(Color(.secondarySystemBackground), in: Capsule())
+                                        .overlay(
+                                            Capsule().stroke(Color.primary.opacity(0.10), lineWidth: 1)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(store.isLoadingEarlierEntries)
+                                    Spacer()
+                                }
+                                .padding(.bottom, 4)
+                            }
+
                             ForEach(displayItems) { item in
                                 switch item {
                                 case let .single(entry):
@@ -520,10 +596,12 @@ struct ConversationView: View {
                     if !didInitialScroll {
                         didInitialScroll = true
                         proxy.scrollTo("bottom-anchor", anchor: .bottom)
-                    } else {
-                        withAnimation(.easeOut(duration: 0.22)) {
-                            proxy.scrollTo("bottom-anchor", anchor: .bottom)
-                        }
+                    }
+                }
+                .onChange(of: store.entries.last?.id) { oldLast, newLast in
+                    guard didInitialScroll, newLast != nil, newLast != oldLast, !store.isLoadingEarlierEntries else { return }
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        proxy.scrollTo("bottom-anchor", anchor: .bottom)
                     }
                 }
                 .onChange(of: store.streamingBuffer) { _, _ in

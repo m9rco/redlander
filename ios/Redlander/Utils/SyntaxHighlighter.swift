@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 import UIKit
 
@@ -143,13 +144,49 @@ enum SyntaxHighlighter {
         static let diffHunk = Color.blue
     }
 
+    // MARK: - Thread-Safe LRU Caches
+
+    private final class CachedAttributed {
+        let value: AttributedString
+        init(_ value: AttributedString) { self.value = value }
+    }
+
+    private final class CachedLines {
+        let lines: [AttributedString]
+        init(_ lines: [AttributedString]) { self.lines = lines }
+    }
+
+    private static let blockCache: NSCache<NSString, CachedAttributed> = {
+        let c = NSCache<NSString, CachedAttributed>()
+        c.countLimit = 256
+        c.totalCostLimit = 16 * 1024 * 1024
+        return c
+    }()
+
+    private static let linesCache: NSCache<NSString, CachedLines> = {
+        let c = NSCache<NSString, CachedLines>()
+        c.countLimit = 48
+        c.totalCostLimit = 16 * 1024 * 1024
+        return c
+    }()
+
+    private static func cacheKey(prefix: String, text: String) -> NSString {
+        let digest = SHA256.hash(data: Data(text.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return "\(prefix):\(text.utf8.count):\(hex)" as NSString
+    }
+
     // MARK: - Public API
 
-    /// Highlights a full code block into a single `AttributedString`.
+    /// Highlights a full code block into a single `AttributedString` (LRU cached).
     static func highlight(_ code: String, language hint: String?, filename: String? = nil) -> AttributedString {
         let lang = Language.resolve(hint: hint, filename: filename)
         if lang == .plain || code.count > 120_000 {
             return AttributedString(code)
+        }
+        let key = cacheKey(prefix: lang.rawValue, text: code)
+        if let hit = blockCache.object(forKey: key) {
+            return hit.value
         }
         let lines = code.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         let highlighted = highlightLines(lines, language: lang)
@@ -160,36 +197,46 @@ enum SyntaxHighlighter {
             }
             combined.append(lineAttr)
         }
+        blockCache.setObject(CachedAttributed(combined), forKey: key, cost: max(1, code.utf8.count * 4))
         return combined
     }
 
-    /// Highlights an array of lines while tracking multi-line comments across lines.
+    /// Highlights an array of lines while tracking multi-line comments across lines (LRU cached).
     static func highlightLines(_ lines: [String], language: Language) -> [AttributedString] {
         if language == .plain {
             return lines.map { AttributedString($0.isEmpty ? " " : $0) }
         }
+        let joined = lines.joined(separator: "\n")
+        let key = cacheKey(prefix: "lines:\(language.rawValue)", text: joined)
+        if let hit = linesCache.object(forKey: key) {
+            return hit.lines
+        }
+        let out: [AttributedString]
         if language == .diff {
-            return lines.map(highlightDiffLine)
-        }
-        var inBlockComment = false
-        var out: [AttributedString] = []
-        out.reserveCapacity(lines.count)
-        for line in lines {
-            if line.isEmpty {
-                out.append(AttributedString(" "))
-                continue
+            out = lines.map(highlightDiffLine)
+        } else {
+            var inBlockComment = false
+            var built: [AttributedString] = []
+            built.reserveCapacity(lines.count)
+            for line in lines {
+                if line.isEmpty {
+                    built.append(AttributedString(" "))
+                    continue
+                }
+                switch language {
+                case .json:
+                    built.append(highlightJSONLine(line))
+                case .yaml, .toml:
+                    built.append(highlightConfigLine(line, isTOML: language == .toml))
+                case .markup:
+                    built.append(highlightMarkupLine(line))
+                default:
+                    built.append(highlightCodeLine(line, language: language, inBlockComment: &inBlockComment))
+                }
             }
-            switch language {
-            case .json:
-                out.append(highlightJSONLine(line))
-            case .yaml, .toml:
-                out.append(highlightConfigLine(line, isTOML: language == .toml))
-            case .markup:
-                out.append(highlightMarkupLine(line))
-            default:
-                out.append(highlightCodeLine(line, language: language, inBlockComment: &inBlockComment))
-            }
+            out = built
         }
+        linesCache.setObject(CachedLines(out), forKey: key, cost: max(1, joined.utf8.count * 4))
         return out
     }
 

@@ -345,6 +345,9 @@ pub struct FileReadParams {
     pub end_line: Option<usize>,
     #[serde(default = "default_file_max_bytes")]
     pub max_bytes: usize,
+    /// When set on image files, returns a cached JPEG thumbnail scaled to fit within `max_px`.
+    #[serde(default)]
+    pub thumbnail_max_px: Option<u32>,
 }
 
 fn default_file_max_bytes() -> usize {
@@ -405,6 +408,61 @@ pub struct FileChunkResult {
     pub total_size: u64,
     pub eof: bool,
     pub data_base64: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GitStatusParams {
+    pub cwd: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GitFileChange {
+    pub path: String,
+    /// Two-letter porcelain code (e.g. " M", "M ", "??", "A ", " D").
+    pub code: String,
+    pub staged: bool,
+    pub unstaged: bool,
+    pub untracked: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GitCommitSummary {
+    pub hash: String,
+    pub short_hash: String,
+    pub subject: String,
+    pub relative_time: String,
+    pub author: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GitStatusResult {
+    pub is_repo: bool,
+    pub root: String,
+    pub branch: String,
+    pub ahead: u32,
+    pub behind: u32,
+    #[serde(default)]
+    pub files: Vec<GitFileChange>,
+    #[serde(default)]
+    pub recent_commits: Vec<GitCommitSummary>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GitDiffParams {
+    pub cwd: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub staged: bool,
+    #[serde(default)]
+    pub commit: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GitDiffResult {
+    pub diff: String,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
