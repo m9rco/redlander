@@ -948,17 +948,45 @@ private struct CodeBlockCard: View {
     let isUserBubble: Bool
 
     @State private var copied = false
+    @State private var showFullScreen = false
+
+    private var resolvedLanguage: SyntaxHighlighter.Language {
+        SyntaxHighlighter.Language.resolve(hint: language)
+    }
+
+    private var displayTag: String {
+        if let language, !language.trimmingCharacters(in: .whitespaces).isEmpty {
+            return language.uppercased()
+        }
+        return resolvedLanguage.displayLabel
+    }
+
+    private var highlighted: AttributedString {
+        SyntaxHighlighter.highlight(code, language: language)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
-                Image(systemName: "chevron.left.forwardslash.chevron.right")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                Text((language ?? "code").uppercased())
+                Circle()
+                    .fill(resolvedLanguage.badgeColor)
+                    .frame(width: 7, height: 7)
+                Text(displayTag)
                     .font(.caption2.weight(.semibold).monospaced())
                     .foregroundStyle(.secondary)
                 Spacer()
+                Button {
+                    Haptics.impact(.light)
+                    showFullScreen = true
+                } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(4)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Expand Code Full Screen")
+
                 Button {
                     UIPasteboard.general.string = code
                     Haptics.notify(.success)
@@ -980,9 +1008,10 @@ private struct CodeBlockCard: View {
             .background(Color(.tertiarySystemFill))
 
             ScrollView(.horizontal, showsIndicators: true) {
-                Text(code)
-                    .font(.caption.monospaced())
+                Text(highlighted)
+                    .font(.system(size: 12.5, design: .monospaced))
                     .foregroundStyle(.primary)
+                    .lineSpacing(2)
                     .textSelection(.enabled)
                     .padding(10)
             }
@@ -993,6 +1022,83 @@ private struct CodeBlockCard: View {
             RoundedRectangle(cornerRadius: 10)
                 .stroke(Color.primary.opacity(0.08), lineWidth: 1)
         )
+        .sheet(isPresented: $showFullScreen) {
+            FullScreenCodeSheet(title: displayTag, code: code, language: resolvedLanguage)
+        }
+    }
+}
+
+private struct FullScreenCodeSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let title: String
+    let code: String
+    let language: SyntaxHighlighter.Language
+
+    @State private var wrapLines = false
+    @State private var copied = false
+
+    var body: some View {
+        let lines = code.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        let styled = SyntaxHighlighter.highlightLines(lines, language: language)
+
+        let bodyList = ScrollView(.vertical) {
+            LazyVStack(alignment: .leading, spacing: 1) {
+                ForEach(Array(styled.enumerated()), id: \.offset) { idx, attr in
+                    HStack(alignment: .top, spacing: 10) {
+                        Text("\(idx + 1)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 32, alignment: .trailing)
+                            .padding(.leading, 8)
+                        Text(attr)
+                            .font(.system(size: 13, design: .monospaced))
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: !wrapLines, vertical: true)
+                            .padding(.trailing, 12)
+                    }
+                    .padding(.vertical, 1.5)
+                }
+            }
+            .padding(.vertical, 10)
+        }
+
+        return NavigationStack {
+            Group {
+                if wrapLines {
+                    bodyList
+                } else {
+                    ScrollView(.horizontal, showsIndicators: true) {
+                        bodyList.frame(minWidth: UIScreen.main.bounds.width)
+                    }
+                }
+            }
+            .background(Color(.systemBackground))
+            .navigationTitle("\(title) (\(lines.count) lines)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        UIPasteboard.general.string = code
+                        Haptics.notify(.success)
+                        copied = true
+                    } label: {
+                        Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+                    }
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        Haptics.selection()
+                        wrapLines.toggle()
+                    } label: {
+                        Image(systemName: wrapLines ? "arrow.right.to.line" : "text.alignleft")
+                    }
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
     }
 }
 

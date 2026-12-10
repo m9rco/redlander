@@ -487,6 +487,20 @@ struct RemoteFileViewerSheet: View {
             }
 
             if !res.isDirectory {
+                let lang = SyntaxHighlighter.Language.resolve(hint: nil, filename: res.filename)
+                if lang != .plain && !res.isBinary {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(lang.badgeColor)
+                            .frame(width: 6, height: 6)
+                        Text(lang.displayLabel)
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color(.tertiarySystemFill), in: Capsule())
+                }
                 Text(ByteCountFormatter.string(fromByteCount: Int64(res.sizeBytes), countStyle: .file))
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.tertiary)
@@ -554,6 +568,8 @@ struct RemoteFileViewerSheet: View {
 
     private func codeViewer(text: String, res: FileReadResult) -> some View {
         let lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        let lang = SyntaxHighlighter.Language.resolve(hint: nil, filename: res.filename)
+        let styledLines = SyntaxHighlighter.highlightLines(lines, language: lang)
         let baseLine = res.startLine ?? 1
         let highlightStart = currentTarget.startLine
         let highlightEnd = currentTarget.endLine ?? highlightStart
@@ -568,7 +584,7 @@ struct RemoteFileViewerSheet: View {
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
                     }
-                    ForEach(Array(lines.enumerated()), id: \.offset) { offset, line in
+                    ForEach(Array(styledLines.enumerated()), id: \.offset) { offset, styledLine in
                         let lineNo = baseLine + offset
                         let isHighlighted: Bool = {
                             guard let hs = highlightStart, let he = highlightEnd else { return false }
@@ -580,8 +596,8 @@ struct RemoteFileViewerSheet: View {
                                 .foregroundStyle(isHighlighted ? .orange : .secondary)
                                 .frame(minWidth: 34, alignment: .trailing)
                                 .padding(.leading, 8)
-                            Text(line.isEmpty ? " " : line)
-                                .font(.system(size: 12, design: .monospaced))
+                            Text(styledLine)
+                                .font(.system(size: 12.5, design: .monospaced))
                                 .foregroundStyle(.primary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .fixedSize(horizontal: !wrapLines, vertical: true)
