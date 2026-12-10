@@ -436,10 +436,22 @@ final class AppStore: ObservableObject {
         try? await client.unsubscribe(agent: agent, sessionId: sid)
     }
 
-    func sendPrompt(_ prompt: String, model: String? = nil, queueIfBusy: Bool = true) async {
+    func sendPrompt(
+        _ prompt: String,
+        model: String? = nil,
+        queueIfBusy: Bool = true,
+        attachments: [PendingAttachment] = []
+    ) async {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, var session = activeSession else { return }
+        guard (!trimmed.isEmpty || !attachments.isEmpty), var session = activeSession else { return }
         conversationError = nil
+
+        let payloads = attachments.map { $0.toPayload() }
+        let displayText: String = {
+            guard !attachments.isEmpty else { return trimmed }
+            let badges = attachments.map { "📎 `\($0.filename)` (\($0.sizeLabel))" }.joined(separator: "  ")
+            return trimmed.isEmpty ? badges : "\(trimmed)\n\n\(badges)"
+        }()
 
         let chosenModel = model ?? selectedModelOverrides[modelKey(for: session)]
         let willLikelyQueue = queueIfBusy && session.status == .running
@@ -451,7 +463,7 @@ final class AppStore: ObservableObject {
                 TranscriptEntry(
                     id: optimisticId,
                     kind: .user,
-                    text: trimmed,
+                    text: displayText,
                     toolName: nil,
                     toolArgs: nil,
                     toolOutput: nil,
@@ -472,7 +484,8 @@ final class AppStore: ObservableObject {
                 prompt: trimmed,
                 cwd: session.cwd,
                 model: chosenModel,
-                queueIfBusy: queueIfBusy
+                queueIfBusy: queueIfBusy,
+                attachments: payloads
             )
             if res.queued {
                 entries.removeAll { $0.id == optimisticId }
@@ -480,9 +493,10 @@ final class AppStore: ObservableObject {
                     queuedPrompts.append(
                         QueuedPrompt(
                             id: qid,
-                            prompt: trimmed,
+                            prompt: displayText,
                             model: chosenModel,
-                            createdAtMs: nowMs
+                            createdAtMs: nowMs,
+                            attachments: payloads
                         )
                     )
                 }
@@ -491,12 +505,11 @@ final class AppStore: ObservableObject {
                 updateSessionInList(session)
                 Haptics.impact(.light)
             } else if willLikelyQueue {
-                // Server finished the prior turn right before our call and dispatched immediately.
                 entries.append(
                     TranscriptEntry(
                         id: optimisticId,
                         kind: .user,
-                        text: trimmed,
+                        text: displayText,
                         toolName: nil,
                         toolArgs: nil,
                         toolOutput: nil,
@@ -576,15 +589,29 @@ final class AppStore: ObservableObject {
         agent: AgentKind,
         cwd: String,
         prompt: String,
-        model: String? = nil
+        model: String? = nil,
+        attachments: [PendingAttachment] = []
     ) async throws -> AgentSession {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        let res = try await client.createSession(agent: agent, cwd: cwd, prompt: trimmed, model: model)
+        let payloads = attachments.map { $0.toPayload() }
+        let displayText: String = {
+            guard !attachments.isEmpty else { return trimmed }
+            let badges = attachments.map { "📎 `\($0.filename)` (\($0.sizeLabel))" }.joined(separator: "  ")
+            return trimmed.isEmpty ? badges : "\(trimmed)\n\n\(badges)"
+        }()
+        let res = try await client.createSession(
+            agent: agent,
+            cwd: cwd,
+            prompt: trimmed,
+            model: model,
+            attachments: payloads
+        )
+        let titleBase = trimmed.isEmpty ? (attachments.first?.filename ?? "File Task") : trimmed
         let placeholder = AgentSession(
             id: res.sessionId,
             agent: agent,
-            title: String(trimmed.prefix(64)),
-            preview: trimmed,
+            title: String(titleBase.prefix(64)),
+            preview: displayText,
             cwd: cwd,
             status: .running,
             model: model,
@@ -603,13 +630,13 @@ final class AppStore: ObservableObject {
             TranscriptEntry(
                 id: "local-optimistic-\(res.runId)",
                 kind: .user,
-                text: trimmed,
+                text: displayText,
                 toolName: nil,
                 toolArgs: nil,
                 toolOutput: nil,
                 status: "sent",
                 timestampMs: placeholder.updatedAtMs,
-                model: nil
+                model: model
             )
         ]
         streamingBuffer = ""

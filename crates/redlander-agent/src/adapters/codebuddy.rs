@@ -1166,6 +1166,7 @@ pub fn spawn_run(
     cwd: &str,
     prompt: &str,
     model: Option<&str>,
+    extra_dirs: &[PathBuf],
 ) -> Result<Child> {
     let bin = resolve_binary("codebuddy").context("codebuddy CLI not found in PATH")?;
     let mut cmd = tokio_command(&bin);
@@ -1204,6 +1205,14 @@ pub fn spawn_run(
 
     // Use `-y` so headless remote tool execution isn't blocked by interactive permission prompts.
     cmd.args(["-p", "--output-format", "stream-json", "--verbose", "-y"]);
+
+    // Grant read access to any staged Redlander upload directories.
+    if !extra_dirs.is_empty() {
+        cmd.arg("--add-dir");
+        for dir in extra_dirs {
+            cmd.arg(dir);
+        }
+    }
 
     // Resolve model: explicit override > session's existing custom model > configured default custom model.
     let chosen_model = model

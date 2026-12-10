@@ -19,7 +19,7 @@ use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
 
 pub const MAGIC: [u8; 4] = *b"RDL1";
 pub const HELLO_LEN: usize = 136;
-pub const MAX_PLAINTEXT_FRAME: usize = 4 * 1024 * 1024;
+pub const MAX_PLAINTEXT_FRAME: usize = 12 * 1024 * 1024;
 pub const POLY1305_TAG_LEN: usize = 16;
 pub const MAX_CIPHERTEXT_FRAME: usize = MAX_PLAINTEXT_FRAME + POLY1305_TAG_LEN;
 /// Optional plaintext prefix byte denoting RFC 1951 raw-DEFLATE compressed JSON.

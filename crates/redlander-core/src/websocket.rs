@@ -22,8 +22,8 @@ impl Drop for AliveGuard {
 
 pub fn ws_config() -> WebSocketConfig {
     WebSocketConfig::default()
-        .max_message_size(Some(5 * 1024 * 1024))
-        .max_frame_size(Some(5 * 1024 * 1024))
+        .max_message_size(Some(16 * 1024 * 1024))
+        .max_frame_size(Some(16 * 1024 * 1024))
 }
 
 /// Convert a WebSocketStream into a backpressured AsyncRead + AsyncWrite DuplexStream

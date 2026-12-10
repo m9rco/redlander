@@ -1,10 +1,45 @@
 import SwiftUI
 
 /// Full native SwiftUI Markdown renderer supporting headings, lists, checklists,
-/// blockquotes, tables, dividers, fenced code blocks with 1-tap copy, and inline styles.
+/// GitHub-style callout alerts, aligned + card-mode + full-screen expandable tables,
+/// dividers, fenced code blocks with 1-tap copy, and inline styles.
 struct RichMessageView: View {
     let text: String
     var isUserBubble: Bool = false
+
+    private enum AlertStyle {
+        case note, tip, important, warning, caution
+
+        var title: String {
+            switch self {
+            case .note: return "Note"
+            case .tip: return "Tip"
+            case .important: return "Important"
+            case .warning: return "Warning"
+            case .caution: return "Caution"
+            }
+        }
+
+        var icon: String {
+            switch self {
+            case .note: return "info.circle.fill"
+            case .tip: return "lightbulb.fill"
+            case .important: return "exclamationmark.bubble.fill"
+            case .warning: return "exclamationmark.triangle.fill"
+            case .caution: return "octagon.fill"
+            }
+        }
+
+        var color: Color {
+            switch self {
+            case .note: return .blue
+            case .tip: return .green
+            case .important: return .purple
+            case .warning: return .orange
+            case .caution: return .red
+            }
+        }
+    }
 
     private enum Block: Identifiable {
         case heading(id: Int, level: Int, text: String)
@@ -12,10 +47,10 @@ struct RichMessageView: View {
         case bulletItem(id: Int, indent: Int, text: String)
         case orderedItem(id: Int, indent: Int, number: String, text: String)
         case checklistItem(id: Int, checked: Bool, text: String)
-        case blockquote(id: Int, text: String)
+        case blockquote(id: Int, alert: AlertStyle?, text: String)
         case divider(id: Int)
         case code(id: Int, language: String?, code: String)
-        case table(id: Int, headers: [String], rows: [[String]])
+        case table(id: Int, headers: [String], rows: [[String]], alignments: [HorizontalAlignment])
 
         var id: Int {
             switch self {
@@ -24,10 +59,10 @@ struct RichMessageView: View {
                  let .bulletItem(id, _, _),
                  let .orderedItem(id, _, _, _),
                  let .checklistItem(id, _, _),
-                 let .blockquote(id, _),
+                 let .blockquote(id, _, _),
                  let .divider(id),
                  let .code(id, _, _),
-                 let .table(id, _, _):
+                 let .table(id, _, _, _):
                 return id
             }
         }
@@ -38,30 +73,36 @@ struct RichMessageView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 8) {
             ForEach(blocks) { block in
                 switch block {
                 case let .heading(_, level, content):
-                    inlineMarkdown(content)
-                        .font(headingFont(level))
-                        .foregroundStyle(isUserBubble ? .white : .primary)
-                        .padding(.top, level <= 2 ? 4 : 2)
+                    VStack(alignment: .leading, spacing: 4) {
+                        inlineMarkdown(content)
+                            .font(headingFont(level))
+                            .foregroundStyle(isUserBubble ? .white : .primary)
+                        if level == 1 {
+                            Divider()
+                                .overlay(isUserBubble ? Color.white.opacity(0.3) : Color.primary.opacity(0.08))
+                        }
+                    }
+                    .padding(.top, level <= 2 ? 5 : 2)
 
                 case let .paragraph(_, content):
                     inlineMarkdown(content)
                         .font(.callout)
                         .foregroundStyle(isUserBubble ? .white : .primary)
-                        .lineSpacing(2)
+                        .lineSpacing(3)
 
                 case let .bulletItem(_, indent, content):
                     HStack(alignment: .firstTextBaseline, spacing: 7) {
-                        Text("•")
+                        Text(indent > 0 ? "◦" : "•")
                             .font(.callout.weight(.bold))
                             .foregroundStyle(isUserBubble ? .white.opacity(0.85) : .accentColor)
                         inlineMarkdown(content)
                             .font(.callout)
                             .foregroundStyle(isUserBubble ? .white : .primary)
-                            .lineSpacing(2)
+                            .lineSpacing(2.5)
                     }
                     .padding(.leading, CGFloat(min(indent, 3)) * 12)
 
@@ -73,7 +114,7 @@ struct RichMessageView: View {
                         inlineMarkdown(content)
                             .font(.callout)
                             .foregroundStyle(isUserBubble ? .white : .primary)
-                            .lineSpacing(2)
+                            .lineSpacing(2.5)
                     }
                     .padding(.leading, CGFloat(min(indent, 3)) * 12)
 
@@ -92,33 +133,47 @@ struct RichMessageView: View {
                             .strikethrough(checked, color: .secondary)
                     }
 
-                case let .blockquote(_, content):
-                    HStack(alignment: .top, spacing: 8) {
+                case let .blockquote(_, alert, content):
+                    let accent = isUserBubble ? Color.white.opacity(0.75) : (alert?.color ?? Color.accentColor)
+                    HStack(alignment: .top, spacing: 9) {
                         RoundedRectangle(cornerRadius: 2)
-                            .fill(isUserBubble ? Color.white.opacity(0.65) : Color.accentColor.opacity(0.65))
+                            .fill(accent)
                             .frame(width: 3)
-                        inlineMarkdown(content)
-                            .font(.callout)
-                            .foregroundStyle(isUserBubble ? .white.opacity(0.92) : .secondary)
-                            .lineSpacing(2)
+                        VStack(alignment: .leading, spacing: 4) {
+                            if let alert {
+                                Label(alert.title, systemImage: alert.icon)
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(accent)
+                            }
+                            inlineMarkdown(content)
+                                .font(.callout)
+                                .foregroundStyle(isUserBubble ? .white.opacity(0.92) : .secondary)
+                                .lineSpacing(2.5)
+                        }
                     }
-                    .padding(.vertical, 4)
-                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .padding(.horizontal, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .background(
-                        (isUserBubble ? Color.white : Color.accentColor).opacity(0.08),
-                        in: RoundedRectangle(cornerRadius: 8)
+                        accent.opacity(isUserBubble ? 0.14 : 0.08),
+                        in: RoundedRectangle(cornerRadius: 9)
                     )
 
                 case .divider:
                     Divider()
                         .overlay(isUserBubble ? Color.white.opacity(0.35) : nil)
-                        .padding(.vertical, 2)
+                        .padding(.vertical, 3)
 
                 case let .code(_, language, code):
                     CodeBlockCard(language: language, code: code, isUserBubble: isUserBubble)
 
-                case let .table(_, headers, rows):
-                    MarkdownTableCard(headers: headers, rows: rows, isUserBubble: isUserBubble)
+                case let .table(_, headers, rows, alignments):
+                    MarkdownTableCard(
+                        headers: headers,
+                        rows: rows,
+                        alignments: alignments,
+                        isUserBubble: isUserBubble
+                    )
                 }
             }
         }
@@ -137,10 +192,20 @@ struct RichMessageView: View {
     }
 
     private func inlineMarkdown(_ raw: String) -> Text {
+        Self.renderInlineMarkdown(raw)
+    }
+
+    static func renderInlineMarkdown(_ raw: String) -> Text {
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace
         )
-        if let attr = try? AttributedString(markdown: raw, options: options) {
+        if var attr = try? AttributedString(markdown: raw, options: options) {
+            for run in attr.runs {
+                if run.inlinePresentationIntent?.contains(.code) == true {
+                    attr[run.range].font = .system(.footnote, design: .monospaced)
+                    attr[run.range].backgroundColor = Color.primary.opacity(0.08)
+                }
+            }
             return Text(attr)
         }
         return Text(raw)
@@ -207,7 +272,7 @@ struct RichMessageView: View {
                 continue
             }
 
-            // 4. ATX Heading (# .. ####)
+            // 4. ATX Heading (# .. ######)
             if let (level, headingText) = parseHeading(trimmed) {
                 flushParagraph()
                 blocks.append(.heading(id: allocId(), level: level, text: headingText))
@@ -222,6 +287,7 @@ struct RichMessageView: View {
             {
                 flushParagraph()
                 let headers = splitTableRow(trimmed)
+                let alignments = parseTableAlignments(lines[i + 1].trimmingCharacters(in: .whitespaces))
                 i += 2
                 var rows: [[String]] = []
                 while i < lines.count {
@@ -232,11 +298,11 @@ struct RichMessageView: View {
                     rows.append(splitTableRow(rowTrimmed))
                     i += 1
                 }
-                blocks.append(.table(id: allocId(), headers: headers, rows: rows))
+                blocks.append(.table(id: allocId(), headers: headers, rows: rows, alignments: alignments))
                 continue
             }
 
-            // 6. Blockquote (> ...)
+            // 6. Blockquote (> ...) including GitHub Alerts (> [!NOTE], > [!WARNING], etc.)
             if trimmed.hasPrefix(">") {
                 flushParagraph()
                 var quoteLines: [String] = []
@@ -247,7 +313,27 @@ struct RichMessageView: View {
                     quoteLines.append(body)
                     i += 1
                 }
-                blocks.append(.blockquote(id: allocId(), text: quoteLines.joined(separator: "\n")))
+                var alert: AlertStyle? = nil
+                if let first = quoteLines.first {
+                    if first.uppercased().hasPrefix("[!NOTE]") {
+                        alert = .note
+                        quoteLines[0] = String(first.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+                    } else if first.uppercased().hasPrefix("[!TIP]") {
+                        alert = .tip
+                        quoteLines[0] = String(first.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+                    } else if first.uppercased().hasPrefix("[!IMPORTANT]") {
+                        alert = .important
+                        quoteLines[0] = String(first.dropFirst(12)).trimmingCharacters(in: .whitespaces)
+                    } else if first.uppercased().hasPrefix("[!WARNING]") {
+                        alert = .warning
+                        quoteLines[0] = String(first.dropFirst(10)).trimmingCharacters(in: .whitespaces)
+                    } else if first.uppercased().hasPrefix("[!CAUTION]") {
+                        alert = .caution
+                        quoteLines[0] = String(first.dropFirst(10)).trimmingCharacters(in: .whitespaces)
+                    }
+                }
+                let cleanBody = quoteLines.filter { !$0.isEmpty }.joined(separator: "\n")
+                blocks.append(.blockquote(id: allocId(), alert: alert, text: cleanBody))
                 continue
             }
 
@@ -340,69 +426,311 @@ struct RichMessageView: View {
 
     private static func isTableSeparator(_ s: String) -> Bool {
         guard s.contains("|"), s.contains("-") else { return false }
-        let allowed = CharacterSet(charactersIn: "|:- ")
+        let allowed = CharacterSet(charactersIn: "|:- \t")
         return s.unicodeScalars.allSatisfy { allowed.contains($0) }
     }
 
+    private static func parseTableAlignments(_ line: String) -> [HorizontalAlignment] {
+        splitTableRow(line).map { cell in
+            let c = cell.trimmingCharacters(in: .whitespaces)
+            let left = c.hasPrefix(":")
+            let right = c.hasSuffix(":")
+            if left && right { return .center }
+            if right { return .trailing }
+            return .leading
+        }
+    }
+
+    /// Splits a Markdown table row while properly respecting escaped pipes `\|`.
     private static func splitTableRow(_ line: String) -> [String] {
-        var s = line
+        var s = line.trimmingCharacters(in: .whitespaces)
         if s.hasPrefix("|") { s.removeFirst() }
-        if s.hasSuffix("|") { s.removeLast() }
-        return s.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+        if s.hasSuffix("|"), !s.hasSuffix("\\|") { s.removeLast() }
+
+        var cells: [String] = []
+        var cur = ""
+        var escaped = false
+        for ch in s {
+            if escaped {
+                cur.append(ch)
+                escaped = false
+            } else if ch == "\\" {
+                escaped = true
+            } else if ch == "|" {
+                cells.append(cur.trimmingCharacters(in: .whitespaces))
+                cur = ""
+            } else {
+                cur.append(ch)
+            }
+        }
+        if escaped { cur.append("\\") }
+        cells.append(cur.trimmingCharacters(in: .whitespaces))
+        return cells
     }
 }
+
+// MARK: - Responsive Markdown Table (Aligned Grid + Mobile Card View + Full-Screen Sheet)
 
 private struct MarkdownTableCard: View {
     let headers: [String]
     let rows: [[String]]
+    let alignments: [HorizontalAlignment]
     let isUserBubble: Bool
 
-    private func inline(_ raw: String) -> Text {
-        let opts = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        if let attr = try? AttributedString(markdown: raw, options: opts) {
-            return Text(attr)
+    @State private var useCardMode: Bool
+    @State private var showFullScreen = false
+    @State private var copied = false
+
+    init(headers: [String], rows: [[String]], alignments: [HorizontalAlignment], isUserBubble: Bool) {
+        self.headers = headers
+        self.rows = rows
+        self.alignments = alignments
+        self.isUserBubble = isUserBubble
+        // Wide tables (>3 columns) stay crystal clear in grid with horizontal scroll,
+        // and users can toggle stacked Card Mode or Full-Screen Sheet with 1 tap!
+        _useCardMode = State(initialValue: false)
+    }
+
+    private var colCount: Int {
+        max(headers.count, rows.map(\.count).max() ?? 0)
+    }
+
+    /// Computes consistent per-column widths across header + all rows so every column aligns
+    /// vertically and CJK/long text wraps cleanly without ever being cut off.
+    private var columnWidths: [CGFloat] {
+        let count = colCount
+        guard count > 0 else { return [] }
+        return (0..<count).map { cIdx in
+            var maxVisualLen: CGFloat = 0
+            if cIdx < headers.count {
+                maxVisualLen = max(maxVisualLen, Self.visualWidthScore(headers[cIdx]))
+            }
+            for row in rows where cIdx < row.count {
+                maxVisualLen = max(maxVisualLen, Self.visualWidthScore(row[cIdx]))
+            }
+            let estimated = maxVisualLen * 7.4 + 22
+            return min(230, max(92, estimated))
         }
-        return Text(raw)
+    }
+
+    /// Estimates visible character width (counting CJK wide glyphs as 1.9x and stripping markdown markers).
+    private static func visualWidthScore(_ raw: String) -> CGFloat {
+        let stripped = raw
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "`", with: "")
+        var score: CGFloat = 0
+        for scalar in stripped.unicodeScalars {
+            if scalar.value >= 0x2E80 {
+                score += 1.9
+            } else {
+                score += 1.0
+            }
+        }
+        return score
+    }
+
+    private func alignment(at index: Int) -> Alignment {
+        guard index < alignments.count else { return .topLeading }
+        switch alignments[index] {
+        case .center: return .top
+        case .trailing: return .topTrailing
+        default: return .topLeading
+        }
+    }
+
+    private var markdownSource: String {
+        var lines: [String] = []
+        lines.append("| " + headers.joined(separator: " | ") + " |")
+        lines.append("| " + headers.map { _ in "---" }.joined(separator: " | ") + " |")
+        for row in rows {
+            lines.append("| " + row.joined(separator: " | ") + " |")
+        }
+        return lines.joined(separator: "\n")
     }
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 0) {
-                    ForEach(Array(headers.enumerated()), id: \.offset) { _, h in
-                        inline(h)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .frame(minWidth: 96, maxWidth: 220, alignment: .leading)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
+        VStack(alignment: .leading, spacing: 0) {
+            // Compact Table Toolbar: Grid/Cards toggle + Fullscreen + Copy
+            HStack(spacing: 8) {
+                Label("\(colCount) × \(rows.count)", systemImage: "tablecells")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                Button {
+                    Haptics.selection()
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        useCardMode.toggle()
+                    }
+                } label: {
+                    Label(useCardMode ? "Table" : "Cards", systemImage: useCardMode ? "tablecells" : "rectangle.grid.1x2")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    Haptics.impact(.light)
+                    showFullScreen = true
+                } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(4)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Expand Table Full Screen")
+
+                Button {
+                    UIPasteboard.general.string = markdownSource
+                    Haptics.notify(.success)
+                    withAnimation { copied = true }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                        withAnimation { copied = false }
+                    }
+                } label: {
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(copied ? .green : .secondary)
+                        .padding(4)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Copy Table")
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color(.tertiarySystemFill))
+
+            Divider()
+
+            if useCardMode {
+                stackedCardsBody
+            } else {
+                alignedGridBody(widths: columnWidths, font: .caption)
+            }
+        }
+        .background(Color(.systemBackground).opacity(isUserBubble ? 0.96 : 1.0))
+        .clipShape(RoundedRectangle(cornerRadius: 11))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11)
+                .stroke(Color.primary.opacity(0.11), lineWidth: 1)
+        )
+        .sheet(isPresented: $showFullScreen) {
+            NavigationStack {
+                ScrollView([.horizontal, .vertical], showsIndicators: true) {
+                    alignedGridBody(
+                        widths: columnWidths.map { max($0 * 1.15, 110) },
+                        font: .footnote
+                    )
+                    .padding(14)
+                }
+                .background(Color(.systemGroupedBackground))
+                .navigationTitle("Table (\(colCount) cols × \(rows.count) rows)")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            UIPasteboard.general.string = markdownSource
+                            Haptics.notify(.success)
+                        } label: {
+                            Label("Copy", systemImage: "doc.on.doc")
+                        }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { showFullScreen = false }
                     }
                 }
-                .background(Color(.tertiarySystemFill))
+            }
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+        }
+    }
+
+    private func alignedGridBody(widths: [CGFloat], font: Font) -> some View {
+        ScrollView(.horizontal, showsIndicators: true) {
+            VStack(alignment: .leading, spacing: 0) {
+                // Header row
+                HStack(alignment: .top, spacing: 0) {
+                    ForEach(0..<colCount, id: \.self) { cIdx in
+                        let h = cIdx < headers.count ? headers[cIdx] : ""
+                        RichMessageView.renderInlineMarkdown(h)
+                            .font(font.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(width: widths[cIdx], alignment: alignment(at: cIdx))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                        if cIdx < colCount - 1 {
+                            Divider()
+                        }
+                    }
+                }
+                .background(Color(.secondarySystemBackground))
 
                 ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
                     Divider()
-                    HStack(spacing: 0) {
-                        ForEach(0..<max(headers.count, row.count), id: \.self) { cIdx in
+                    HStack(alignment: .top, spacing: 0) {
+                        ForEach(0..<colCount, id: \.self) { cIdx in
                             let cell = cIdx < row.count ? row[cIdx] : ""
-                            inline(cell)
-                                .font(.caption)
+                            RichMessageView.renderInlineMarkdown(cell)
+                                .font(font)
                                 .foregroundStyle(.primary)
-                                .frame(minWidth: 96, maxWidth: 220, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(width: widths[cIdx], alignment: alignment(at: cIdx))
                                 .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
+                                .padding(.vertical, 7)
+                            if cIdx < colCount - 1 {
+                                Divider()
+                            }
                         }
                     }
-                    .background(rIdx.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.03))
+                    .background(rIdx.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.025))
                 }
             }
+            .background(Color(.systemBackground))
         }
-        .background(Color(.systemBackground).opacity(isUserBubble ? 0.94 : 1.0))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.primary.opacity(0.10), lineWidth: 1)
-        )
+    }
+
+    /// Mobile-friendly key/value card layout where 100% of every cell fits without horizontal scroll.
+    private var stackedCardsBody: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(0..<colCount, id: \.self) { cIdx in
+                        let header = cIdx < headers.count ? headers[cIdx] : "Column \(cIdx + 1)"
+                        let value = cIdx < row.count ? row[cIdx] : ""
+                        if cIdx == 0 {
+                            RichMessageView.renderInlineMarkdown(value.isEmpty ? "—" : value)
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            HStack(alignment: .top, spacing: 8) {
+                                Text(header)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(minWidth: 68, alignment: .leading)
+                                RichMessageView.renderInlineMarkdown(value.isEmpty ? "—" : value)
+                                    .font(.caption)
+                                    .foregroundStyle(.primary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    rIdx.isMultiple(of: 2)
+                        ? Color(.secondarySystemBackground).opacity(0.65)
+                        : Color(.tertiarySystemBackground),
+                    in: RoundedRectangle(cornerRadius: 8)
+                )
+            }
+        }
+        .padding(8)
     }
 }
 
@@ -443,7 +771,7 @@ private struct CodeBlockCard: View {
             .padding(.vertical, 6)
             .background(Color(.tertiarySystemFill))
 
-            ScrollView(.horizontal, showsIndicators: false) {
+            ScrollView(.horizontal, showsIndicators: true) {
                 Text(code)
                     .font(.caption.monospaced())
                     .foregroundStyle(.primary)
@@ -465,7 +793,7 @@ struct DiffHighlightView: View {
     let diff: String
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        ScrollView(.horizontal, showsIndicators: true) {
             VStack(alignment: .leading, spacing: 1) {
                 ForEach(Array(diff.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
                     Text(line.isEmpty ? " " : line)

@@ -1,4 +1,6 @@
+import PhotosUI
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct NewSessionSheet: View {
     @EnvironmentObject private var store: AppStore
@@ -13,6 +15,10 @@ struct NewSessionSheet: View {
     @State private var selectedModel: String = ""
     @State private var customModel: String = ""
     @State private var prompt: String = ""
+    @State private var pendingAttachments: [PendingAttachment] = []
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
+    @State private var showPhotoPicker = false
+    @State private var showFileImporter = false
     @State private var isCreating = false
     @State private var errorMessage: String?
 
@@ -54,13 +60,14 @@ struct NewSessionSheet: View {
                                 VStack(spacing: 6) {
                                     ZStack(alignment: .topTrailing) {
                                         Image(systemName: kind.iconName)
-                                            .font(.title3)
+                                            .font(.system(size: 17, weight: .semibold))
                                             .foregroundStyle(isSelected ? .white : kind.tint)
-                                            .frame(width: 36, height: 36)
+                                            .frame(width: 38, height: 38)
                                             .background(
                                                 isSelected ? kind.tint : kind.tint.opacity(0.14),
                                                 in: RoundedRectangle(cornerRadius: 10)
                                             )
+                                            .fixedSize()
                                         Circle()
                                             .fill(ready ? Color.green : Color.orange)
                                             .frame(width: 8, height: 8)
@@ -184,6 +191,59 @@ struct NewSessionSheet: View {
                     }
                 }
 
+                Section("Attachments (Optional)") {
+                    HStack(spacing: 10) {
+                        Button {
+                            Haptics.selection()
+                            showPhotoPicker = true
+                        } label: {
+                            Label("Photos", systemImage: "photo.on.rectangle.angled")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color(.tertiarySystemFill), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            Haptics.selection()
+                            showFileImporter = true
+                        } label: {
+                            Label("Files", systemImage: "doc.badge.plus")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color(.tertiarySystemFill), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        if UIPasteboard.general.hasImages {
+                            Button {
+                                if let img = UIPasteboard.general.image,
+                                   let att = AttachmentLoader.fromUIImage(img, filename: "clipboard-\(Int(Date().timeIntervalSince1970)).jpg")
+                                {
+                                    pendingAttachments.append(att)
+                                    Haptics.notify(.success)
+                                }
+                            } label: {
+                                Label("Paste", systemImage: "doc.on.clipboard")
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(Color(.tertiarySystemFill), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    if !pendingAttachments.isEmpty {
+                        AttachmentPreviewStrip(attachments: pendingAttachments) { target in
+                            pendingAttachments.removeAll { $0.id == target.id }
+                        }
+                        .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                    }
+                }
+
                 if let errorMessage {
                     Section {
                         Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
@@ -211,9 +271,44 @@ struct NewSessionSheet: View {
                     }
                     .disabled(
                         isCreating
-                            || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || (prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pendingAttachments.isEmpty)
                             || (selectedRuntime?.controllable == false)
                     )
+                }
+            }
+            .photosPicker(
+                isPresented: $showPhotoPicker,
+                selection: $selectedPhotoItems,
+                maxSelectionCount: 5,
+                matching: .images
+            )
+            .onChange(of: selectedPhotoItems) { _, items in
+                guard !items.isEmpty else { return }
+                Task {
+                    for (idx, item) in items.enumerated() {
+                        if let att = await AttachmentLoader.fromPhotosItem(item, index: idx) {
+                            pendingAttachments.append(att)
+                        }
+                    }
+                    selectedPhotoItems = []
+                }
+            }
+            .fileImporter(
+                isPresented: $showFileImporter,
+                allowedContentTypes: [.item],
+                allowsMultipleSelection: true
+            ) { result in
+                switch result {
+                case let .success(urls):
+                    for url in urls.prefix(5) {
+                        do {
+                            pendingAttachments.append(try AttachmentLoader.fromFileURL(url))
+                        } catch {
+                            errorMessage = error.localizedDescription
+                        }
+                    }
+                case let .failure(err):
+                    errorMessage = err.localizedDescription
                 }
             }
             .onAppear {
@@ -250,7 +345,8 @@ struct NewSessionSheet: View {
                 agent: selectedAgent,
                 cwd: cwd.trimmingCharacters(in: .whitespacesAndNewlines),
                 prompt: prompt,
-                model: resolvedModel
+                model: resolvedModel,
+                attachments: pendingAttachments
             )
             Haptics.notify(.success)
             isCreating = false

@@ -25,7 +25,7 @@ enum RedlanderCryptoError: LocalizedError {
         case .lowOrderSharedSecret: return "Rejected degenerate X25519 shared secret."
         case .decryptionFailed: return "Encrypted frame failed Poly1305 authentication."
         case .sequenceOverflow: return "Session sequence counter exhausted; reconnect required."
-        case .frameTooLarge: return "Frame exceeds 4 MiB safety limit."
+        case .frameTooLarge: return "Frame exceeds 12 MiB safety limit."
         }
     }
 }
@@ -34,7 +34,7 @@ enum RedlanderCryptoError: LocalizedError {
 enum RedlanderCrypto {
     static let magic = Data("RDL1".utf8)
     static let helloLength = 136
-    static let maxPlaintextFrame = 4 * 1024 * 1024
+    static let maxPlaintextFrame = 12 * 1024 * 1024
     static let poly1305TagLength = 16
     static let maxCiphertextFrame = maxPlaintextFrame + poly1305TagLength
 

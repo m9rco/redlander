@@ -337,7 +337,17 @@ pub fn detect() -> AgentRuntimeInfo {
         .map(|h| h.join("state_5.sqlite").exists() || h.join("session_index.jsonl").exists())
         .unwrap_or(false);
     let (default_model, available_models) = load_models();
-    let quota = load_quota();
+    let quota = load_quota().or_else(|| {
+        if bin.is_none() && has_state {
+            Some(AgentQuotaInfo {
+                plan_label: Some("Codex · Local".into()),
+                note: Some("Read-only history (CLI not in PATH)".into()),
+                ..AgentQuotaInfo::default()
+            })
+        } else {
+            None
+        }
+    });
 
     AgentRuntimeInfo {
         agent: AgentKind::Codex,
@@ -793,6 +803,7 @@ pub fn spawn_run(
     cwd: &str,
     prompt: &str,
     model: Option<&str>,
+    image_paths: &[PathBuf],
 ) -> Result<Child> {
     let bin = resolve_binary("codex").context("codex CLI not found in PATH")?;
     let mut cmd = tokio_command(&bin);
@@ -808,6 +819,9 @@ pub fn spawn_run(
         {
             cmd.args(["-m", m]);
         }
+        for img in image_paths {
+            cmd.arg("-i").arg(img);
+        }
         cmd.arg(id);
         cmd.arg(prompt);
     } else {
@@ -819,6 +833,9 @@ pub fn spawn_run(
             && !m.trim().is_empty()
         {
             cmd.args(["-m", m]);
+        }
+        for img in image_paths {
+            cmd.arg("-i").arg(img);
         }
         cmd.arg(prompt);
     }

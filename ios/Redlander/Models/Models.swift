@@ -391,15 +391,75 @@ struct ContextUsageInfo: Codable, Hashable {
     }
 }
 
+struct AttachmentPayload: Codable, Hashable {
+    let filename: String
+    let mimeType: String?
+    let dataBase64: String
+
+    enum CodingKeys: String, CodingKey {
+        case filename
+        case mimeType = "mime_type"
+        case dataBase64 = "data_base64"
+    }
+
+    var dictionary: [String: Any] {
+        var dict: [String: Any] = [
+            "filename": filename,
+            "data_base64": dataBase64,
+        ]
+        if let mimeType { dict["mime_type"] = mimeType }
+        return dict
+    }
+}
+
+struct PendingAttachment: Identifiable {
+    let id = UUID()
+    let filename: String
+    let mimeType: String
+    let data: Data
+    let thumbnail: UIImage?
+
+    var isImage: Bool {
+        mimeType.lowercased().hasPrefix("image/")
+    }
+
+    var sizeLabel: String {
+        ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file)
+    }
+
+    func toPayload() -> AttachmentPayload {
+        AttachmentPayload(
+            filename: filename,
+            mimeType: mimeType,
+            dataBase64: data.base64EncodedString()
+        )
+    }
+}
+
 struct QueuedPrompt: Codable, Identifiable, Hashable {
     let id: String
     let prompt: String
     let model: String?
     let createdAtMs: Int64
+    let attachments: [AttachmentPayload]?
 
     enum CodingKeys: String, CodingKey {
-        case id, prompt, model
+        case id, prompt, model, attachments
         case createdAtMs = "created_at_ms"
+    }
+
+    init(
+        id: String,
+        prompt: String,
+        model: String?,
+        createdAtMs: Int64,
+        attachments: [AttachmentPayload]? = nil
+    ) {
+        self.id = id
+        self.prompt = prompt
+        self.model = model
+        self.createdAtMs = createdAtMs
+        self.attachments = attachments
     }
 }
 

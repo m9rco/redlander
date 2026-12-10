@@ -94,12 +94,22 @@ pub struct ContextUsageInfo {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AttachmentPayload {
+    pub filename: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    pub data_base64: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct QueuedPrompt {
     pub id: String,
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     pub created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentPayload>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -291,6 +301,8 @@ pub struct SessionCreateParams {
     pub prompt: String,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentPayload>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -304,6 +316,8 @@ pub struct SessionSendParams {
     pub model: Option<String>,
     #[serde(default)]
     pub queue_if_busy: bool,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentPayload>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -1,4 +1,6 @@
+import PhotosUI
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ConversationView: View {
     @EnvironmentObject private var store: AppStore
@@ -6,6 +8,11 @@ struct ConversationView: View {
     var skipInitialFetch: Bool = false
 
     @State private var draft: String = ""
+    @State private var pendingAttachments: [PendingAttachment] = []
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
+    @State private var showPhotoPicker = false
+    @State private var showFileImporter = false
+    @State private var attachmentError: String? = nil
     @State private var showJumpToBottom = false
     @State private var showAllToolDetails = false
     @State private var didInitialScroll = false
@@ -183,6 +190,50 @@ struct ConversationView: View {
             ) { created in
                 pushedNewSession = created
             }
+        }
+        .photosPicker(
+            isPresented: $showPhotoPicker,
+            selection: $selectedPhotoItems,
+            maxSelectionCount: 5,
+            matching: .images
+        )
+        .onChange(of: selectedPhotoItems) { _, items in
+            guard !items.isEmpty else { return }
+            Task {
+                for (idx, item) in items.enumerated() {
+                    if let att = await AttachmentLoader.fromPhotosItem(item, index: idx) {
+                        pendingAttachments.append(att)
+                    }
+                }
+                selectedPhotoItems = []
+            }
+        }
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case let .success(urls):
+                for url in urls.prefix(5) {
+                    do {
+                        let att = try AttachmentLoader.fromFileURL(url)
+                        pendingAttachments.append(att)
+                    } catch {
+                        attachmentError = error.localizedDescription
+                    }
+                }
+            case let .failure(err):
+                attachmentError = err.localizedDescription
+            }
+        }
+        .alert("Attachment Error", isPresented: Binding(
+            get: { attachmentError != nil },
+            set: { if !$0 { attachmentError = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(attachmentError ?? "")
         }
         .task {
             didInitialScroll = false
@@ -422,9 +473,18 @@ struct ConversationView: View {
 
     private var agentComposerDock: some View {
         let trimmedDraft = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasPayload = !trimmedDraft.isEmpty || !pendingAttachments.isEmpty
         let isRunning = session.status == .running
 
         return VStack(spacing: 8) {
+            // Pending file/image attachment strip
+            if !pendingAttachments.isEmpty {
+                AttachmentPreviewStrip(attachments: pendingAttachments) { target in
+                    pendingAttachments.removeAll { $0.id == target.id }
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
             // Agent Control HUD Bar
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 7) {
@@ -554,8 +614,59 @@ struct ConversationView: View {
                 .padding(.horizontal, 12)
             }
 
-            // Input Field + Send / Queue / Stop Controls
+            // Input Field + Attachment Picker + Send / Queue / Stop Controls
             HStack(alignment: .bottom, spacing: 8) {
+                // Attach photo / file / clipboard image
+                Menu {
+                    Button {
+                        Haptics.selection()
+                        showPhotoPicker = true
+                    } label: {
+                        Label("Photo Library", systemImage: "photo.on.rectangle.angled")
+                    }
+                    Button {
+                        Haptics.selection()
+                        showFileImporter = true
+                    } label: {
+                        Label("Choose Files…", systemImage: "doc.badge.plus")
+                    }
+                    if UIPasteboard.general.hasImages {
+                        Button {
+                            if let img = UIPasteboard.general.image {
+                                let ts = Int(Date().timeIntervalSince1970)
+                                if let att = AttachmentLoader.fromUIImage(img, filename: "clipboard-\(ts).jpg") {
+                                    pendingAttachments.append(att)
+                                    Haptics.notify(.success)
+                                }
+                            }
+                        } label: {
+                            Label("Paste Clipboard Image", systemImage: "doc.on.clipboard")
+                        }
+                    }
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "paperclip")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(pendingAttachments.isEmpty ? Color.secondary : session.agent.tint)
+                            .frame(width: 36, height: 36)
+                            .background(Color(.secondarySystemBackground), in: Circle())
+                            .overlay(
+                                Circle()
+                                    .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                            )
+                        if !pendingAttachments.isEmpty {
+                            Text("\(pendingAttachments.count)")
+                                .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 4)
+                                .frame(minWidth: 16, minHeight: 16)
+                                .background(session.agent.tint, in: Capsule())
+                                .offset(x: 4, y: -4)
+                        }
+                    }
+                }
+                .accessibilityLabel("Attach Files or Photos")
+
                 TextField(
                     isRunning ? "Queue next instruction for \(session.agent.shortBadge)…" : "Message \(session.agent.displayName)…",
                     text: $draft,
@@ -568,7 +679,7 @@ struct ConversationView: View {
                 .overlay(
                     RoundedRectangle(cornerRadius: 20)
                         .stroke(
-                            isRunning && !trimmedDraft.isEmpty
+                            isRunning && hasPayload
                                 ? Color.blue.opacity(0.45)
                                 : Color.primary.opacity(0.08),
                             lineWidth: 1
@@ -590,14 +701,16 @@ struct ConversationView: View {
                     }
                     .accessibilityLabel("Stop Run")
 
-                    // When user types while running, offer 1-tap Enqueue!
-                    if !trimmedDraft.isEmpty {
+                    // When user types or attaches files while running, offer 1-tap Enqueue!
+                    if hasPayload {
                         Button {
                             Haptics.impact(.medium)
                             let text = draft
+                            let files = pendingAttachments
                             draft = ""
+                            pendingAttachments = []
                             composerFocused = false
-                            Task { await store.sendPrompt(text, queueIfBusy: true) }
+                            Task { await store.sendPrompt(text, queueIfBusy: true, attachments: files) }
                         } label: {
                             Image(systemName: "text.badge.plus")
                                 .font(.subheadline.weight(.bold))
@@ -612,23 +725,25 @@ struct ConversationView: View {
                     Button {
                         Haptics.impact(.medium)
                         let text = draft
+                        let files = pendingAttachments
                         draft = ""
+                        pendingAttachments = []
                         composerFocused = false
-                        Task { await store.sendPrompt(text, queueIfBusy: true) }
+                        Task { await store.sendPrompt(text, queueIfBusy: true, attachments: files) }
                     } label: {
                         Image(systemName: "arrow.up")
                             .font(.body.weight(.bold))
                             .foregroundStyle(.white)
                             .frame(width: 38, height: 38)
                             .background(
-                                trimmedDraft.isEmpty ? Color.gray.opacity(0.35) : session.agent.tint,
+                                hasPayload ? session.agent.tint : Color.gray.opacity(0.35),
                                 in: Circle()
                             )
                     }
-                    .disabled(trimmedDraft.isEmpty)
+                    .disabled(!hasPayload)
                 }
             }
-            .animation(.spring(duration: 0.2), value: trimmedDraft.isEmpty)
+            .animation(.spring(duration: 0.2), value: hasPayload)
             .padding(.horizontal, 12)
         }
         .padding(.vertical, 8)
@@ -854,60 +969,62 @@ private struct EntryBubbleView: View {
             }
 
         case .assistant:
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: agent.iconName)
-                    .font(.caption)
-                    .foregroundStyle(agent.tint)
-                    .frame(width: 24, height: 24)
-                    .background(agent.tint.opacity(0.14), in: Circle())
-                    .padding(.top, 2)
+            // Full-width assistant layout (avatar header on top) so Markdown tables & code get maximum horizontal width!
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: agent.iconName)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(agent.tint)
+                        .frame(width: 20, height: 20)
+                        .background(agent.tint.opacity(0.14), in: Circle())
+                    Text(agent.displayName)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    if let model = entry.model, !model.isEmpty {
+                        Text(model)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    if let formattedTime {
+                        Text(formattedTime)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    Button {
+                        UIPasteboard.general.string = entry.text
+                        Haptics.notify(.success)
+                        withAnimation { copied = true }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                            withAnimation { copied = false }
+                        }
+                    } label: {
+                        Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+                            .font(.caption2)
+                            .foregroundStyle(copied ? .green : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 4)
 
-                VStack(alignment: .leading, spacing: 6) {
-                    RichMessageView(text: entry.text)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 11)
-                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 18)
-                                .stroke(Color.primary.opacity(0.05), lineWidth: 1)
-                        )
-                        .contextMenu {
-                            Button {
-                                UIPasteboard.general.string = entry.text
-                                Haptics.notify(.success)
-                            } label: {
-                                Label("Copy Response", systemImage: "doc.on.doc")
-                            }
-                        }
-
-                    HStack(spacing: 8) {
-                        if let model = entry.model, !model.isEmpty {
-                            Text(model)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.tertiary)
-                        }
-                        if let formattedTime {
-                            Text(formattedTime)
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                        }
+                RichMessageView(text: entry.text)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 11)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16)
+                            .stroke(Color.primary.opacity(0.05), lineWidth: 1)
+                    )
+                    .contextMenu {
                         Button {
                             UIPasteboard.general.string = entry.text
                             Haptics.notify(.success)
-                            withAnimation { copied = true }
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                                withAnimation { copied = false }
-                            }
                         } label: {
-                            Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
-                                .font(.caption2)
-                                .foregroundStyle(copied ? .green : .secondary)
+                            Label("Copy Response", systemImage: "doc.on.doc")
                         }
-                        .buttonStyle(.plain)
                     }
-                    .padding(.leading, 4)
-                }
-                Spacer(minLength: 10)
             }
 
         case .thinking:

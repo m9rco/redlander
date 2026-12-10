@@ -37,7 +37,7 @@ final class WebSocketByteStream: NSObject, URLSessionDelegate, URLSessionWebSock
         config.allowsConstrainedNetworkAccess = true
         self.session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         self.task = session.webSocketTask(with: url)
-        self.task.maximumMessageSize = 5 * 1024 * 1024
+        self.task.maximumMessageSize = 16 * 1024 * 1024
         self.task.resume()
         startKeepalive()
     }

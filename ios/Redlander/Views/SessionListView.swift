@@ -380,18 +380,20 @@ private struct AgentCockpitCard: View {
     let onNewSession: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Image(systemName: info.agent.iconName)
-                    .font(.subheadline.weight(.semibold))
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(info.agent.tint)
-                    .frame(width: 30, height: 30)
+                    .frame(width: 32, height: 32)
                     .background(info.agent.tint.opacity(0.15), in: RoundedRectangle(cornerRadius: 9))
+                    .fixedSize()
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(info.displayName)
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(.primary)
+                        .lineLimit(1)
                     HStack(spacing: 4) {
                         Circle()
                             .fill(info.controllable ? .green : (info.installed ? .orange : .gray))
@@ -399,6 +401,7 @@ private struct AgentCockpitCard: View {
                         Text(info.controllable ? "Ready · \(sessionCount)" : (info.installed ? "Read-only" : "Offline"))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                 }
 
@@ -422,7 +425,7 @@ private struct AgentCockpitCard: View {
                 Image(systemName: "cpu")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
-                Text(info.defaultModel ?? "Default model")
+                Text(info.defaultModel ?? (info.controllable ? "Default model" : "History only"))
                     .font(.caption2.monospaced())
                     .foregroundStyle(.primary)
                     .lineLimit(1)
@@ -434,7 +437,9 @@ private struct AgentCockpitCard: View {
                 }
             }
 
-            // Quota / Credits strip
+            Spacer(minLength: 0)
+
+            // Quota / Credits strip (always rendered with consistent height so Windows Read-only cards never shrink!)
             if let quota = info.quota {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 4) {
@@ -459,10 +464,20 @@ private struct AgentCockpitCard: View {
                         .frame(height: 4)
                     }
                 }
+            } else {
+                HStack(spacing: 4) {
+                    Image(systemName: info.installed ? "eye.fill" : "minus.circle")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    Text(info.installed ? "Read-only · CLI offline" : "Not installed")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
         }
         .padding(11)
-        .frame(width: 196, alignment: .leading)
+        .frame(width: 196, height: 112, alignment: .topLeading)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 15))
         .overlay(
             RoundedRectangle(cornerRadius: 15)

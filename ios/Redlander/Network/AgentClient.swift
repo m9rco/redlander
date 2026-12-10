@@ -446,7 +446,8 @@ actor AgentClient {
         agent: AgentKind,
         cwd: String,
         prompt: String,
-        model: String? = nil
+        model: String? = nil,
+        attachments: [AttachmentPayload] = []
     ) async throws -> SessionRunResult {
         var params: [String: Any] = [
             "agent": agent.rawValue,
@@ -455,6 +456,9 @@ actor AgentClient {
         ]
         if let model, !model.isEmpty {
             params["model"] = model
+        }
+        if !attachments.isEmpty {
+            params["attachments"] = attachments.map(\.dictionary)
         }
         let data = try await callRaw(method: "session.create", params: params)
         return try JSONDecoder().decode(SessionRunResult.self, from: data)
@@ -466,7 +470,8 @@ actor AgentClient {
         prompt: String,
         cwd: String? = nil,
         model: String? = nil,
-        queueIfBusy: Bool = false
+        queueIfBusy: Bool = false,
+        attachments: [AttachmentPayload] = []
     ) async throws -> SessionRunResult {
         var params: [String: Any] = [
             "agent": agent.rawValue,
@@ -476,6 +481,9 @@ actor AgentClient {
         ]
         if let cwd, !cwd.isEmpty { params["cwd"] = cwd }
         if let model, !model.isEmpty { params["model"] = model }
+        if !attachments.isEmpty {
+            params["attachments"] = attachments.map(\.dictionary)
+        }
         let data = try await callRaw(method: "session.send", params: params)
         return try JSONDecoder().decode(SessionRunResult.self, from: data)
     }
