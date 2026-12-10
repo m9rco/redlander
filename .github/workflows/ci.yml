@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   rust:
     name: Rust (fmt, clippy, tests, E2E)
@@ -27,7 +31,18 @@ jobs:
       - name: Live E2E encrypted RPC test
         run: ./scripts/test-e2e.sh
       - name: Shell script syntax check
-        run: sh -n install.sh && bash -n scripts/test-e2e.sh scripts/build-ios.sh deploy/antigravity/sidecar-bridge.sh && pwsh -NoProfile -Command "[System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path install.ps1), [ref]$null, [ref]$null) | Out-Null"
+        run: |
+          sh -n install.sh
+          bash -n scripts/test-e2e.sh scripts/build-ios.sh deploy/antigravity/sidecar-bridge.sh
+          pwsh -NoProfile -Command '
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path install.ps1), [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error "install.ps1:$($_.Extent.StartLineNumber): $($_.Message)" }
+              exit 1
+            }
+          '
 
   windows:
     name: Rust (Windows MSVC build)
@@ -38,6 +53,16 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
+      - name: Verify install.ps1 syntax on Windows PowerShell
+        shell: powershell
+        run: |
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path install.ps1), [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error "install.ps1:$($_.Extent.StartLineNumber): $($_.Message)" }
+            exit 1
+          }
       - name: Build release binaries
         run: cargo build --release --locked --target x86_64-pc-windows-msvc --bins
 
@@ -47,6 +72,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install XcodeGen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: brew install xcodegen
       - name: Generate Xcode project
         working-directory: ios

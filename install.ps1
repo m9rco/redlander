@@ -34,13 +34,12 @@ param(
   [string]$Role = "agent",
   [string]$Version = "latest",
   [string]$Prefix = "",
+  [Alias("Connect")]
   [string]$ConnectCenter = ""
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
-
-if ($Repo -eq "m9rco/redlander") { $Repo = "m9rco/redlander" }
 
 if (-not $Prefix) {
   $Prefix = Join-Path $env:LOCALAPPDATA "redlander"
@@ -63,22 +62,35 @@ $sigUrl = "$baseUrl/SHA256SUMS"
 $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("redlander-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
 try {
+  function Invoke-DownloadWithRetry([string]$Uri, [string]$OutFile, [int]$Attempts = 3) {
+    for ($i = 1; $i -le $Attempts; $i++) {
+      try {
+        Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $OutFile
+        return
+      } catch {
+        if ($i -eq $Attempts) { throw }
+        Start-Sleep -Seconds (2 * $i)
+      }
+    }
+  }
+
   Write-Host "Downloading $archive from $baseUrl ..."
   $archivePath = Join-Path $tempDir $archive
-  Invoke-WebRequest -UseBasicParsing -Uri $archiveUrl -OutFile $archivePath -RetryCount 3
+  Invoke-DownloadWithRetry -Uri $archiveUrl -OutFile $archivePath
 
   $sigPath = Join-Path $tempDir "SHA256SUMS"
-  Invoke-WebRequest -UseBasicParsing -Uri $sigUrl -OutFile $sigPath -RetryCount 3
+  Invoke-DownloadWithRetry -Uri $sigUrl -OutFile $sigPath
 
-  $expected = (Get-Content $sigPath | Where-Object { $_ -match [regex]::Escape("  $archive$") } |
-    ForEach-Object { ($_ -split '\s+')[0] }).Trim()
+  $pattern = "  " + [regex]::Escape($archive) + "$"
+  $matchLine = Get-Content $sigPath | Where-Object { $_ -match $pattern } | Select-Object -First 1
+  $expected = if ($matchLine) { ($matchLine -split '\s+')[0].Trim().ToLower() } else { "" }
   if (-not $expected) {
     Write-Error "Checksum entry for $archive not found in SHA256SUMS"
     exit 1
   }
   $actual = (Get-FileHash -Algorithm SHA256 -Path $archivePath).Hash.ToLower()
   if ($expected -ne $actual) {
-    Write-Error "SHA256 mismatch for $archive: expected $expected, got $actual"
+    Write-Error "SHA256 mismatch for ${archive}: expected $expected, got $actual"
     exit 1
   }
 
