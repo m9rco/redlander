@@ -22,6 +22,7 @@ struct ConversationView: View {
     @State private var newSessionCwd: String? = nil
     @State private var pushedNewSession: AgentSession? = nil
     @State private var openedWebLink: WebLinkTarget? = nil
+    @State private var openedWebMedia: InlineMediaRef? = nil
     @State private var openedFileLink: RemoteFileTarget? = nil
     @State private var selectableText: String? = nil
     @FocusState private var composerFocused: Bool
@@ -205,6 +206,9 @@ struct ConversationView: View {
             InAppSafariView(url: target.url)
                 .ignoresSafeArea()
         }
+        .sheet(item: $openedWebMedia) { media in
+            WebMediaViewerSheet(media: media)
+        }
         .sheet(item: $openedFileLink) { target in
             RemoteFileViewerSheet(initialTarget: target)
                 .environment(\.openURL, OpenURLAction { url in
@@ -223,14 +227,18 @@ struct ConversationView: View {
             isPresented: $showPhotoPicker,
             selection: $selectedPhotoItems,
             maxSelectionCount: 5,
-            matching: .images
+            matching: .any(of: [.images, .videos])
         )
         .onChange(of: selectedPhotoItems) { _, items in
             guard !items.isEmpty else { return }
             Task {
                 for (idx, item) in items.enumerated() {
-                    if let att = await AttachmentLoader.fromPhotosItem(item, index: idx) {
-                        pendingAttachments.append(att)
+                    do {
+                        if let att = try await AttachmentLoader.fromPhotosItem(item, index: idx) {
+                            pendingAttachments.append(att)
+                        }
+                    } catch {
+                        attachmentError = error.localizedDescription
                     }
                 }
                 selectedPhotoItems = []
@@ -364,7 +372,11 @@ struct ConversationView: View {
         let scheme = url.scheme?.lowercased() ?? ""
         switch scheme {
         case "http", "https":
-            openedWebLink = WebLinkTarget(url: url)
+            if let media = InlineMediaRef.from(rawTarget: url.absoluteString) {
+                openedWebMedia = media
+            } else {
+                openedWebLink = WebLinkTarget(url: url)
+            }
             return .handled
         case "file":
             openedFileLink = RemoteFileTarget.parse(fileURL: url)
@@ -712,7 +724,7 @@ struct ConversationView: View {
                         Haptics.selection()
                         showPhotoPicker = true
                     } label: {
-                        Label("Photo Library", systemImage: "photo.on.rectangle.angled")
+                        Label("Photos & Videos", systemImage: "photo.on.rectangle.angled")
                     }
                     Button {
                         Haptics.selection()

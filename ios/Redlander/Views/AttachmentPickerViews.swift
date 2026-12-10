@@ -1,3 +1,4 @@
+import AVFoundation
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -19,23 +20,45 @@ enum AttachmentLoader {
         )
     }
 
-    static func fromPhotosItem(_ item: PhotosPickerItem, index: Int) async -> PendingAttachment? {
-        guard let raw = try? await item.loadTransferable(type: Data.self), !raw.isEmpty else {
+    static func fromPhotosItem(_ item: PhotosPickerItem, index: Int) async throws -> PendingAttachment? {
+        guard let raw = try await item.loadTransferable(type: Data.self), !raw.isEmpty else {
             return nil
         }
+        let ts = Int(Date().timeIntervalSince1970)
         if let img = UIImage(data: raw) {
-            let ts = Int(Date().timeIntervalSince1970)
             return fromUIImage(img, filename: "photo-\(ts)-\(index).jpg")
         }
-        guard raw.count <= maxFileBytes else { return nil }
-        let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "bin"
-        let mime = item.supportedContentTypes.first?.preferredMIMEType ?? "application/octet-stream"
+        guard raw.count <= maxFileBytes else {
+            throw NSError(
+                domain: "RedlanderAttachment",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "Selected video/file exceeds 8 MB upload limit (\(ByteCountFormatter.string(fromByteCount: Int64(raw.count), countStyle: .file)))."]
+            )
+        }
+        let ut = item.supportedContentTypes.first
+        let ext = ut?.preferredFilenameExtension ?? "mp4"
+        let mime = ut?.preferredMIMEType ?? (ext == "mov" ? "video/quicktime" : "video/mp4")
+        let thumb: UIImage? = mime.hasPrefix("video/") ? videoThumbnail(from: raw, ext: ext) : nil
         return PendingAttachment(
-            filename: "attachment-\(index).\(ext)",
+            filename: "media-\(ts)-\(index).\(ext)",
             mimeType: mime,
             data: raw,
-            thumbnail: nil
+            thumbnail: thumb
         )
+    }
+
+    static func videoThumbnail(from data: Data, ext: String) -> UIImage? {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("thumb-\(UUID().uuidString).\(ext)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        guard (try? data.write(to: tmp)) != nil else { return nil }
+        let asset = AVURLAsset(url: tmp)
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: 240, height: 240)
+        guard let cg = try? gen.copyCGImage(at: CMTime(seconds: 0.1, preferredTimescale: 600), actualTime: nil) else {
+            return nil
+        }
+        return UIImage(cgImage: cg)
     }
 
     static func fromFileURL(_ url: URL) throws -> PendingAttachment {
@@ -54,7 +77,13 @@ enum AttachmentLoader {
         let filename = url.lastPathComponent.isEmpty ? "file.bin" : url.lastPathComponent
         let utType = UTType(filenameExtension: url.pathExtension)
         let mime = utType?.preferredMIMEType ?? "application/octet-stream"
-        let thumb = mime.hasPrefix("image/") ? UIImage(data: data) : nil
+        let thumb: UIImage? = if mime.hasPrefix("image/") {
+            UIImage(data: data)
+        } else if mime.hasPrefix("video/") {
+            videoThumbnail(from: data, ext: url.pathExtension.isEmpty ? "mp4" : url.pathExtension)
+        } else {
+            nil
+        }
         return PendingAttachment(
             filename: filename,
             mimeType: mime,
@@ -88,11 +117,20 @@ struct AttachmentPreviewStrip: View {
                 ForEach(attachments) { att in
                     HStack(spacing: 7) {
                         if let thumb = att.thumbnail {
-                            Image(uiImage: thumb)
-                                .resizable()
-                                .scaledToFill()
-                                .frame(width: 34, height: 34)
-                                .clipShape(RoundedRectangle(cornerRadius: 7))
+                            ZStack {
+                                Image(uiImage: thumb)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: 34, height: 34)
+                                    .clipShape(RoundedRectangle(cornerRadius: 7))
+                                if att.mimeType.lowercased().hasPrefix("video/") {
+                                    Image(systemName: "play.fill")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .padding(4)
+                                        .background(.black.opacity(0.55), in: Circle())
+                                }
+                            }
                         } else {
                             Image(systemName: iconName(for: att))
                                 .font(.system(size: 16, weight: .semibold))

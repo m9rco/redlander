@@ -1,6 +1,8 @@
+import CryptoKit
 import Foundation
 import Network
 import SwiftUI
+import UIKit
 
 enum ConnectionState: Equatable {
     case disconnected
@@ -551,6 +553,90 @@ final class AppStore: ObservableObject {
         endLine: Int? = nil
     ) async throws -> FileReadResult {
         try await client.readFile(path: path, startLine: startLine, endLine: endLine)
+    }
+
+    /// Loads & caches a remote host image (inline <= 8 MiB or chunked for larger collages).
+    func fetchRemoteImage(path: String) async throws -> UIImage {
+        let hostScope = activeHost?.id.uuidString ?? "host"
+        if let cached = RemoteMediaCache.shared.image(hostScope: hostScope, path: path) {
+            return cached
+        }
+        let res = try await client.readFile(path: path)
+        if let b64 = res.dataBase64,
+           let data = Data(base64Encoded: b64),
+           let img = UIImage(data: data)
+        {
+            RemoteMediaCache.shared.store(image: img, hostScope: hostScope, path: path)
+            return img
+        }
+        let localURL = try await downloadRemoteBinaryFile(
+            path: path,
+            preferredFilename: res.filename,
+            onProgress: { _, _ in }
+        )
+        let data = try Data(contentsOf: localURL)
+        guard let img = UIImage(data: data) else {
+            throw AgentClientError.rpcError("Unable to decode image (\(res.filename)).")
+        }
+        RemoteMediaCache.shared.store(image: img, hostScope: hostScope, path: path)
+        return img
+    }
+
+    /// Streams arbitrary-size binary media (videos, recordings, large images) over E2E chunks into
+    /// a cached local temp file preserving its extension (required by AVPlayer).
+    func downloadRemoteBinaryFile(
+        path: String,
+        preferredFilename: String? = nil,
+        onProgress: @escaping @MainActor (Int64, Int64) -> Void
+    ) async throws -> URL {
+        let hostScope = activeHost?.id.uuidString ?? "host"
+        let ext = ((preferredFilename ?? path) as NSString).pathExtension.lowercased()
+        let safeExt = ext.isEmpty ? "bin" : ext
+        let cachedURL = RemoteMediaCache.shared.diskURL(hostScope: hostScope, path: path, ext: safeExt)
+        if FileManager.default.fileExists(atPath: cachedURL.path),
+           let attrs = try? FileManager.default.attributesOfItem(atPath: cachedURL.path),
+           let sz = attrs[.size] as? NSNumber,
+           sz.int64Value > 0
+        {
+            onProgress(sz.int64Value, sz.int64Value)
+            return cachedURL
+        }
+
+        let partURL = cachedURL.appendingPathExtension("part-\(UUID().uuidString)")
+        FileManager.default.createFile(atPath: partURL.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: partURL)
+        var succeeded = false
+        defer {
+            try? handle.close()
+            if !succeeded {
+                try? FileManager.default.removeItem(at: partURL)
+            }
+        }
+
+        var offset: UInt64 = 0
+        let chunkSize = 2 * 1024 * 1024
+        while true {
+            try Task.checkCancellation()
+            let chunk = try await client.readFileChunk(path: path, offset: offset, length: chunkSize)
+            if !chunk.dataBase64.isEmpty {
+                guard let decoded = Data(base64Encoded: chunk.dataBase64) else {
+                    throw AgentClientError.rpcError("Corrupt base64 chunk while downloading \(chunk.filename)")
+                }
+                if !decoded.isEmpty {
+                    try handle.write(contentsOf: decoded)
+                    offset += UInt64(decoded.count)
+                }
+            }
+            onProgress(Int64(offset), Int64(chunk.totalSize))
+            if chunk.eof || offset >= chunk.totalSize {
+                break
+            }
+        }
+        try handle.close()
+        try? FileManager.default.removeItem(at: cachedURL)
+        try FileManager.default.moveItem(at: partURL, to: cachedURL)
+        succeeded = true
+        return cachedURL
     }
 
     func resolveSession(conversationId: String) -> AgentSession {

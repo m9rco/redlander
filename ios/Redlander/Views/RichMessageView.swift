@@ -51,6 +51,7 @@ struct RichMessageView: View {
         case divider(id: Int)
         case code(id: Int, language: String?, code: String)
         case table(id: Int, headers: [String], rows: [[String]], alignments: [HorizontalAlignment])
+        case media(id: Int, item: InlineMediaRef)
 
         var id: Int {
             switch self {
@@ -62,7 +63,8 @@ struct RichMessageView: View {
                  let .blockquote(id, _, _),
                  let .divider(id),
                  let .code(id, _, _),
-                 let .table(id, _, _, _):
+                 let .table(id, _, _, _),
+                 let .media(id, _):
                 return id
             }
         }
@@ -70,6 +72,14 @@ struct RichMessageView: View {
 
     private var blocks: [Block] {
         Self.parseBlocks(text)
+    }
+
+    private var extraGalleryMedia: [InlineMediaRef] {
+        let alreadyInline = Set(blocks.compactMap { b -> String? in
+            if case let .media(_, item) = b { return item.rawTarget }
+            return nil
+        })
+        return Self.extractMediaRefs(from: text, excluding: alreadyInline)
     }
 
     var body: some View {
@@ -174,7 +184,15 @@ struct RichMessageView: View {
                         alignments: alignments,
                         isUserBubble: isUserBubble
                     )
+
+                case let .media(_, item):
+                    InlineMediaCardView(item: item, isHero: true, isUserBubble: isUserBubble)
                 }
+            }
+
+            if !extraGalleryMedia.isEmpty {
+                InlineMediaGalleryStrip(items: extraGalleryMedia, isUserBubble: isUserBubble)
+                    .padding(.top, 4)
             }
         }
         .tint(isUserBubble ? .white.opacity(0.95) : .accentColor)
@@ -337,7 +355,27 @@ struct RichMessageView: View {
                 continue
             }
 
-            // 2. Fenced code block (``` or ~~~)
+            // 2. Unwrap Antigravity ````carousel ... ```` blocks & skip <!-- slide --> comments
+            if trimmed == "````carousel" || trimmed == "```carousel" || trimmed == "````" {
+                flushParagraph()
+                i += 1
+                continue
+            }
+            if trimmed == "<!-- slide -->" {
+                flushParagraph()
+                i += 1
+                continue
+            }
+
+            // 2b. Standalone Markdown image / media line: ![caption](path-or-url)
+            if let mediaItem = parseStandaloneMedia(trimmed) {
+                flushParagraph()
+                blocks.append(.media(id: allocId(), item: mediaItem))
+                i += 1
+                continue
+            }
+
+            // 2c. Fenced code block (``` or ~~~)
             if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
                 flushParagraph()
                 let fence = trimmed.hasPrefix("```") ? "```" : "~~~"
@@ -459,6 +497,82 @@ struct RichMessageView: View {
 
         flushParagraph()
         return blocks.isEmpty ? [.paragraph(id: 0, text: input)] : blocks
+    }
+
+    private static let standaloneMediaRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"^!\[([^\]]*)\]\(([^)]+)\)$"#,
+        options: []
+    )
+
+    private static let anyMarkdownMediaRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(!?)\[([^\]]*)\]\(([^)]+)\)"#,
+        options: []
+    )
+
+    private static let bareMediaPathRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?:file://[^\s"'`<>()\[\]]+|(?:[A-Za-z]:[/\\]|/(?:Users|tmp|var|home|opt|mnt)/)[^\s"'`<>()\[\]]+?)\.(?:png|jpe?g|gif|webp|heic|mp4|mov|m4v|webm)(?=#|\?|\s|$|[)\].,;，。])"#,
+        options: [.caseInsensitive]
+    )
+
+    private static func parseStandaloneMedia(_ trimmed: String) -> InlineMediaRef? {
+        guard trimmed.hasPrefix("!["),
+              let regex = standaloneMediaRegex
+        else { return nil }
+        let ns = trimmed as NSString
+        guard let m = regex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)),
+              m.numberOfRanges >= 3
+        else { return nil }
+        let alt = ns.substring(with: m.range(at: 1))
+        let target = ns.substring(with: m.range(at: 2))
+        return InlineMediaRef.from(rawTarget: target, caption: alt, forceImage: true)
+    }
+
+    /// Extracts deduplicated image & video references (from Markdown links, inline images, and host paths)
+    /// so every screenshot or recording referenced in a message renders as a tappable inline preview card.
+    private static func extractMediaRefs(from text: String, excluding: Set<String>) -> [InlineMediaRef] {
+        var out: [InlineMediaRef] = []
+        var seenKeys = Set<String>()
+
+        func normalizeKey(_ item: InlineMediaRef) -> String {
+            switch item.source {
+            case let .hostPath(p): return "host:\(p.replacingOccurrences(of: "\\", with: "/").lowercased())"
+            case let .webURL(u): return "web:\(u.absoluteString.lowercased())"
+            }
+        }
+
+        func appendIfNew(_ item: InlineMediaRef) {
+            guard out.count < 12 else { return }
+            guard !excluding.contains(item.rawTarget) else { return }
+            let key = normalizeKey(item)
+            if seenKeys.insert(key).inserted {
+                out.append(item)
+            }
+        }
+
+        let ns = text as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+
+        if let mdRegex = anyMarkdownMediaRegex {
+            for m in mdRegex.matches(in: text, range: fullRange) where m.numberOfRanges >= 4 {
+                let isBang = ns.substring(with: m.range(at: 1)) == "!"
+                let label = ns.substring(with: m.range(at: 2))
+                let target = ns.substring(with: m.range(at: 3))
+                if let item = InlineMediaRef.from(rawTarget: target, caption: label, forceImage: isBang) {
+                    appendIfNew(item)
+                }
+            }
+        }
+
+        if let bareRegex = bareMediaPathRegex {
+            for m in bareRegex.matches(in: text, range: fullRange) {
+                let raw = ns.substring(with: m.range)
+                if let item = InlineMediaRef.from(rawTarget: raw) {
+                    appendIfNew(item)
+                }
+            }
+        }
+
+        return out
     }
 
     private static func isHorizontalRule(_ s: String) -> Bool {
@@ -957,5 +1071,248 @@ struct TypingIndicatorView: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Inline Media Gallery & Image/Video Cards
+
+private struct InlineMediaGalleryStrip: View {
+    let items: [InlineMediaRef]
+    let isUserBubble: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if items.count > 1 {
+                let imgCount = items.filter { $0.kind == .image }.count
+                let vidCount = items.filter { $0.kind == .video }.count
+                let summary: String = {
+                    if imgCount > 0 && vidCount > 0 { return "\(imgCount) images · \(vidCount) videos" }
+                    if vidCount > 0 { return "\(vidCount) videos" }
+                    return "\(imgCount) images"
+                }()
+                HStack(spacing: 5) {
+                    Image(systemName: vidCount > 0 ? "photo.stack.fill" : "photo.on.rectangle.angled")
+                        .font(.caption2)
+                    Text(summary)
+                        .font(.caption2.weight(.semibold))
+                    Spacer()
+                    Text("Tap to view")
+                        .font(.caption2)
+                        .opacity(0.75)
+                }
+                .foregroundStyle(isUserBubble ? Color.white.opacity(0.85) : Color.secondary)
+            }
+
+            if items.count == 1, let single = items.first {
+                InlineMediaCardView(item: single, isHero: true, isUserBubble: isUserBubble)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(items) { item in
+                            InlineMediaCardView(item: item, isHero: false, isUserBubble: isUserBubble)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+    }
+}
+
+private struct InlineMediaCardView: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.openURL) private var openURL
+
+    let item: InlineMediaRef
+    let isHero: Bool
+    let isUserBubble: Bool
+
+    @State private var hostImage: UIImage?
+    @State private var isLoading = false
+    @State private var loadFailed = false
+
+    private var cardWidth: CGFloat? { isHero ? nil : 196 }
+    private var cardHeight: CGFloat { isHero ? 200 : 132 }
+
+    private var openableURL: URL? {
+        switch item.source {
+        case let .webURL(u):
+            return u
+        case let .hostPath(p):
+            let norm = p.replacingOccurrences(of: "\\", with: "/")
+            let posix = norm.hasPrefix("/") ? norm : "/\(norm)"
+            return URL(fileURLWithPath: posix)
+        }
+    }
+
+    var body: some View {
+        Button {
+            Haptics.impact(.light)
+            if let url = openableURL {
+                openURL(url)
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 0) {
+                ZStack {
+                    if item.kind == .video {
+                        videoCardContent
+                    } else {
+                        imageCardContent
+                    }
+                }
+                .frame(maxWidth: isHero ? .infinity : cardWidth)
+                .frame(width: cardWidth, height: cardHeight)
+                .clipped()
+
+                HStack(spacing: 6) {
+                    Image(systemName: item.kind == .video ? "film.fill" : "photo.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(item.kind == .video ? Color.orange : Color.accentColor)
+                    Text(item.caption.isEmpty || item.caption == item.filename ? item.filename : item.caption)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Image(systemName: item.kind == .video ? "play.circle.fill" : "arrow.up.left.and.arrow.down.right")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(Color(.tertiarySystemBackground))
+            }
+            .frame(maxWidth: isHero ? .infinity : cardWidth)
+            .frame(width: cardWidth)
+            .background(Color(.systemBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(Color.primary.opacity(0.12), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .task(id: item.rawTarget) {
+            await loadThumbnailIfNeeded()
+        }
+    }
+
+    @ViewBuilder
+    private var imageCardContent: some View {
+        switch item.source {
+        case .hostPath:
+            if let img = hostImage {
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.black.opacity(0.06))
+            } else if isLoading {
+                ZStack {
+                    Color(.secondarySystemBackground)
+                    ProgressView()
+                }
+            } else {
+                ZStack {
+                    Color(.secondarySystemBackground)
+                    VStack(spacing: 6) {
+                        Image(systemName: loadFailed ? "photo.badge.exclamationmark" : "photo")
+                            .font(.title3)
+                            .foregroundStyle(.secondary)
+                        Text(loadFailed ? "Tap to open image" : item.filename)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .padding(.horizontal, 8)
+                    }
+                }
+            }
+
+        case let .webURL(url):
+            AsyncImage(url: url) { phase in
+                switch phase {
+                case let .success(image):
+                    image
+                        .resizable()
+                        .scaledToFill()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                case .failure:
+                    ZStack {
+                        Color(.secondarySystemBackground)
+                        VStack(spacing: 5) {
+                            Image(systemName: "photo.badge.exclamationmark")
+                                .font(.title3)
+                                .foregroundStyle(.secondary)
+                            Text("Tap to open")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                default:
+                    ZStack {
+                        Color(.secondarySystemBackground)
+                        ProgressView()
+                    }
+                }
+            }
+        }
+    }
+
+    private var videoCardContent: some View {
+        ZStack {
+            LinearGradient(
+                colors: [Color(red: 0.11, green: 0.13, blue: 0.18), Color(red: 0.05, green: 0.06, blue: 0.09)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+
+            VStack(spacing: 8) {
+                ZStack {
+                    Circle()
+                        .fill(.ultraThinMaterial)
+                        .frame(width: 48, height: 48)
+                    Image(systemName: "play.fill")
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(.white)
+                        .offset(x: 2)
+                }
+                Text("Tap to stream & play")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.8))
+            }
+
+            VStack {
+                HStack {
+                    Label("VIDEO", systemImage: "video.fill")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.orange.opacity(0.85), in: Capsule())
+                    Spacer()
+                }
+                Spacer()
+            }
+            .padding(8)
+        }
+    }
+
+    private func loadThumbnailIfNeeded() async {
+        guard item.kind == .image, case let .hostPath(path) = item.source else { return }
+        if hostImage != nil { return }
+        if let scope = store.activeHost?.id.uuidString,
+           let cached = RemoteMediaCache.shared.image(hostScope: scope, path: path)
+        {
+            hostImage = cached
+            return
+        }
+        guard store.connectionState.isConnected else { return }
+        isLoading = true
+        loadFailed = false
+        do {
+            hostImage = try await store.fetchRemoteImage(path: path)
+        } catch {
+            loadFailed = true
+        }
+        isLoading = false
     }
 }

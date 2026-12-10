@@ -9,9 +9,9 @@ use anyhow::Result;
 use redlander_core::{
     crypto::EncryptedSession,
     protocol::{
-        AgentKind, FileReadParams, SessionArchiveParams, SessionCreateParams, SessionGetParams,
-        SessionListParams, SessionQueueRemoveParams, SessionSendParams, SessionStatus,
-        SessionStreamEvent, SessionTargetParams, WireEnvelope,
+        AgentKind, FileChunkParams, FileReadParams, SessionArchiveParams, SessionCreateParams,
+        SessionGetParams, SessionListParams, SessionQueueRemoveParams, SessionSendParams,
+        SessionStatus, SessionStreamEvent, SessionTargetParams, WireEnvelope,
     },
 };
 use serde_json::{Value, json};
@@ -209,7 +209,7 @@ async fn dispatch(
             "ping" => Ok(json!({
                 "ts": chrono::Utc::now().timestamp_millis(),
                 "host": crate::config::default_host_name(),
-                "caps": ["deflate", "concurrent_rpc", "ring_chacha20", "file_read", "session_archive"],
+                "caps": ["deflate", "concurrent_rpc", "ring_chacha20", "file_read", "file_chunk", "session_archive"],
             })),
 
             "host.info" => {
@@ -369,6 +369,12 @@ async fn dispatch(
             "file.read" => {
                 let p: FileReadParams = serde_json::from_value(params)?;
                 let res = manager.read_file(p).await?;
+                Ok(serde_json::to_value(res)?)
+            }
+
+            "file.read_chunk" => {
+                let p: FileChunkParams = serde_json::from_value(params)?;
+                let res = manager.read_file_chunk(p).await?;
                 Ok(serde_json::to_value(res)?)
             }
 

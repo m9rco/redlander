@@ -8,9 +8,10 @@ use crate::config::{config_root, current_user, default_host_name, home_dir};
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose};
 use redlander_core::protocol::{
-    AgentKind, AgentSession, AttachmentPayload, EntryKind, FileDirEntry, FileReadParams,
-    FileReadResult, HostOverview, QueuedPrompt, SessionCreateParams, SessionDetail,
-    SessionRunResult, SessionSendParams, SessionStatus, SessionStreamEvent, TranscriptEntry,
+    AgentKind, AgentSession, AttachmentPayload, EntryKind, FileChunkParams, FileChunkResult,
+    FileDirEntry, FileReadParams, FileReadResult, HostOverview, QueuedPrompt, SessionCreateParams,
+    SessionDetail, SessionRunResult, SessionSendParams, SessionStatus, SessionStreamEvent,
+    TranscriptEntry,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -265,6 +266,10 @@ impl AgentManager {
 
     pub async fn read_file(&self, params: FileReadParams) -> Result<FileReadResult> {
         tokio::task::spawn_blocking(move || read_host_file(params)).await?
+    }
+
+    pub async fn read_file_chunk(&self, params: FileChunkParams) -> Result<FileChunkResult> {
+        tokio::task::spawn_blocking(move || read_host_file_chunk(params)).await?
     }
 
     pub async fn get_session(
@@ -1239,8 +1244,20 @@ fn guess_mime_type(path: &std::path::Path) -> &'static str {
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("gif") => "image/gif",
         Some("webp") => "image/webp",
-        Some("heic") => "image/heic",
+        Some("heic" | "heif") => "image/heic",
+        Some("bmp") => "image/bmp",
+        Some("tif" | "tiff") => "image/tiff",
         Some("svg") => "image/svg+xml",
+        Some("mp4") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("m4v") => "video/x-m4v",
+        Some("webm") => "video/webm",
+        Some("mkv") => "video/x-matroska",
+        Some("avi") => "video/x-msvideo",
+        Some("mp3") => "audio/mpeg",
+        Some("m4a") => "audio/mp4",
+        Some("wav") => "audio/wav",
+        Some("ogg") => "audio/ogg",
         Some("md" | "markdown") => "text/markdown",
         Some("json") => "application/json",
         Some("yaml" | "yml") => "text/yaml",
@@ -1325,14 +1342,28 @@ pub fn read_host_file(params: FileReadParams) -> Result<FileReadResult> {
 
     let mime = guess_mime_type(&canonical).to_owned();
     let is_image = mime.starts_with("image/") && mime != "image/svg+xml";
+    let is_video_or_audio = mime.starts_with("video/") || mime.starts_with("audio/");
     if is_image {
-        let img_cap = 4 * 1024 * 1024u64;
-        anyhow::ensure!(
-            meta.len() <= img_cap,
-            "image exceeds 4 MiB preview limit ({} bytes)",
-            meta.len()
-        );
-        let bytes = std::fs::read(&canonical)?;
+        // Inline up to 8 MiB directly in one RPC; larger images return metadata so iOS streams via file.read_chunk.
+        let inline_cap = 8 * 1024 * 1024u64;
+        if meta.len() <= inline_cap {
+            let bytes = std::fs::read(&canonical)?;
+            return Ok(FileReadResult {
+                path: display_path,
+                filename,
+                is_directory: false,
+                is_binary: true,
+                mime_type: mime,
+                size_bytes: meta.len(),
+                truncated: false,
+                total_lines: None,
+                start_line: None,
+                end_line: None,
+                content: None,
+                data_base64: Some(general_purpose::STANDARD.encode(&bytes)),
+                entries: Vec::new(),
+            });
+        }
         return Ok(FileReadResult {
             path: display_path,
             filename,
@@ -1340,12 +1371,31 @@ pub fn read_host_file(params: FileReadParams) -> Result<FileReadResult> {
             is_binary: true,
             mime_type: mime,
             size_bytes: meta.len(),
-            truncated: false,
+            truncated: true,
             total_lines: None,
             start_line: None,
             end_line: None,
             content: None,
-            data_base64: Some(general_purpose::STANDARD.encode(&bytes)),
+            data_base64: None,
+            entries: Vec::new(),
+        });
+    }
+
+    if is_video_or_audio {
+        // Return metadata immediately so iOS streams arbitrary-size videos via `file.read_chunk` with progress.
+        return Ok(FileReadResult {
+            path: display_path,
+            filename,
+            is_directory: false,
+            is_binary: true,
+            mime_type: mime,
+            size_bytes: meta.len(),
+            truncated: true,
+            total_lines: None,
+            start_line: None,
+            end_line: None,
+            content: None,
+            data_base64: None,
             entries: Vec::new(),
         });
     }
@@ -1432,6 +1482,62 @@ pub fn read_host_file(params: FileReadParams) -> Result<FileReadResult> {
     })
 }
 
+/// Streams arbitrary-size binary media (videos, large screenshots, recordings) in bounded E2E chunks.
+pub fn read_host_file_chunk(params: FileChunkParams) -> Result<FileChunkResult> {
+    let raw_path = normalize_host_path(&params.path);
+    anyhow::ensure!(!raw_path.as_os_str().is_empty(), "empty file path");
+    anyhow::ensure!(
+        raw_path.exists(),
+        "file not found on host: {}",
+        raw_path.display()
+    );
+    let canonical = std::fs::canonicalize(&raw_path).unwrap_or(raw_path);
+    anyhow::ensure!(
+        !is_blocked_secret_path(&canonical),
+        "refusing to read private key file: {}",
+        canonical.display()
+    );
+    let meta = std::fs::metadata(&canonical)
+        .with_context(|| format!("failed to stat {}", canonical.display()))?;
+    anyhow::ensure!(
+        !meta.is_dir(),
+        "cannot stream directory as chunks: {}",
+        canonical.display()
+    );
+    let total_size = meta.len();
+    anyhow::ensure!(
+        total_size <= 256 * 1024 * 1024,
+        "file exceeds 256 MiB streaming limit ({total_size} bytes)"
+    );
+
+    let filename = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| canonical.display().to_string());
+    let mime = guess_mime_type(&canonical).to_owned();
+    let chunk_len = params.length.clamp(4096, 2 * 1024 * 1024);
+
+    let mut buf = Vec::new();
+    if params.offset < total_size {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let mut f = std::fs::File::open(&canonical)?;
+        f.seek(SeekFrom::Start(params.offset))?;
+        f.take(chunk_len as u64).read_to_end(&mut buf)?;
+    }
+    let eof = params.offset.saturating_add(buf.len() as u64) >= total_size;
+
+    Ok(FileChunkResult {
+        path: canonical.display().to_string(),
+        filename,
+        mime_type: mime,
+        offset: params.offset,
+        total_size,
+        eof,
+        data_base64: general_purpose::STANDARD.encode(&buf),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1487,6 +1593,43 @@ mod tests {
         assert!(dres.is_directory);
         assert_eq!(dres.entries.len(), 1);
         assert_eq!(dres.entries[0].name, "hello.rs");
+
+        // Verify video metadata & chunked binary streaming
+        let vid = dir.join("clip.mp4");
+        let payload = vec![0x42u8; 10_000];
+        std::fs::write(&vid, &payload).unwrap();
+        let meta = read_host_file(FileReadParams {
+            path: vid.display().to_string(),
+            start_line: None,
+            end_line: None,
+            max_bytes: 65536,
+        })
+        .unwrap();
+        assert_eq!(meta.mime_type, "video/mp4");
+        assert!(meta.is_binary);
+        assert!(meta.data_base64.is_none());
+        assert_eq!(meta.size_bytes, 10_000);
+
+        let c1 = read_host_file_chunk(FileChunkParams {
+            path: vid.display().to_string(),
+            offset: 0,
+            length: 4096,
+        })
+        .unwrap();
+        assert!(!c1.eof);
+        assert_eq!(c1.total_size, 10_000);
+        let b1 = general_purpose::STANDARD.decode(&c1.data_base64).unwrap();
+        assert_eq!(b1.len(), 4096);
+
+        let c2 = read_host_file_chunk(FileChunkParams {
+            path: vid.display().to_string(),
+            offset: 4096,
+            length: 8192,
+        })
+        .unwrap();
+        assert!(c2.eof);
+        let b2 = general_purpose::STANDARD.decode(&c2.data_base64).unwrap();
+        assert_eq!(b1.len() + b2.len(), 10_000);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -280,14 +280,18 @@ struct NewSessionSheet: View {
                 isPresented: $showPhotoPicker,
                 selection: $selectedPhotoItems,
                 maxSelectionCount: 5,
-                matching: .images
+                matching: .any(of: [.images, .videos])
             )
             .onChange(of: selectedPhotoItems) { _, items in
                 guard !items.isEmpty else { return }
                 Task {
                     for (idx, item) in items.enumerated() {
-                        if let att = await AttachmentLoader.fromPhotosItem(item, index: idx) {
-                            pendingAttachments.append(att)
+                        do {
+                            if let att = try await AttachmentLoader.fromPhotosItem(item, index: idx) {
+                                pendingAttachments.append(att)
+                            }
+                        } catch {
+                            errorMessage = error.localizedDescription
                         }
                     }
                     selectedPhotoItems = []

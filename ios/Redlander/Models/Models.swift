@@ -800,6 +800,125 @@ struct FileReadResult: Codable, Hashable {
     }
 }
 
+struct FileChunkResult: Codable, Hashable {
+    let path: String
+    let filename: String
+    let mimeType: String
+    let offset: UInt64
+    let totalSize: UInt64
+    let eof: Bool
+    let dataBase64: String
+
+    enum CodingKeys: String, CodingKey {
+        case path, filename, offset, eof
+        case mimeType = "mime_type"
+        case totalSize = "total_size"
+        case dataBase64 = "data_base64"
+    }
+}
+
+enum InlineMediaKind: Hashable {
+    case image
+    case video
+
+    static func detect(from pathOrURL: String) -> InlineMediaKind? {
+        let cleaned = pathOrURL
+            .components(separatedBy: "#").first?
+            .components(separatedBy: "?").first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        let ext = (cleaned as NSString).pathExtension
+        switch ext {
+        case "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "tif", "tiff":
+            return .image
+        case "mp4", "mov", "m4v", "webm", "mkv", "avi":
+            return .video
+        default:
+            return nil
+        }
+    }
+}
+
+struct InlineMediaRef: Identifiable, Hashable {
+    enum Source: Hashable {
+        case hostPath(String)
+        case webURL(URL)
+    }
+
+    var id: String { rawTarget }
+    let rawTarget: String
+    let caption: String
+    let kind: InlineMediaKind
+    let source: Source
+
+    var filename: String {
+        switch source {
+        case let .hostPath(p):
+            let norm = p.replacingOccurrences(of: "\\", with: "/")
+            return norm.split(separator: "/").last.map(String.init) ?? p
+        case let .webURL(u):
+            return u.lastPathComponent.isEmpty ? u.absoluteString : u.lastPathComponent
+        }
+    }
+
+    static func from(rawTarget: String, caption: String = "", forceImage: Bool = false) -> InlineMediaRef? {
+        let trimmed = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        // Skip badge SVGs (e.g., shields.io or GitHub Actions badges)
+        if trimmed.lowercased().contains(".svg") || trimmed.lowercased().contains("img.shields.io") {
+            return nil
+        }
+
+        if trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") {
+            guard let url = URL(string: trimmed) else { return nil }
+            let kind: InlineMediaKind
+            if let detected = InlineMediaKind.detect(from: trimmed) {
+                kind = detected
+            } else if forceImage {
+                kind = .image
+            } else {
+                return nil
+            }
+            return InlineMediaRef(rawTarget: trimmed, caption: caption, kind: kind, source: .webURL(url))
+        }
+
+        var path = trimmed
+        if path.lowercased().hasPrefix("file://") {
+            if let u = URL(string: path.replacingOccurrences(of: "\\", with: "/")) {
+                path = RemoteFileTarget.parse(fileURL: u).path
+            } else {
+                path = path
+                    .replacingOccurrences(of: "file://localhost", with: "")
+                    .replacingOccurrences(of: "file://", with: "")
+                    .removingPercentEncoding ?? path
+            }
+        }
+        if let hash = path.firstIndex(of: "#") {
+            path = String(path[..<hash])
+        }
+        // Normalize Windows /c:/... -> c:/...
+        let chars = Array(path)
+        if chars.count >= 3, chars[0] == "/", chars[1].isLetter, chars[2] == ":" {
+            path = String(path.dropFirst())
+        }
+        // Require either absolute Unix/Windows path or explicit forceImage
+        let isAbsolute = path.hasPrefix("/")
+            || path.hasPrefix("~/")
+            || (chars.count >= 3 && chars[0].isLetter && chars[1] == ":" && (chars[2] == "/" || chars[2] == "\\"))
+        guard isAbsolute else { return nil }
+
+        let kind: InlineMediaKind
+        if let detected = InlineMediaKind.detect(from: path) {
+            kind = detected
+        } else if forceImage {
+            kind = .image
+        } else {
+            return nil
+        }
+        return InlineMediaRef(rawTarget: trimmed, caption: caption, kind: kind, source: .hostPath(path))
+    }
+}
+
 struct WebLinkTarget: Identifiable, Hashable {
     let id = UUID()
     let url: URL

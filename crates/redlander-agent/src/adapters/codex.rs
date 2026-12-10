@@ -659,6 +659,24 @@ fn parse_codex_item(
                 for item in arr {
                     if let Some(t) = item.get("text").and_then(|x| x.as_str()) {
                         parts.push(t.to_owned());
+                    } else if let Some(path) = item.get("path").and_then(|x| x.as_str()) {
+                        let norm = path.replace('\\', "/");
+                        let uri = if norm.starts_with('/') {
+                            format!("file://{norm}")
+                        } else {
+                            format!("file:///{norm}")
+                        };
+                        let name = norm.rsplit('/').next().unwrap_or("image");
+                        parts.push(format!("![{name}]({uri})"));
+                    } else if let Some(url) = item
+                        .get("url")
+                        .or_else(|| item.get("image_url"))
+                        .and_then(|x| x.as_str())
+                        && (url.starts_with("http://")
+                            || url.starts_with("https://")
+                            || url.starts_with("file://"))
+                    {
+                        parts.push(format!("![image]({url})"));
                     }
                 }
             } else if let Some(t) = v.get("text").and_then(|x| x.as_str()) {

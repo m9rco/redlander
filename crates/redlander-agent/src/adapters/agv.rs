@@ -796,21 +796,50 @@ pub fn parse_agv_step(v: &Value) -> Vec<TranscriptEntry> {
 
     match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
         "USER_INPUT" => {
+            let mut parts = Vec::new();
             if let Some(raw) = v.get("content").and_then(|x| x.as_str()) {
                 let cleaned = clean_user_request_xml(raw);
                 if !cleaned.is_empty() {
-                    out.push(TranscriptEntry {
-                        id: format!("agv-step-{step_idx}-user"),
-                        kind: EntryKind::User,
-                        text: cleaned,
-                        tool_name: None,
-                        tool_args: None,
-                        tool_output: None,
-                        status,
-                        timestamp_ms: ts_ms,
-                        model: None,
-                    });
+                    parts.push(cleaned);
                 }
+            }
+            if let Some(media) = v.get("media").and_then(|x| x.as_array()) {
+                for m in media {
+                    if let Some(uri) = m
+                        .get("uri")
+                        .or_else(|| m.get("path"))
+                        .or_else(|| m.get("file_path"))
+                        .and_then(|x| x.as_str())
+                    {
+                        let norm = uri.replace('\\', "/");
+                        let url = if norm.starts_with("file://")
+                            || norm.starts_with("http://")
+                            || norm.starts_with("https://")
+                        {
+                            norm
+                        } else if norm.starts_with('/') {
+                            format!("file://{norm}")
+                        } else {
+                            format!("file:///{norm}")
+                        };
+                        let name = url.rsplit('/').next().unwrap_or("media");
+                        parts.push(format!("![{name}]({url})"));
+                    }
+                }
+            }
+            let combined = parts.join("\n\n");
+            if !combined.is_empty() {
+                out.push(TranscriptEntry {
+                    id: format!("agv-step-{step_idx}-user"),
+                    kind: EntryKind::User,
+                    text: combined,
+                    tool_name: None,
+                    tool_args: None,
+                    tool_output: None,
+                    status,
+                    timestamp_ms: ts_ms,
+                    model: None,
+                });
             }
         }
         "PLANNER_RESPONSE" => {

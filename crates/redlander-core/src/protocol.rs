@@ -384,6 +384,30 @@ pub struct FileReadResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FileChunkParams {
+    pub path: String,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default = "default_file_chunk_len")]
+    pub length: usize,
+}
+
+fn default_file_chunk_len() -> usize {
+    2 * 1024 * 1024
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FileChunkResult {
+    pub path: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub offset: u64,
+    pub total_size: u64,
+    pub eof: bool,
+    pub data_base64: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionRunResult {
     pub session_id: String,
     pub run_id: String,

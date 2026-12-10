@@ -487,8 +487,25 @@ actor AgentClient {
         ]
         if let startLine { params["start_line"] = startLine }
         if let endLine { params["end_line"] = endLine }
-        let data = try await callRaw(method: "file.read", params: params)
+        let data = try await callRaw(method: "file.read", params: params, timeoutSeconds: 30.0)
         return try JSONDecoder().decode(FileReadResult.self, from: data)
+    }
+
+    func readFileChunk(
+        path: String,
+        offset: UInt64,
+        length: Int = 2 * 1024 * 1024
+    ) async throws -> FileChunkResult {
+        let data = try await callRaw(
+            method: "file.read_chunk",
+            params: [
+                "path": path,
+                "offset": offset,
+                "length": length,
+            ],
+            timeoutSeconds: 35.0
+        )
+        return try JSONDecoder().decode(FileChunkResult.self, from: data)
     }
 
     func getSession(agent: AgentKind, sessionId: String, limit: Int = 150) async throws -> SessionDetail {
