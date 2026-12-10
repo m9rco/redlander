@@ -10,8 +10,8 @@ struct NewSessionSheet: View {
     var initialCwd: String? = nil
     let onCreated: (AgentSession) -> Void
 
-    @State private var selectedAgent: AgentKind = .codex
-    @State private var cwd: String = ""
+    @State private var selectedAgent: AgentKind
+    @State private var cwd: String
     @State private var selectedModel: String = ""
     @State private var customModel: String = ""
     @State private var prompt: String = ""
@@ -21,6 +21,19 @@ struct NewSessionSheet: View {
     @State private var showFileImporter = false
     @State private var isCreating = false
     @State private var errorMessage: String?
+    @State private var didInitialize = false
+
+    init(
+        initialAgent: AgentKind? = nil,
+        initialCwd: String? = nil,
+        onCreated: @escaping (AgentSession) -> Void
+    ) {
+        self.initialAgent = initialAgent
+        self.initialCwd = initialCwd
+        self.onCreated = onCreated
+        _selectedAgent = State(initialValue: initialAgent ?? .codex)
+        _cwd = State(initialValue: initialCwd ?? "")
+    }
 
     private let starterTemplates: [(title: String, icon: String, text: String)] = [
         ("Review Changes", "doc.text.magnifyingglass", "Inspect git status and recent changes, summarize risks and next steps."),
@@ -90,8 +103,9 @@ struct NewSessionSheet: View {
                                     RoundedRectangle(cornerRadius: 14)
                                         .stroke(isSelected ? kind.tint : Color.primary.opacity(0.06), lineWidth: isSelected ? 1.5 : 1)
                                 )
+                                .contentShape(RoundedRectangle(cornerRadius: 14))
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.borderless)
                         }
                     }
                     .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
@@ -127,7 +141,7 @@ struct NewSessionSheet: View {
                                 .tag(m.id)
                             }
                         }
-                        .pickerStyle(.navigationLink)
+                        .pickerStyle(.menu)
                     }
                     TextField("Or enter custom model ID (optional)", text: $customModel)
                         .font(.footnote.monospaced())
@@ -161,7 +175,7 @@ struct NewSessionSheet: View {
                                             )
                                             .foregroundStyle(cwd == path ? .white : .primary)
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(.borderless)
                                 }
                             }
                         }
@@ -185,7 +199,7 @@ struct NewSessionSheet: View {
                                         .padding(.vertical, 5)
                                         .background(Color(.tertiarySystemFill), in: Capsule())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.borderless)
                             }
                         }
                     }
@@ -203,7 +217,7 @@ struct NewSessionSheet: View {
                                 .padding(.vertical, 6)
                                 .background(Color(.tertiarySystemFill), in: Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.borderless)
 
                         Button {
                             Haptics.selection()
@@ -215,7 +229,7 @@ struct NewSessionSheet: View {
                                 .padding(.vertical, 6)
                                 .background(Color(.tertiarySystemFill), in: Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.borderless)
 
                         if UIPasteboard.general.hasImages {
                             Button {
@@ -232,7 +246,7 @@ struct NewSessionSheet: View {
                                     .padding(.vertical, 6)
                                     .background(Color(.tertiarySystemFill), in: Capsule())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.borderless)
                         }
                     }
 
@@ -265,8 +279,9 @@ struct NewSessionSheet: View {
                         if isCreating {
                             ProgressView()
                         } else {
-                            Label("Launch", systemImage: "paperplane.fill")
+                            Label("Launch \(selectedAgent.shortBadge)", systemImage: "paperplane.fill")
                                 .fontWeight(.semibold)
+                                .foregroundStyle(selectedAgent.tint)
                         }
                     }
                     .disabled(
@@ -316,6 +331,8 @@ struct NewSessionSheet: View {
                 }
             }
             .onAppear {
+                guard !didInitialize else { return }
+                didInitialize = true
                 if let initialAgent {
                     selectedAgent = initialAgent
                 } else if let firstReady = store.hostOverview?.agents.first(where: { $0.controllable }) {

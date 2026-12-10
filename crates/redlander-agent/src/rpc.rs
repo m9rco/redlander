@@ -403,10 +403,18 @@ async fn dispatch(
             "session.create" => {
                 let p: SessionCreateParams = serde_json::from_value(params)?;
                 let res = manager.create_session(p.clone()).await?;
-                subscriptions
-                    .lock()
-                    .await
-                    .insert((p.agent, res.session_id.clone()));
+                let key = (p.agent, res.session_id.clone());
+                subscriptions.lock().await.insert(key.clone());
+                poll_seen.lock().await.insert(
+                    key,
+                    PollState {
+                        last_entry_id: None,
+                        last_entry_len: 0,
+                        status: SessionStatus::Running,
+                        used_tokens: 0,
+                        change_sig: 0,
+                    },
+                );
                 Ok(serde_json::to_value(res)?)
             }
 
