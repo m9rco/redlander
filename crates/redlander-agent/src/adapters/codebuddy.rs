@@ -568,9 +568,13 @@ struct WorkBuddyDbMeta {
     model: Option<String>,
     updated_at_ms: i64,
     context_usage: Option<ContextUsageInfo>,
+    archived: bool,
 }
 
-fn load_workbuddy_db_sessions(limit: usize) -> HashMap<String, WorkBuddyDbMeta> {
+fn load_workbuddy_db_sessions(
+    limit: usize,
+    include_archived: bool,
+) -> HashMap<String, WorkBuddyDbMeta> {
     let mut map = HashMap::new();
     let Ok(wb) = workbuddy_home() else {
         return map;
@@ -583,7 +587,8 @@ fn load_workbuddy_db_sessions(limit: usize) -> HashMap<String, WorkBuddyDbMeta> 
         return map;
     };
 
-    let sql = "
+    let sql = if include_archived {
+        "
         SELECT s.id,
                COALESCE(s.cwd, ''),
                COALESCE(NULLIF(s.custom_title, ''), NULLIF(s.title, ''), ''),
@@ -593,13 +598,33 @@ fn load_workbuddy_db_sessions(limit: usize) -> HashMap<String, WorkBuddyDbMeta> 
                s.context_window,
                u.used,
                u.size,
-               u.credit_json
+               u.credit_json,
+               COALESCE(s.deleted_at, 0)
         FROM sessions s
         LEFT JOIN session_usage u ON u.session_id = s.id
-        WHERE s.deleted_at IS NULL
         ORDER BY COALESCE(s.last_activity_at, s.updated_at, 0) DESC
         LIMIT ?1
-    ";
+        "
+    } else {
+        "
+        SELECT s.id,
+               COALESCE(s.cwd, ''),
+               COALESCE(NULLIF(s.custom_title, ''), NULLIF(s.title, ''), ''),
+               COALESCE(s.status, ''),
+               s.model,
+               COALESCE(s.last_activity_at, s.updated_at, 0),
+               s.context_window,
+               u.used,
+               u.size,
+               u.credit_json,
+               COALESCE(s.deleted_at, 0)
+        FROM sessions s
+        LEFT JOIN session_usage u ON u.session_id = s.id
+        WHERE s.deleted_at IS NULL OR s.deleted_at <= 0
+        ORDER BY COALESCE(s.last_activity_at, s.updated_at, 0) DESC
+        LIMIT ?1
+        "
+    };
     let Ok(mut stmt) = conn.prepare(sql) else {
         return map;
     };
@@ -614,6 +639,7 @@ fn load_workbuddy_db_sessions(limit: usize) -> HashMap<String, WorkBuddyDbMeta> 
         let used: Option<i64> = row.get(7)?;
         let size: Option<i64> = row.get(8)?;
         let credit_json: Option<String> = row.get(9)?;
+        let deleted_at: i64 = row.get::<_, i64>(10).unwrap_or(0);
 
         let status = match status_str.to_lowercase().as_str() {
             "working" | "running" | "in_progress" => SessionStatus::Running,
@@ -649,6 +675,7 @@ fn load_workbuddy_db_sessions(limit: usize) -> HashMap<String, WorkBuddyDbMeta> 
             model,
             updated_at_ms,
             context_usage,
+            archived: deleted_at > 0,
         })
     }) else {
         return map;
@@ -863,6 +890,7 @@ fn summarize_session_file(
             "codebuddy".into()
         }),
         queued_count: 0,
+        archived: wb_meta.is_some_and(|m| m.archived),
     })
 }
 
@@ -888,10 +916,11 @@ fn extract_cb_content(v: &Value) -> String {
     String::new()
 }
 
-pub fn list_sessions(limit: usize) -> Result<Vec<AgentSession>> {
+pub fn list_sessions(limit: usize, include_archived: bool) -> Result<Vec<AgentSession>> {
     let controllable = resolve_binary("codebuddy").is_some();
     let running_ids = active_ps_session_ids();
-    let wb_meta_map = load_workbuddy_db_sessions(limit.saturating_mul(3).max(80));
+    // Always load all rows so JSONL files whose WorkBuddy row is soft-deleted are properly marked archived.
+    let wb_meta_map = load_workbuddy_db_sessions(limit.saturating_mul(3).max(80), true);
     let files = find_all_session_files();
 
     let mut by_id: HashMap<String, AgentSession> = HashMap::new();
@@ -904,6 +933,9 @@ pub fn list_sessions(limit: usize) -> Result<Vec<AgentSession>> {
         let wb_meta = wb_meta_map.get(stem);
         if let Some(sess) = summarize_session_file(&file_entry, &running_ids, wb_meta, controllable)
         {
+            if sess.archived && !include_archived {
+                continue;
+            }
             match by_id.get(&sess.id) {
                 Some(existing) if existing.updated_at_ms >= sess.updated_at_ms => {}
                 _ => {
@@ -913,9 +945,12 @@ pub fn list_sessions(limit: usize) -> Result<Vec<AgentSession>> {
         }
     }
 
-    // Also include active WorkBuddy DB sessions whose JSONL wasn't in the top scan window.
+    // Also include active (or archived when requested) WorkBuddy DB sessions whose JSONL wasn't in the top scan window.
     for (id, meta) in wb_meta_map {
         if by_id.contains_key(&id) || meta.title.trim().is_empty() {
+            continue;
+        }
+        if meta.archived && !include_archived {
             continue;
         }
         let clean_model = meta.model.as_deref().map(normalize_cli_model);
@@ -940,6 +975,7 @@ pub fn list_sessions(limit: usize) -> Result<Vec<AgentSession>> {
                 context_usage: meta.context_usage,
                 source: Some("workbuddy".into()),
                 queued_count: 0,
+                archived: meta.archived,
             },
         );
     }
@@ -948,6 +984,33 @@ pub fn list_sessions(limit: usize) -> Result<Vec<AgentSession>> {
     out.sort_by_key(|s| std::cmp::Reverse(s.updated_at_ms));
     out.truncate(limit);
     Ok(out)
+}
+
+/// Archive or restore a WorkBuddy session by toggling `deleted_at` in `~/.workbuddy/workbuddy.db`.
+pub fn set_archived(session_id: &str, archived: bool) -> Result<bool> {
+    let Ok(wb) = workbuddy_home() else {
+        return Ok(false);
+    };
+    let db = wb.join("workbuddy.db");
+    if !db.is_file() {
+        return Ok(false);
+    }
+    let conn = Connection::open_with_flags(
+        &db,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("failed to open WorkBuddy DB {}", db.display()))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(2000));
+    let deleted_at: Option<i64> = if archived {
+        Some(chrono::Utc::now().timestamp_millis())
+    } else {
+        None
+    };
+    let updated = conn.execute(
+        "UPDATE sessions SET deleted_at = ?1 WHERE id = ?2",
+        rusqlite::params![deleted_at, session_id],
+    )?;
+    Ok(updated > 0)
 }
 
 fn find_session_file(session_id: &str) -> Option<SessionFileEntry> {
@@ -962,7 +1025,7 @@ fn find_session_file(session_id: &str) -> Option<SessionFileEntry> {
 pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
     let controllable = resolve_binary("codebuddy").is_some();
     let running_ids = active_ps_session_ids();
-    let wb_meta_map = load_workbuddy_db_sessions(200);
+    let wb_meta_map = load_workbuddy_db_sessions(200, true);
     let wb_meta = wb_meta_map.get(session_id);
 
     let Some(file_entry) = find_session_file(session_id) else {
@@ -984,6 +1047,7 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
                     context_usage: meta.context_usage.clone(),
                     source: Some("workbuddy".into()),
                     queued_count: 0,
+                    archived: meta.archived,
                 },
                 entries: Vec::new(),
                 queued_prompts: Vec::new(),
@@ -1182,7 +1246,7 @@ pub fn spawn_run(
     if let Some(sid) = session_id {
         if let Some(f) = find_session_file(sid) {
             use_workbuddy_dir = f.is_workbuddy;
-        } else if load_workbuddy_db_sessions(200).contains_key(sid) {
+        } else if load_workbuddy_db_sessions(200, true).contains_key(sid) {
             use_workbuddy_dir = true;
         }
         if let Ok(detail) = get_session(sid, 1) {

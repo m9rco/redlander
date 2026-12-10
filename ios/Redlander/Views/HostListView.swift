@@ -4,6 +4,7 @@ struct HostListView: View {
     @EnvironmentObject private var store: AppStore
     @State private var showPairSheet = false
     @State private var showIdentitySheet = false
+    @State private var pendingDeleteHost: HostProfile? = nil
 
     var body: some View {
         NavigationStack {
@@ -17,10 +18,10 @@ struct HostListView: View {
                                 NavigationLink(value: host) {
                                     HostRowView(host: host)
                                 }
-                                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                     Button(role: .destructive) {
                                         Haptics.notify(.warning)
-                                        store.deleteHost(host)
+                                        pendingDeleteHost = host
                                     } label: {
                                         Label("Delete", systemImage: "trash")
                                     }
@@ -70,6 +71,20 @@ struct HostListView: View {
             }
             .sheet(isPresented: $showIdentitySheet) {
                 IdentitySheet()
+            }
+            .alert("Remove Workstation?", isPresented: Binding(
+                get: { pendingDeleteHost != nil },
+                set: { if !$0 { pendingDeleteHost = nil } }
+            )) {
+                Button("Cancel", role: .cancel) { pendingDeleteHost = nil }
+                Button("Delete", role: .destructive) {
+                    if let target = pendingDeleteHost {
+                        store.deleteHost(target)
+                        pendingDeleteHost = nil
+                    }
+                }
+            } message: {
+                Text("Remove \"\(pendingDeleteHost?.name ?? "")\" from your paired hosts? You can re-pair anytime.")
             }
             .alert("Notice", isPresented: Binding(
                 get: { store.alertMessage != nil },

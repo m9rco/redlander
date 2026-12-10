@@ -392,7 +392,7 @@ pub fn list_sessions(limit: usize, include_archived: bool) -> Result<Vec<AgentSe
     let sql = if include_archived {
         "SELECT id, COALESCE(NULLIF(name,''), NULLIF(title,''), NULLIF(preview,''), first_user_message, id) AS display_title,
                 COALESCE(NULLIF(preview,''), first_user_message, title, '') AS preview_text,
-                cwd, COALESCE(updated_at_ms, updated_at * 1000) AS ts_ms, model, rollout_path, tokens_used
+                cwd, COALESCE(updated_at_ms, updated_at * 1000) AS ts_ms, model, rollout_path, tokens_used, archived
          FROM threads
          WHERE source NOT LIKE '{\"subagent\":%'
          ORDER BY ts_ms DESC
@@ -400,7 +400,7 @@ pub fn list_sessions(limit: usize, include_archived: bool) -> Result<Vec<AgentSe
     } else {
         "SELECT id, COALESCE(NULLIF(name,''), NULLIF(title,''), NULLIF(preview,''), first_user_message, id) AS display_title,
                 COALESCE(NULLIF(preview,''), first_user_message, title, '') AS preview_text,
-                cwd, COALESCE(updated_at_ms, updated_at * 1000) AS ts_ms, model, rollout_path, tokens_used
+                cwd, COALESCE(updated_at_ms, updated_at * 1000) AS ts_ms, model, rollout_path, tokens_used, archived
          FROM threads
          WHERE archived = 0 AND source NOT LIKE '{\"subagent\":%'
          ORDER BY ts_ms DESC
@@ -417,6 +417,7 @@ pub fn list_sessions(limit: usize, include_archived: bool) -> Result<Vec<AgentSe
         let model: Option<String> = row.get(5)?;
         let rollout_path: Option<String> = row.get(6)?;
         let tokens_used: Option<i64> = row.get(7)?;
+        let archived: bool = row.get::<_, i64>(8).unwrap_or(0) != 0;
         let status = if running_threads.contains(&id) {
             SessionStatus::Running
         } else {
@@ -450,6 +451,7 @@ pub fn list_sessions(limit: usize, include_archived: bool) -> Result<Vec<AgentSe
             context_usage,
             source: Some("codex".into()),
             queued_count: 0,
+            archived,
         })
     })?;
 
@@ -458,6 +460,32 @@ pub fn list_sessions(limit: usize, include_archived: bool) -> Result<Vec<AgentSe
         out.push(r?);
     }
     Ok(out)
+}
+
+/// Archive or restore a Codex thread directly in `~/.codex/state_5.sqlite`.
+pub fn set_archived(session_id: &str, archived: bool) -> Result<bool> {
+    let home = codex_home()?;
+    let state_db = home.join("state_5.sqlite");
+    if !state_db.exists() {
+        return Ok(false);
+    }
+    let conn = Connection::open_with_flags(
+        &state_db,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("failed to open Codex state DB {}", state_db.display()))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(2000));
+    let archived_int: i64 = if archived { 1 } else { 0 };
+    let archived_at: Option<i64> = if archived {
+        Some(chrono::Utc::now().timestamp())
+    } else {
+        None
+    };
+    let updated = conn.execute(
+        "UPDATE threads SET archived = ?1, archived_at = ?2 WHERE id = ?3",
+        rusqlite::params![archived_int, archived_at, session_id],
+    )?;
+    Ok(updated > 0)
 }
 
 fn load_running_thread_ids(history_db: &Path) -> std::collections::HashSet<String> {
@@ -521,6 +549,7 @@ fn list_sessions_from_index(path: &Path, limit: usize) -> Result<Vec<AgentSessio
             context_usage: None,
             source: Some("codex".into()),
             queued_count: 0,
+            archived: false,
         });
     }
     Ok(sessions)
@@ -566,6 +595,7 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
             context_usage: None,
             source: Some("codex".into()),
             queued_count: 0,
+            archived: false,
         });
 
     let history_db = home.join("thread_history_1.sqlite");

@@ -402,10 +402,12 @@ actor AgentClient {
     func listSessions(
         agent: AgentKind? = nil,
         limit: Int = 80,
+        includeArchived: Bool = false,
         maxAgeDays: Int = 30
     ) async throws -> [AgentSession] {
         var params: [String: Any] = [
             "limit": limit,
+            "include_archived": includeArchived,
             "max_age_days": maxAgeDays,
         ]
         if let agent {
@@ -414,6 +416,35 @@ actor AgentClient {
         let data = try await callRaw(method: "sessions.list", params: params)
         struct Resp: Decodable { let sessions: [AgentSession] }
         return try JSONDecoder().decode(Resp.self, from: data).sessions
+    }
+
+    func setSessionArchived(agent: AgentKind, sessionId: String, archived: Bool) async throws -> Bool {
+        let data = try await callRaw(
+            method: "session.set_archived",
+            params: [
+                "agent": agent.rawValue,
+                "session_id": sessionId,
+                "archived": archived,
+            ]
+        )
+        struct Resp: Decodable { let archived: Bool }
+        return try JSONDecoder().decode(Resp.self, from: data).archived
+    }
+
+    func readFile(
+        path: String,
+        startLine: Int? = nil,
+        endLine: Int? = nil,
+        maxBytes: Int = 512 * 1024
+    ) async throws -> FileReadResult {
+        var params: [String: Any] = [
+            "path": path,
+            "max_bytes": maxBytes,
+        ]
+        if let startLine { params["start_line"] = startLine }
+        if let endLine { params["end_line"] = endLine }
+        let data = try await callRaw(method: "file.read", params: params)
+        return try JSONDecoder().decode(FileReadResult.self, from: data)
     }
 
     func getSession(agent: AgentKind, sessionId: String, limit: Int = 150) async throws -> SessionDetail {

@@ -9,9 +9,9 @@ use anyhow::Result;
 use redlander_core::{
     crypto::EncryptedSession,
     protocol::{
-        AgentKind, SessionCreateParams, SessionGetParams, SessionListParams,
-        SessionQueueRemoveParams, SessionSendParams, SessionStatus, SessionStreamEvent,
-        SessionTargetParams, WireEnvelope,
+        AgentKind, FileReadParams, SessionArchiveParams, SessionCreateParams, SessionGetParams,
+        SessionListParams, SessionQueueRemoveParams, SessionSendParams, SessionStatus,
+        SessionStreamEvent, SessionTargetParams, WireEnvelope,
     },
 };
 use serde_json::{Value, json};
@@ -209,7 +209,7 @@ async fn dispatch(
             "ping" => Ok(json!({
                 "ts": chrono::Utc::now().timestamp_millis(),
                 "host": crate::config::default_host_name(),
-                "caps": ["deflate", "concurrent_rpc", "ring_chacha20"],
+                "caps": ["deflate", "concurrent_rpc", "ring_chacha20", "file_read", "session_archive"],
             })),
 
             "host.info" => {
@@ -351,6 +351,24 @@ async fn dispatch(
                 let res = manager
                     .send_queued_now(p.agent, &p.session_id, &p.queue_id)
                     .await?;
+                Ok(serde_json::to_value(res)?)
+            }
+
+            "session.set_archived" => {
+                let p: SessionArchiveParams = serde_json::from_value(params)?;
+                let archived = manager
+                    .set_session_archived(p.agent, &p.session_id, p.archived)
+                    .await?;
+                Ok(json!({
+                    "agent": p.agent,
+                    "session_id": p.session_id,
+                    "archived": archived,
+                }))
+            }
+
+            "file.read" => {
+                let p: FileReadParams = serde_json::from_value(params)?;
+                let res = manager.read_file(p).await?;
                 Ok(serde_json::to_value(res)?)
             }
 

@@ -21,6 +21,9 @@ struct ConversationView: View {
     @State private var newSessionAgent: AgentKind? = nil
     @State private var newSessionCwd: String? = nil
     @State private var pushedNewSession: AgentSession? = nil
+    @State private var openedWebLink: WebLinkTarget? = nil
+    @State private var openedFileLink: RemoteFileTarget? = nil
+    @State private var selectableText: String? = nil
     @FocusState private var composerFocused: Bool
 
     private var session: AgentSession {
@@ -87,6 +90,10 @@ struct ConversationView: View {
                 reconnectBanner
             }
 
+            if session.archived {
+                archivedSessionBanner
+            }
+
             if let hint = session.controlHint, !session.controllable {
                 HStack(spacing: 8) {
                     Image(systemName: "eye.fill")
@@ -102,6 +109,9 @@ struct ConversationView: View {
             }
 
             transcriptScrollArea
+                .environment(\.openURL, OpenURLAction { url in
+                    handleOpenURL(url)
+                })
 
             if !store.queuedPrompts.isEmpty {
                 MessageQueueDrawer(
@@ -189,6 +199,24 @@ struct ConversationView: View {
                 initialCwd: newSessionCwd ?? session.cwd
             ) { created in
                 pushedNewSession = created
+            }
+        }
+        .sheet(item: $openedWebLink) { target in
+            InAppSafariView(url: target.url)
+                .ignoresSafeArea()
+        }
+        .sheet(item: $openedFileLink) { target in
+            RemoteFileViewerSheet(initialTarget: target)
+                .environment(\.openURL, OpenURLAction { url in
+                    handleOpenURL(url)
+                })
+        }
+        .sheet(isPresented: Binding(
+            get: { selectableText != nil },
+            set: { if !$0 { selectableText = nil } }
+        )) {
+            if let text = selectableText {
+                SelectableTextSheet(text: text)
             }
         }
         .photosPicker(
@@ -302,6 +330,60 @@ struct ConversationView: View {
         }
     }
 
+    private var archivedSessionBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "archivebox.fill")
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Archived Session")
+                    .font(.caption.weight(.bold))
+                Text("Restore to bring it back to your active list.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button {
+                Haptics.impact(.medium)
+                Task { _ = await store.setSessionArchived(session, archived: false) }
+            } label: {
+                Label("Restore", systemImage: "arrow.uturn.backward")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.orange)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.12))
+    }
+
+    private func handleOpenURL(_ url: URL) -> OpenURLAction.Result {
+        Haptics.selection()
+        let scheme = url.scheme?.lowercased() ?? ""
+        switch scheme {
+        case "http", "https":
+            openedWebLink = WebLinkTarget(url: url)
+            return .handled
+        case "file":
+            openedFileLink = RemoteFileTarget.parse(fileURL: url)
+            return .handled
+        case "conversation":
+            let rawId = (url.host ?? "").isEmpty
+                ? url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                : (url.host ?? "")
+            if !rawId.isEmpty {
+                let target = store.resolveSession(conversationId: rawId)
+                pushedNewSession = target
+                return .handled
+            }
+            return .discarded
+        default:
+            return .systemAction
+        }
+    }
+
     private var reconnectBanner: some View {
         HStack(spacing: 8) {
             if case .connecting = store.connectionState {
@@ -351,10 +433,18 @@ struct ConversationView: View {
                             ForEach(displayItems) { item in
                                 switch item {
                                 case let .single(entry):
-                                    EntryBubbleView(entry: entry, agent: session.agent)
+                                    EntryBubbleView(
+                                        entry: entry,
+                                        agent: session.agent,
+                                        onSelectText: { text in selectableText = text }
+                                    )
                                         .id(entry.id)
                                 case let .toolGroup(gid, items):
-                                    ToolStepGroupView(entries: items, agent: session.agent)
+                                    ToolStepGroupView(
+                                        entries: items,
+                                        agent: session.agent,
+                                        onSelectText: { text in selectableText = text }
+                                    )
                                         .id(gid)
                                 }
                             }
@@ -865,6 +955,7 @@ private struct MessageQueueDrawer: View {
 private struct ToolStepGroupView: View {
     let entries: [TranscriptEntry]
     let agent: AgentKind
+    var onSelectText: ((String) -> Void)? = nil
 
     @State private var expanded = false
 
@@ -913,7 +1004,7 @@ private struct ToolStepGroupView: View {
             if expanded {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(entries) { entry in
-                        EntryBubbleView(entry: entry, agent: agent)
+                        EntryBubbleView(entry: entry, agent: agent, onSelectText: onSelectText)
                     }
                 }
                 .padding(.leading, 8)
@@ -926,6 +1017,7 @@ private struct ToolStepGroupView: View {
 private struct EntryBubbleView: View {
     let entry: TranscriptEntry
     let agent: AgentKind
+    var onSelectText: ((String) -> Void)? = nil
 
     @State private var expanded = false
     @State private var copied = false
@@ -992,6 +1084,18 @@ private struct EntryBubbleView: View {
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
                     }
+                    if let onSelectText {
+                        Button {
+                            Haptics.selection()
+                            onSelectText(entry.text)
+                        } label: {
+                            Image(systemName: "text.cursor")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Select Text")
+                    }
                     Button {
                         UIPasteboard.general.string = entry.text
                         Haptics.notify(.success)
@@ -1017,14 +1121,6 @@ private struct EntryBubbleView: View {
                         RoundedRectangle(cornerRadius: 16)
                             .stroke(Color.primary.opacity(0.05), lineWidth: 1)
                     )
-                    .contextMenu {
-                        Button {
-                            UIPasteboard.general.string = entry.text
-                            Haptics.notify(.success)
-                        } label: {
-                            Label("Copy Response", systemImage: "doc.on.doc")
-                        }
-                    }
             }
 
         case .thinking:

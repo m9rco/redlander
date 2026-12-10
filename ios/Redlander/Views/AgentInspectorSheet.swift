@@ -330,6 +330,20 @@ struct AgentInspectorSheet: View {
                     Label("Start Fresh Session in Same Workspace", systemImage: "plus.bubble.fill")
                 }
             }
+            Button {
+                Haptics.impact(.medium)
+                let targetArchived = !session.archived
+                dismiss()
+                Task { _ = await store.setSessionArchived(session, archived: targetArchived) }
+            } label: {
+                if session.archived {
+                    Label("Restore Archived Session", systemImage: "arrow.uturn.backward.circle.fill")
+                        .foregroundStyle(.green)
+                } else {
+                    Label("Archive Session", systemImage: "archivebox")
+                        .foregroundStyle(.orange)
+                }
+            }
             HStack {
                 Label("Workspace", systemImage: "folder")
                     .foregroundStyle(.secondary)

@@ -8,9 +8,9 @@ use crate::config::{config_root, current_user, default_host_name, home_dir};
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose};
 use redlander_core::protocol::{
-    AgentKind, AgentSession, AttachmentPayload, EntryKind, HostOverview, QueuedPrompt,
-    SessionCreateParams, SessionDetail, SessionRunResult, SessionSendParams, SessionStatus,
-    SessionStreamEvent, TranscriptEntry,
+    AgentKind, AgentSession, AttachmentPayload, EntryKind, FileDirEntry, FileReadParams,
+    FileReadResult, HostOverview, QueuedPrompt, SessionCreateParams, SessionDetail,
+    SessionRunResult, SessionSendParams, SessionStatus, SessionStreamEvent, TranscriptEntry,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -151,6 +151,13 @@ impl AgentManager {
                 .collect()
         };
 
+        let agv_remote_meta = if filter_agent.is_none() || filter_agent == Some(AgentKind::Agv) {
+            agv::fetch_conversation_meta_map().await
+        } else {
+            HashMap::new()
+        };
+        let local_archived = load_local_archived_set();
+
         let mut all = tokio::task::spawn_blocking(move || {
             std::thread::scope(|s| {
                 let h_codex = if filter_agent.is_none() || filter_agent == Some(AgentKind::Codex) {
@@ -158,13 +165,16 @@ impl AgentManager {
                 } else {
                     None
                 };
+                let agv_meta_ref = &agv_remote_meta;
                 let h_agv = if filter_agent.is_none() || filter_agent == Some(AgentKind::Agv) {
-                    Some(s.spawn(move || agv::list_sessions(limit).ok()))
+                    Some(s.spawn(move || {
+                        agv::list_sessions(limit, include_archived, agv_meta_ref).ok()
+                    }))
                 } else {
                     None
                 };
                 let h_cb = if filter_agent.is_none() || filter_agent == Some(AgentKind::Codebuddy) {
-                    Some(s.spawn(move || codebuddy::list_sessions(limit).ok()))
+                    Some(s.spawn(move || codebuddy::list_sessions(limit, include_archived).ok()))
                 } else {
                     None
                 };
@@ -195,6 +205,12 @@ impl AgentManager {
                 sess.status = SessionStatus::Running;
             }
             sess.queued_count = queue_counts.get(&key).copied().unwrap_or(0);
+            if local_archived.contains(&archive_store_key(sess.agent, &sess.id)) {
+                sess.archived = true;
+            }
+        }
+        if !include_archived {
+            all.retain(|s| !s.archived);
         }
         if let Some(days) = max_age_days
             && days > 0
@@ -203,6 +219,7 @@ impl AgentManager {
             all.retain(|s| {
                 s.status == SessionStatus::Running
                     || s.queued_count > 0
+                    || (include_archived && s.archived)
                     || s.updated_at_ms >= cutoff_ms
             });
         }
@@ -214,6 +231,40 @@ impl AgentManager {
         }
         all.truncate(limit);
         Ok(all)
+    }
+
+    /// Archive or restore a session across Codex, Antigravity, CodeBuddy/WorkBuddy,
+    /// plus Redlander's local fallback archive set.
+    pub async fn set_session_archived(
+        &self,
+        agent: AgentKind,
+        session_id: &str,
+        archived: bool,
+    ) -> Result<bool> {
+        let sid = session_id.to_owned();
+        let native_updated = match agent {
+            AgentKind::Codex => {
+                let s = sid.clone();
+                tokio::task::spawn_blocking(move || codex::set_archived(&s, archived)).await??
+            }
+            AgentKind::Agv => agv::set_archived(&sid, archived).await?,
+            AgentKind::Codebuddy => {
+                let s = sid.clone();
+                tokio::task::spawn_blocking(move || codebuddy::set_archived(&s, archived)).await??
+            }
+        };
+
+        // Keep local fallback archive set in sync:
+        // - Always clear local mark when restoring (`archived == false`)
+        // - Record local mark when archiving if the native store did not have a DB row
+        if !archived || !native_updated {
+            update_local_archived_set(agent, session_id, archived)?;
+        }
+        Ok(archived)
+    }
+
+    pub async fn read_file(&self, params: FileReadParams) -> Result<FileReadResult> {
+        tokio::task::spawn_blocking(move || read_host_file(params)).await?
     }
 
     pub async fn get_session(
@@ -237,9 +288,16 @@ impl AgentManager {
             .map(|q| q.iter().cloned().collect())
             .unwrap_or_default();
 
+        let agv_meta = if agent == AgentKind::Agv {
+            agv::fetch_conversation_meta_map().await
+        } else {
+            HashMap::new()
+        };
+        let local_archived = load_local_archived_set();
+
         let mut detail = tokio::task::spawn_blocking(move || match agent {
             AgentKind::Codex => codex::get_session(&sid, limit),
-            AgentKind::Agv => agv::get_session(&sid, limit),
+            AgentKind::Agv => agv::get_session(&sid, limit, &agv_meta),
             AgentKind::Codebuddy => codebuddy::get_session(&sid, limit),
         })
         .await??;
@@ -248,6 +306,9 @@ impl AgentManager {
             detail.session.status = SessionStatus::Running;
         }
         detail.session.queued_count = queued.len();
+        if local_archived.contains(&archive_store_key(agent, session_id)) {
+            detail.session.archived = true;
+        }
         detail.queued_prompts = queued;
         Ok(detail)
     }
@@ -1047,5 +1108,386 @@ fn user_entry(prompt: &str) -> TranscriptEntry {
         status: Some("sent".into()),
         timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
         model: None,
+    }
+}
+
+// MARK: - Local Archive Fallback Store
+
+fn archive_store_key(agent: AgentKind, session_id: &str) -> String {
+    format!("{}:{session_id}", agent.as_str())
+}
+
+fn local_archived_path() -> Result<PathBuf> {
+    Ok(config_root()?.join("archived_sessions.json"))
+}
+
+fn load_local_archived_set() -> HashSet<String> {
+    let Ok(path) = local_archived_path() else {
+        return HashSet::new();
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        return HashSet::new();
+    };
+    serde_json::from_slice::<HashSet<String>>(&bytes).unwrap_or_default()
+}
+
+fn update_local_archived_set(agent: AgentKind, session_id: &str, archived: bool) -> Result<()> {
+    let path = local_archived_path()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut set = load_local_archived_set();
+    let key = archive_store_key(agent, session_id);
+    if archived {
+        set.insert(key);
+    } else {
+        set.remove(&key);
+    }
+    let json = serde_json::to_vec_pretty(&set)?;
+    std::fs::write(&path, json)?;
+    Ok(())
+}
+
+// MARK: - Secure Remote Host File Reader (`file.read`)
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((h << 4) | l) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn normalize_host_path(raw: &str) -> PathBuf {
+    let mut s = raw.trim().to_owned();
+    if let Some(rest) = s.strip_prefix("file://localhost") {
+        s = rest.to_owned();
+    } else if let Some(rest) = s.strip_prefix("file://") {
+        s = rest.to_owned();
+    }
+    // Strip any URL fragment (#L10-L20) or query if caller forgot to strip it.
+    if let Some(hash) = s.find('#') {
+        s.truncate(hash);
+    }
+    s = percent_decode_utf8(&s);
+    // Normalize Windows file:///C:/... -> C:/...
+    if s.len() >= 3
+        && s.starts_with('/')
+        && s.as_bytes()[1].is_ascii_alphabetic()
+        && s.as_bytes()[2] == b':'
+    {
+        s = s[1..].to_owned();
+    }
+    if let Some(rest) = s.strip_prefix("~/")
+        && let Some(home) = home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(s)
+}
+
+fn is_blocked_secret_path(path: &std::path::Path) -> bool {
+    let lower = path.to_string_lossy().replace('\\', "/").to_lowercase();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if matches!(
+        name.as_str(),
+        "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+            | "identity.key"
+            | "device-key.pem"
+            | "ca.key"
+    ) {
+        return true;
+    }
+    if lower.contains("/.ssh/") && (name.starts_with("id_") && !name.ends_with(".pub")) {
+        return true;
+    }
+    if lower.contains("/.config/redlander/") && (name.ends_with(".key") || name.ends_with(".pem")) {
+        return true;
+    }
+    false
+}
+
+fn guess_mime_type(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("heic") => "image/heic",
+        Some("svg") => "image/svg+xml",
+        Some("md" | "markdown") => "text/markdown",
+        Some("json") => "application/json",
+        Some("yaml" | "yml") => "text/yaml",
+        Some("toml") => "text/toml",
+        Some("rs") => "text/x-rust",
+        Some("swift") => "text/x-swift",
+        Some("py") => "text/x-python",
+        Some("ts" | "tsx") => "text/typescript",
+        Some("js" | "jsx") => "text/javascript",
+        Some("sh" | "bash" | "zsh") => "text/x-shellscript",
+        Some("ps1") => "text/x-powershell",
+        Some("html" | "htm") => "text/html",
+        Some("css") => "text/css",
+        Some("pdf") => "application/pdf",
+        _ => "text/plain",
+    }
+}
+
+pub fn read_host_file(params: FileReadParams) -> Result<FileReadResult> {
+    let raw_path = normalize_host_path(&params.path);
+    anyhow::ensure!(!raw_path.as_os_str().is_empty(), "empty file path");
+    anyhow::ensure!(
+        raw_path.exists(),
+        "file not found on host: {}",
+        raw_path.display()
+    );
+    let canonical = std::fs::canonicalize(&raw_path).unwrap_or(raw_path);
+    anyhow::ensure!(
+        !is_blocked_secret_path(&canonical),
+        "refusing to read private key file: {}",
+        canonical.display()
+    );
+
+    let filename = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| canonical.display().to_string());
+    let display_path = canonical.display().to_string();
+    let meta = std::fs::metadata(&canonical)
+        .with_context(|| format!("failed to stat {}", canonical.display()))?;
+
+    if meta.is_dir() {
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(&canonical)? {
+            let Ok(entry) = entry else { continue };
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let emeta = entry.metadata().ok();
+            let is_dir = emeta.as_ref().is_some_and(|m| m.is_dir());
+            let size = emeta.as_ref().map(|m| m.len()).unwrap_or(0);
+            entries.push(FileDirEntry {
+                name,
+                path: p.display().to_string(),
+                is_directory: is_dir,
+                size_bytes: size,
+            });
+        }
+        entries.sort_by(|a, b| {
+            b.is_directory
+                .cmp(&a.is_directory)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        let truncated = entries.len() > 200;
+        entries.truncate(200);
+        return Ok(FileReadResult {
+            path: display_path,
+            filename,
+            is_directory: true,
+            is_binary: false,
+            mime_type: "inode/directory".into(),
+            size_bytes: meta.len(),
+            truncated,
+            total_lines: None,
+            start_line: None,
+            end_line: None,
+            content: None,
+            data_base64: None,
+            entries,
+        });
+    }
+
+    let mime = guess_mime_type(&canonical).to_owned();
+    let is_image = mime.starts_with("image/") && mime != "image/svg+xml";
+    if is_image {
+        let img_cap = 4 * 1024 * 1024u64;
+        anyhow::ensure!(
+            meta.len() <= img_cap,
+            "image exceeds 4 MiB preview limit ({} bytes)",
+            meta.len()
+        );
+        let bytes = std::fs::read(&canonical)?;
+        return Ok(FileReadResult {
+            path: display_path,
+            filename,
+            is_directory: false,
+            is_binary: true,
+            mime_type: mime,
+            size_bytes: meta.len(),
+            truncated: false,
+            total_lines: None,
+            start_line: None,
+            end_line: None,
+            content: None,
+            data_base64: Some(general_purpose::STANDARD.encode(&bytes)),
+            entries: Vec::new(),
+        });
+    }
+
+    let max_bytes = params.max_bytes.clamp(4096, 1024 * 1024);
+    let mut file = std::fs::File::open(&canonical)?;
+    let mut buf = Vec::new();
+    use std::io::Read as _;
+    let read_cap = (max_bytes as u64).min(meta.len()) as usize;
+    file.by_ref().take(read_cap as u64).read_to_end(&mut buf)?;
+    let probe_len = buf.len().min(4096);
+    let is_binary = buf[..probe_len].contains(&0);
+    if is_binary {
+        return Ok(FileReadResult {
+            path: display_path,
+            filename,
+            is_directory: false,
+            is_binary: true,
+            mime_type: if mime == "text/plain" {
+                "application/octet-stream".into()
+            } else {
+                mime
+            },
+            size_bytes: meta.len(),
+            truncated: meta.len() > read_cap as u64,
+            total_lines: None,
+            start_line: None,
+            end_line: None,
+            content: None,
+            data_base64: None,
+            entries: Vec::new(),
+        });
+    }
+
+    // For large text files where a line window is requested, slice around the requested line range.
+    if meta.len() > max_bytes as u64
+        && let Some(req_start) = params.start_line
+    {
+        let full = std::fs::read(&canonical).unwrap_or(buf);
+        let text = String::from_utf8_lossy(&full);
+        let lines: Vec<&str> = text.lines().collect();
+        let total = lines.len();
+        let req_end = params.end_line.unwrap_or(req_start).max(req_start);
+        let win_start = req_start.saturating_sub(120).max(1);
+        let win_end = (req_end + 120).min(total).max(win_start);
+        let slice = if total == 0 {
+            String::new()
+        } else {
+            lines[(win_start - 1)..win_end.min(total)].join("\n")
+        };
+        return Ok(FileReadResult {
+            path: display_path,
+            filename,
+            is_directory: false,
+            is_binary: false,
+            mime_type: mime,
+            size_bytes: meta.len(),
+            truncated: win_start > 1 || win_end < total,
+            total_lines: Some(total),
+            start_line: Some(win_start),
+            end_line: Some(win_end),
+            content: Some(slice),
+            data_base64: None,
+            entries: Vec::new(),
+        });
+    }
+
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let total_lines = text.lines().count();
+    Ok(FileReadResult {
+        path: display_path,
+        filename,
+        is_directory: false,
+        is_binary: false,
+        mime_type: mime,
+        size_bytes: meta.len(),
+        truncated: meta.len() > read_cap as u64,
+        total_lines: Some(total_lines),
+        start_line: Some(1),
+        end_line: Some(total_lines.max(1)),
+        content: Some(text),
+        data_base64: None,
+        entries: Vec::new(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_file_urls_and_windows_paths() {
+        assert_eq!(
+            normalize_host_path("file:///Users/marco/my%20file.md#L10-L20"),
+            PathBuf::from("/Users/marco/my file.md")
+        );
+        assert_eq!(
+            normalize_host_path("file:///C:/Users/demo/notes.txt#L5"),
+            PathBuf::from("C:/Users/demo/notes.txt")
+        );
+        assert!(is_blocked_secret_path(std::path::Path::new(
+            "/Users/marco/.ssh/id_ed25519"
+        )));
+        assert!(is_blocked_secret_path(std::path::Path::new(
+            "/Users/marco/.config/redlander/identity.key"
+        )));
+        assert!(!is_blocked_secret_path(std::path::Path::new(
+            "/Users/marco/lab/redlander/install.ps1"
+        )));
+    }
+
+    #[test]
+    fn read_host_file_reads_text_and_directory() {
+        let dir = std::env::temp_dir().join(format!("redlander-fr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("hello.rs");
+        std::fs::write(&file, "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
+
+        let res = read_host_file(FileReadParams {
+            path: format!("file://{}#L1-L2", file.display()),
+            start_line: Some(1),
+            end_line: Some(2),
+            max_bytes: 65536,
+        })
+        .unwrap();
+        assert!(!res.is_directory);
+        assert!(!res.is_binary);
+        assert_eq!(res.filename, "hello.rs");
+        assert_eq!(res.total_lines, Some(3));
+        assert!(res.content.unwrap().contains("println!"));
+
+        let dres = read_host_file(FileReadParams {
+            path: dir.display().to_string(),
+            start_line: None,
+            end_line: None,
+            max_bytes: 65536,
+        })
+        .unwrap();
+        assert!(dres.is_directory);
+        assert_eq!(dres.entries.len(), 1);
+        assert_eq!(dres.entries[0].name, "hello.rs");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

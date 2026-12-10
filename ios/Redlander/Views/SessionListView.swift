@@ -5,15 +5,20 @@ struct SessionListView: View {
     let host: HostProfile
 
     @State private var selectedFilter: AgentKind? = nil
+    @State private var showArchivedOnly = false
     @State private var searchText: String = ""
     @State private var newSessionAgent: AgentKind? = nil
     @State private var showNewSessionSheet = false
     @State private var inspectedAgent: AgentKind? = nil
     @State private var pushedSession: AgentSession?
 
+    private var baseSessions: [AgentSession] {
+        showArchivedOnly ? store.archivedSessions : store.sessions
+    }
+
     private var filteredSessions: [AgentSession] {
-        store.sessions.filter { session in
-            if let selectedFilter, session.agent != selectedFilter {
+        baseSessions.filter { session in
+            if !showArchivedOnly, let selectedFilter, session.agent != selectedFilter {
                 return false
             }
             if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -55,6 +60,35 @@ struct SessionListView: View {
                 Color.clear.frame(height: 54)
             }
 
+            if let archived = store.recentlyArchivedSession {
+                HStack(spacing: 10) {
+                    Image(systemName: "archivebox.fill")
+                        .foregroundStyle(.orange)
+                    Text("Archived \"\(archived.title)\"")
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                    Spacer(minLength: 6)
+                    Button("Restore") {
+                        Haptics.impact(.medium)
+                        Task { _ = await store.setSessionArchived(archived, archived: false) }
+                    }
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.orange)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+                .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 14))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14)
+                        .stroke(Color.orange.opacity(0.35), lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 68)
+                .frame(maxWidth: .infinity, alignment: .bottom)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
             if store.connectionState.isConnected {
                 Button {
                     Haptics.impact(.medium)
@@ -81,7 +115,11 @@ struct SessionListView: View {
         .searchable(text: $searchText, prompt: "Search sessions, models, or paths")
         .refreshable {
             Haptics.impact(.light)
-            await store.refreshSessions()
+            if showArchivedOnly {
+                await store.loadArchivedSessions()
+            } else {
+                await store.refreshSessions()
+            }
         }
         .navigationDestination(for: AgentSession.self) { session in
             ConversationView(initialSession: session)
@@ -93,7 +131,13 @@ struct SessionListView: View {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
                     Haptics.impact(.light)
-                    Task { await store.refreshSessions() }
+                    Task {
+                        if showArchivedOnly {
+                            await store.loadArchivedSessions()
+                        } else {
+                            await store.refreshSessions()
+                        }
+                    }
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
@@ -298,22 +342,34 @@ struct SessionListView: View {
                     FilterChip(
                         title: "All (\(count(for: nil)))",
                         icon: "square.grid.2x2.fill",
-                        isSelected: selectedFilter == nil,
+                        isSelected: !showArchivedOnly && selectedFilter == nil,
                         tint: .accentColor
                     ) {
                         Haptics.selection()
+                        showArchivedOnly = false
                         selectedFilter = nil
                     }
                     ForEach(AgentKind.allCases) { kind in
                         FilterChip(
                             title: "\(kind.shortBadge) (\(count(for: kind)))",
                             icon: kind.iconName,
-                            isSelected: selectedFilter == kind,
+                            isSelected: !showArchivedOnly && selectedFilter == kind,
                             tint: kind.tint
                         ) {
                             Haptics.selection()
+                            showArchivedOnly = false
                             selectedFilter = kind
                         }
+                    }
+                    FilterChip(
+                        title: store.archivedSessions.isEmpty ? "Archived" : "Archived (\(store.archivedSessions.count))",
+                        icon: "archivebox.fill",
+                        isSelected: showArchivedOnly,
+                        tint: .orange
+                    ) {
+                        Haptics.selection()
+                        showArchivedOnly = true
+                        Task { await store.loadArchivedSessions() }
                     }
                 }
             }
@@ -326,45 +382,95 @@ struct SessionListView: View {
 
     private var sessionsSection: some View {
         Section {
-            if store.isLoadingSessions && store.sessions.isEmpty {
+            if (showArchivedOnly ? store.isLoadingArchived : store.isLoadingSessions) && filteredSessions.isEmpty {
                 HStack {
                     Spacer()
-                    ProgressView("Syncing agent sessions…")
+                    ProgressView(showArchivedOnly ? "Loading archived sessions…" : "Syncing agent sessions…")
                     Spacer()
                 }
                 .padding(.vertical, 24)
             } else if filteredSessions.isEmpty {
                 ContentUnavailableView(
-                    "No Active Sessions",
-                    systemImage: "tray",
-                    description: Text("Showing sessions from the last 30 days. Tap New Session to launch a Codex, Antigravity, or CodeBuddy task.")
+                    showArchivedOnly ? "No Archived Sessions" : "No Active Sessions",
+                    systemImage: showArchivedOnly ? "archivebox" : "tray",
+                    description: Text(
+                        showArchivedOnly
+                            ? "Archived Codex, Antigravity, and CodeBuddy sessions appear here and can be restored with one tap."
+                            : "Showing sessions from the last 30 days. Tap New Session to launch a Codex, Antigravity, or CodeBuddy task."
+                    )
                 )
                 .listRowBackground(Color.clear)
             } else {
                 ForEach(filteredSessions) { session in
                     NavigationLink(value: session) {
-                        SessionRowView(session: session)
+                        SessionRowView(
+                            session: session,
+                            onRestore: session.archived ? {
+                                Haptics.impact(.medium)
+                                Task { _ = await store.setSessionArchived(session, archived: false) }
+                            } : nil
+                        )
+                    }
+                    .contextMenu {
+                        if session.archived {
+                            Button {
+                                Haptics.impact(.medium)
+                                Task { _ = await store.setSessionArchived(session, archived: false) }
+                            } label: {
+                                Label("Restore Session", systemImage: "arrow.uturn.backward.circle.fill")
+                            }
+                        } else {
+                            Button {
+                                Haptics.impact(.medium)
+                                Task { _ = await store.setSessionArchived(session, archived: true) }
+                            } label: {
+                                Label("Archive Session", systemImage: "archivebox.fill")
+                            }
+                        }
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: session.archived) {
+                        if session.archived {
+                            Button {
+                                Haptics.impact(.medium)
+                                Task { _ = await store.setSessionArchived(session, archived: false) }
+                            } label: {
+                                Label("Restore", systemImage: "arrow.uturn.backward.circle.fill")
+                            }
+                            .tint(.green)
+                        } else {
+                            Button {
+                                Haptics.impact(.medium)
+                                Task { _ = await store.setSessionArchived(session, archived: true) }
+                            } label: {
+                                Label("Archive", systemImage: "archivebox.fill")
+                            }
+                            .tint(.orange)
+                        }
                     }
                 }
             }
         } header: {
             HStack {
-                Text("Sessions (\(filteredSessions.count))")
+                Text(showArchivedOnly ? "Archived Sessions (\(filteredSessions.count))" : "Sessions (\(filteredSessions.count))")
                 Spacer()
-                if store.isLoadingSessions {
+                if showArchivedOnly ? store.isLoadingArchived : store.isLoadingSessions {
                     ProgressView().scaleEffect(0.75)
                 }
             }
         } footer: {
-            HStack {
-                Text(store.includeOlderSessions ? "Showing all history" : "Active within last 30 days")
-                Spacer()
-                Button(store.includeOlderSessions ? "Recent 30d only" : "Show older") {
-                    Haptics.selection()
-                    store.includeOlderSessions.toggle()
-                    Task { await store.refreshSessions() }
+            if showArchivedOnly {
+                Text("Swipe left or tap Restore on any archived session to return it to your active list.")
+            } else {
+                HStack {
+                    Text(store.includeOlderSessions ? "Showing all history" : "Active within last 30 days")
+                    Spacer()
+                    Button(store.includeOlderSessions ? "Recent 30d only" : "Show older") {
+                        Haptics.selection()
+                        store.includeOlderSessions.toggle()
+                        Task { await store.refreshSessions() }
+                    }
+                    .font(.caption2.weight(.semibold))
                 }
-                .font(.caption2.weight(.semibold))
             }
         }
     }
@@ -532,8 +638,10 @@ private struct FilterChip: View {
 
 private struct SessionRowView: View {
     let session: AgentSession
+    var onRestore: (() -> Void)? = nil
 
     private var accentBarColor: Color {
+        if session.archived { return .orange.opacity(0.65) }
         switch session.status {
         case .running: return .orange
         case .error: return .red
@@ -582,6 +690,15 @@ private struct SessionRowView: View {
                         Label("Error", systemImage: "exclamationmark.circle.fill")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.red)
+                    }
+
+                    if session.archived {
+                        Label("Archived", systemImage: "archivebox.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.14), in: Capsule())
+                            .foregroundStyle(.orange)
                     }
 
                     if session.queuedCount > 0 {
@@ -636,7 +753,17 @@ private struct SessionRowView: View {
 
                     Spacer(minLength: 4)
 
-                    if let ctx = session.contextUsage, ctx.usedTokens > 0 {
+                    if let onRestore, session.archived {
+                        Button(action: onRestore) {
+                            Label("Restore", systemImage: "arrow.uturn.backward")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.green.opacity(0.16), in: Capsule())
+                                .foregroundStyle(.green)
+                        }
+                        .buttonStyle(.borderless)
+                    } else if let ctx = session.contextUsage, ctx.usedTokens > 0 {
                         ContextMiniMeter(context: ctx)
                     }
                 }

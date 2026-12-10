@@ -78,7 +78,7 @@ struct RichMessageView: View {
                 switch block {
                 case let .heading(_, level, content):
                     VStack(alignment: .leading, spacing: 4) {
-                        inlineMarkdown(content)
+                        inlineMarkdownView(content)
                             .font(headingFont(level))
                             .foregroundStyle(isUserBubble ? .white : .primary)
                         if level == 1 {
@@ -89,7 +89,7 @@ struct RichMessageView: View {
                     .padding(.top, level <= 2 ? 5 : 2)
 
                 case let .paragraph(_, content):
-                    inlineMarkdown(content)
+                    inlineMarkdownView(content)
                         .font(.callout)
                         .foregroundStyle(isUserBubble ? .white : .primary)
                         .lineSpacing(3)
@@ -99,7 +99,7 @@ struct RichMessageView: View {
                         Text(indent > 0 ? "◦" : "•")
                             .font(.callout.weight(.bold))
                             .foregroundStyle(isUserBubble ? .white.opacity(0.85) : .accentColor)
-                        inlineMarkdown(content)
+                        inlineMarkdownView(content)
                             .font(.callout)
                             .foregroundStyle(isUserBubble ? .white : .primary)
                             .lineSpacing(2.5)
@@ -111,7 +111,7 @@ struct RichMessageView: View {
                         Text(number)
                             .font(.callout.weight(.semibold).monospacedDigit())
                             .foregroundStyle(isUserBubble ? .white.opacity(0.9) : .secondary)
-                        inlineMarkdown(content)
+                        inlineMarkdownView(content)
                             .font(.callout)
                             .foregroundStyle(isUserBubble ? .white : .primary)
                             .lineSpacing(2.5)
@@ -127,7 +127,7 @@ struct RichMessageView: View {
                                     ? .white
                                     : (checked ? .green : .secondary)
                             )
-                        inlineMarkdown(content)
+                        inlineMarkdownView(content)
                             .font(.callout)
                             .foregroundStyle(isUserBubble ? .white : .primary)
                             .strikethrough(checked, color: .secondary)
@@ -145,7 +145,7 @@ struct RichMessageView: View {
                                     .font(.caption.weight(.bold))
                                     .foregroundStyle(accent)
                             }
-                            inlineMarkdown(content)
+                            inlineMarkdownView(content)
                                 .font(.callout)
                                 .foregroundStyle(isUserBubble ? .white.opacity(0.92) : .secondary)
                                 .lineSpacing(2.5)
@@ -178,7 +178,6 @@ struct RichMessageView: View {
             }
         }
         .tint(isUserBubble ? .white.opacity(0.95) : .accentColor)
-        .textSelection(.enabled)
         .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -191,24 +190,117 @@ struct RichMessageView: View {
         }
     }
 
-    private func inlineMarkdown(_ raw: String) -> Text {
-        Self.renderInlineMarkdown(raw)
+    @ViewBuilder
+    private func inlineMarkdownView(_ raw: String) -> some View {
+        let rendered = Self.buildInlineMarkdown(raw, isUserBubble: isUserBubble)
+        if rendered.hasLinks {
+            // Avoid `.textSelection(.enabled)` on Text containing links because iOS SwiftUI
+            // text-selection gestures can swallow single-tap OpenURL actions on inline links.
+            rendered.text
+        } else {
+            rendered.text
+                .textSelection(.enabled)
+        }
     }
 
-    static func renderInlineMarkdown(_ raw: String) -> Text {
+    static func renderInlineMarkdown(_ raw: String, isUserBubble: Bool = false) -> Text {
+        buildInlineMarkdown(raw, isUserBubble: isUserBubble).text
+    }
+
+    private static let linkDetector: NSDataDetector? = try? NSDataDetector(
+        types: NSTextCheckingResult.CheckingType.link.rawValue
+    )
+
+    private static let markdownLinkRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\[([^\]]+)\]\(([^)\s]+(?:\s+[^)]+)*)\)"#,
+        options: []
+    )
+
+    /// Ensures unencoded spaces, Windows backslashes, or non-ASCII paths inside `[label](url)`
+    /// are percent-encoded before `AttributedString(markdown:)` parses them.
+    private static func sanitizeMarkdownLinks(_ raw: String) -> String {
+        guard let regex = markdownLinkRegex else { return raw }
+        let ns = raw as NSString
+        let matches = regex.matches(in: raw, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return raw }
+
+        var result = raw
+        for match in matches.reversed() {
+            guard match.numberOfRanges >= 3 else { continue }
+            let targetRange = match.range(at: 2)
+            guard let swiftRange = Range(targetRange, in: result) else { continue }
+            let rawTarget = String(result[swiftRange])
+            if rawTarget.hasPrefix("file://") || rawTarget.hasPrefix("http://") || rawTarget.hasPrefix("https://") || rawTarget.hasPrefix("conversation://") {
+                var normalized = rawTarget
+                if normalized.hasPrefix("file://") {
+                    normalized = normalized.replacingOccurrences(of: "\\", with: "/")
+                }
+                if URL(string: normalized) == nil {
+                    var allowed = CharacterSet.urlQueryAllowed
+                    allowed.insert(charactersIn: ":/#?&=%@+.-_~")
+                    if let encoded = normalized.addingPercentEncoding(withAllowedCharacters: allowed) {
+                        result.replaceSubrange(swiftRange, with: encoded)
+                    }
+                } else if normalized != rawTarget {
+                    result.replaceSubrange(swiftRange, with: normalized)
+                }
+            }
+        }
+        return result
+    }
+
+    static func buildInlineMarkdown(_ raw: String, isUserBubble: Bool = false) -> (text: Text, hasLinks: Bool) {
+        let prepared = sanitizeMarkdownLinks(raw)
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace
         )
-        if var attr = try? AttributedString(markdown: raw, options: options) {
+        if var attr = try? AttributedString(markdown: prepared, options: options) {
+            var hasLinks = false
+
+            // Auto-link bare http(s):// URLs inside non-code runs that aren't already linked.
+            if let detector = linkDetector {
+                let plain = String(attr.characters)
+                let nsPlain = plain as NSString
+                let matches = detector.matches(
+                    in: plain,
+                    options: [],
+                    range: NSRange(location: 0, length: nsPlain.length)
+                )
+                for match in matches {
+                    guard let url = match.url,
+                          let scheme = url.scheme?.lowercased(),
+                          scheme == "http" || scheme == "https",
+                          let strRange = Range(match.range, in: plain),
+                          let attrStart = AttributedString.Index(strRange.lowerBound, within: attr),
+                          let attrEnd = AttributedString.Index(strRange.upperBound, within: attr)
+                    else {
+                        continue
+                    }
+                    let sliceRange = attrStart..<attrEnd
+                    let existing = attr[sliceRange]
+                    let isCodeOrLinked = existing.runs.contains {
+                        $0.link != nil || $0.inlinePresentationIntent?.contains(.code) == true
+                    }
+                    if !isCodeOrLinked {
+                        attr[sliceRange].link = url
+                    }
+                }
+            }
+
             for run in attr.runs {
                 if run.inlinePresentationIntent?.contains(.code) == true {
                     attr[run.range].font = .system(.footnote, design: .monospaced)
                     attr[run.range].backgroundColor = Color.primary.opacity(0.08)
                 }
+                if run.link != nil {
+                    hasLinks = true
+                    attr[run.range].underlineStyle = .single
+                    attr[run.range].foregroundColor = isUserBubble ? Color.white : Color.accentColor
+                }
             }
-            return Text(attr)
+            return (Text(attr), hasLinks)
         }
-        return Text(raw)
+        return (Text(raw), false)
     }
 
     // MARK: - Block Markdown Parser
@@ -472,6 +564,7 @@ struct RichMessageView: View {
 // MARK: - Responsive Markdown Table (Aligned Grid + Mobile Card View + Full-Screen Sheet)
 
 private struct MarkdownTableCard: View {
+    @Environment(\.openURL) private var openURL
     let headers: [String]
     let rows: [[String]]
     let alignments: [HorizontalAlignment]
@@ -644,6 +737,7 @@ private struct MarkdownTableCard: View {
             }
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
+            .environment(\.openURL, openURL)
         }
     }
 

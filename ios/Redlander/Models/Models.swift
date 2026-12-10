@@ -538,6 +538,7 @@ struct AgentSession: Codable, Identifiable, Hashable {
     var contextUsage: ContextUsageInfo?
     var source: String?
     var queuedCount: Int
+    var archived: Bool
 
     enum CodingKeys: String, CodingKey {
         case id, agent, title, preview, cwd, status, model
@@ -548,6 +549,7 @@ struct AgentSession: Codable, Identifiable, Hashable {
         case contextUsage = "context_usage"
         case source
         case queuedCount = "queued_count"
+        case archived
     }
 
     init(
@@ -564,7 +566,8 @@ struct AgentSession: Codable, Identifiable, Hashable {
         controlHint: String?,
         contextUsage: ContextUsageInfo? = nil,
         source: String? = nil,
-        queuedCount: Int = 0
+        queuedCount: Int = 0,
+        archived: Bool = false
     ) {
         self.id = id
         self.agent = agent
@@ -580,6 +583,7 @@ struct AgentSession: Codable, Identifiable, Hashable {
         self.contextUsage = contextUsage
         self.source = source
         self.queuedCount = queuedCount
+        self.archived = archived
     }
 
     init(from decoder: Decoder) throws {
@@ -598,6 +602,7 @@ struct AgentSession: Codable, Identifiable, Hashable {
         contextUsage = try c.decodeIfPresent(ContextUsageInfo.self, forKey: .contextUsage)
         source = try c.decodeIfPresent(String.self, forKey: .source)
         queuedCount = try c.decodeIfPresent(Int.self, forKey: .queuedCount) ?? 0
+        archived = try c.decodeIfPresent(Bool.self, forKey: .archived) ?? false
     }
 
     var shortCwd: String {
@@ -732,4 +737,117 @@ struct PairingReply: Decodable {
     let ready: Bool?
     let phone_key: String?
     let error: String?
+}
+
+// MARK: - Remote File Preview & Link Models
+
+struct FileDirEntry: Codable, Identifiable, Hashable {
+    var id: String { path }
+    let name: String
+    let path: String
+    let isDirectory: Bool
+    let sizeBytes: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case name, path
+        case isDirectory = "is_directory"
+        case sizeBytes = "size_bytes"
+    }
+}
+
+struct FileReadResult: Codable, Hashable {
+    let path: String
+    let filename: String
+    let isDirectory: Bool
+    let isBinary: Bool
+    let mimeType: String
+    let sizeBytes: UInt64
+    let truncated: Bool
+    let totalLines: Int?
+    let startLine: Int?
+    let endLine: Int?
+    let content: String?
+    let dataBase64: String?
+    let entries: [FileDirEntry]
+
+    enum CodingKeys: String, CodingKey {
+        case path, filename, truncated, content, entries
+        case isDirectory = "is_directory"
+        case isBinary = "is_binary"
+        case mimeType = "mime_type"
+        case sizeBytes = "size_bytes"
+        case totalLines = "total_lines"
+        case startLine = "start_line"
+        case endLine = "end_line"
+        case dataBase64 = "data_base64"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        path = try c.decode(String.self, forKey: .path)
+        filename = try c.decode(String.self, forKey: .filename)
+        isDirectory = try c.decodeIfPresent(Bool.self, forKey: .isDirectory) ?? false
+        isBinary = try c.decodeIfPresent(Bool.self, forKey: .isBinary) ?? false
+        mimeType = try c.decodeIfPresent(String.self, forKey: .mimeType) ?? "text/plain"
+        sizeBytes = try c.decodeIfPresent(UInt64.self, forKey: .sizeBytes) ?? 0
+        truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+        totalLines = try c.decodeIfPresent(Int.self, forKey: .totalLines)
+        startLine = try c.decodeIfPresent(Int.self, forKey: .startLine)
+        endLine = try c.decodeIfPresent(Int.self, forKey: .endLine)
+        content = try c.decodeIfPresent(String.self, forKey: .content)
+        dataBase64 = try c.decodeIfPresent(String.self, forKey: .dataBase64)
+        entries = try c.decodeIfPresent([FileDirEntry].self, forKey: .entries) ?? []
+    }
+}
+
+struct WebLinkTarget: Identifiable, Hashable {
+    let id = UUID()
+    let url: URL
+}
+
+struct RemoteFileTarget: Identifiable, Hashable {
+    let id = UUID()
+    let path: String
+    let startLine: Int?
+    let endLine: Int?
+
+    var displayName: String {
+        let norm = path.replacingOccurrences(of: "\\", with: "/")
+        return norm.split(separator: "/").last.map(String.init) ?? path
+    }
+
+    static func parse(fileURL: URL) -> RemoteFileTarget {
+        var rawPath = fileURL.path
+        if rawPath.isEmpty {
+            let abs = fileURL.absoluteString
+            if let stripped = abs.components(separatedBy: "#").first {
+                rawPath = stripped
+                    .replacingOccurrences(of: "file://localhost", with: "")
+                    .replacingOccurrences(of: "file://", with: "")
+                    .removingPercentEncoding ?? stripped
+            }
+        }
+        // Normalize Windows /C:/Users/... -> C:/Users/...
+        let chars = Array(rawPath)
+        if chars.count >= 3, chars[0] == "/", chars[1].isLetter, chars[2] == ":" {
+            rawPath = String(rawPath.dropFirst())
+        }
+
+        var startLine: Int? = nil
+        var endLine: Int? = nil
+        if let frag = fileURL.fragment?.trimmingCharacters(in: .whitespacesAndNewlines), !frag.isEmpty {
+            // Supports #L10, #L10-L25, #L10-25, #10-25
+            let clean = frag.replacingOccurrences(of: "L", with: "", options: .caseInsensitive)
+            let parts = clean.split(separator: "-")
+            if let s = parts.first.flatMap({ Int($0) }), s > 0 {
+                startLine = s
+                if parts.count >= 2, let e = Int(parts[1]), e >= s {
+                    endLine = e
+                } else {
+                    endLine = s
+                }
+            }
+        }
+        return RemoteFileTarget(path: rawPath, startLine: startLine, endLine: endLine)
+    }
 }

@@ -28,9 +28,13 @@ final class AppStore: ObservableObject {
     @Published var hostOverview: HostOverview?
     @Published var workspaces: [String] = []
     @Published var sessions: [AgentSession] = []
+    @Published var archivedSessions: [AgentSession] = []
     @Published var isLoadingSessions = false
+    @Published var isLoadingArchived = false
     /// By default only sessions active within the last 30 days are surfaced.
     @Published var includeOlderSessions = false
+    /// Non-nil for a few seconds after archiving a session so the user can 1-tap Undo/Restore.
+    @Published var recentlyArchivedSession: AgentSession?
 
     @Published var activeSession: AgentSession?
     @Published var entries: [TranscriptEntry] = []
@@ -212,6 +216,8 @@ final class AppStore: ObservableObject {
         if switchingHost || !preserveSessionState {
             hostOverview = cachedOverviewByHost[latestHost.id]
             sessions = cachedSessionsByHost[latestHost.id] ?? []
+            archivedSessions = []
+            recentlyArchivedSession = nil
             workspaces = []
             activeSession = nil
             entries = []
@@ -336,6 +342,7 @@ final class AppStore: ObservableObject {
             async let listTask = client.listSessions(
                 agent: agent,
                 limit: 80,
+                includeArchived: false,
                 maxAgeDays: effectiveMaxAgeDays
             )
             let (latency, info, list) = try await (pingTask, infoTask, listTask)
@@ -353,6 +360,120 @@ final class AppStore: ObservableObject {
                 alertMessage = "Failed to refresh sessions: \(error.localizedDescription)"
             }
         }
+    }
+
+    func loadArchivedSessions() async {
+        guard connectionState.isConnected else { return }
+        isLoadingArchived = true
+        defer { isLoadingArchived = false }
+        do {
+            let list = try await client.listSessions(
+                limit: 160,
+                includeArchived: true,
+                maxAgeDays: 0
+            )
+            archivedSessions = list.filter(\.archived)
+        } catch {
+            alertMessage = "Failed to load archived sessions: \(error.localizedDescription)"
+        }
+    }
+
+    @discardableResult
+    func setSessionArchived(_ session: AgentSession, archived: Bool) async -> Bool {
+        var updated = session
+        updated.archived = archived
+
+        // Optimistic UI update so archive / restore feels instantaneous.
+        if archived {
+            sessions.removeAll { $0.id == session.id && $0.agent == session.agent }
+            archivedSessions.removeAll { $0.id == session.id && $0.agent == session.agent }
+            archivedSessions.insert(updated, at: 0)
+            recentlyArchivedSession = updated
+        } else {
+            archivedSessions.removeAll { $0.id == session.id && $0.agent == session.agent }
+            if !sessions.contains(where: { $0.id == session.id && $0.agent == session.agent }) {
+                sessions.append(updated)
+                sessions.sort { $0.updatedAtMs > $1.updatedAtMs }
+            } else {
+                updateSessionInList(updated)
+            }
+            if recentlyArchivedSession?.id == session.id && recentlyArchivedSession?.agent == session.agent {
+                recentlyArchivedSession = nil
+            }
+        }
+        if activeSession?.id == session.id && activeSession?.agent == session.agent {
+            activeSession = updated
+        }
+
+        do {
+            _ = try await client.setSessionArchived(
+                agent: session.agent,
+                sessionId: session.id,
+                archived: archived
+            )
+            if let hid = activeHost?.id {
+                cachedSessionsByHost[hid] = sessions
+            }
+            Haptics.notify(.success)
+            if archived {
+                let capturedId = session.id
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 6_500_000_000)
+                    if self?.recentlyArchivedSession?.id == capturedId {
+                        self?.recentlyArchivedSession = nil
+                    }
+                }
+            }
+            return true
+        } catch {
+            // Revert optimistic state on failure.
+            if archived {
+                archivedSessions.removeAll { $0.id == session.id && $0.agent == session.agent }
+                sessions.append(session)
+                sessions.sort { $0.updatedAtMs > $1.updatedAtMs }
+                if recentlyArchivedSession?.id == session.id {
+                    recentlyArchivedSession = nil
+                }
+            } else {
+                sessions.removeAll { $0.id == session.id && $0.agent == session.agent }
+                archivedSessions.insert(session, at: 0)
+            }
+            if activeSession?.id == session.id && activeSession?.agent == session.agent {
+                activeSession = session
+            }
+            alertMessage = "Failed to \(archived ? "archive" : "restore") session: \(error.localizedDescription)"
+            Haptics.notify(.error)
+            return false
+        }
+    }
+
+    func readRemoteFile(
+        path: String,
+        startLine: Int? = nil,
+        endLine: Int? = nil
+    ) async throws -> FileReadResult {
+        try await client.readFile(path: path, startLine: startLine, endLine: endLine)
+    }
+
+    func resolveSession(conversationId: String) -> AgentSession {
+        if let existing = sessions.first(where: { $0.id == conversationId })
+            ?? archivedSessions.first(where: { $0.id == conversationId })
+        {
+            return existing
+        }
+        return AgentSession(
+            id: conversationId,
+            agent: .agv,
+            title: conversationId,
+            preview: "",
+            cwd: "",
+            status: .idle,
+            model: nil,
+            updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
+            messageCount: 0,
+            controllable: runtimeInfo(for: .agv)?.controllable ?? false,
+            controlHint: nil
+        )
     }
 
     // MARK: - Runtime Models & Quota Helpers

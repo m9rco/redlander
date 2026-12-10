@@ -162,6 +162,8 @@ pub struct AgentSession {
     pub source: Option<String>,
     #[serde(default)]
     pub queued_count: usize,
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,6 +327,60 @@ pub struct SessionQueueRemoveParams {
     pub agent: AgentKind,
     pub session_id: String,
     pub queue_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionArchiveParams {
+    pub agent: AgentKind,
+    pub session_id: String,
+    pub archived: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FileReadParams {
+    pub path: String,
+    #[serde(default)]
+    pub start_line: Option<usize>,
+    #[serde(default)]
+    pub end_line: Option<usize>,
+    #[serde(default = "default_file_max_bytes")]
+    pub max_bytes: usize,
+}
+
+fn default_file_max_bytes() -> usize {
+    512 * 1024
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FileDirEntry {
+    pub name: String,
+    pub path: String,
+    pub is_directory: bool,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FileReadResult {
+    pub path: String,
+    pub filename: String,
+    pub is_directory: bool,
+    pub is_binary: bool,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_lines: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<FileDirEntry>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

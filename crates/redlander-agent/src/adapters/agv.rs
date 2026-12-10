@@ -20,11 +20,12 @@ use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{BufRead, BufReader as StdBufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::Stdio,
+    time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -398,79 +399,258 @@ fn open_ro(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-pub fn list_sessions(limit: usize) -> Result<Vec<AgentSession>> {
-    let db = agv_home()?.join("conversation_summaries.db");
-    if !db.exists() {
-        return Ok(Vec::new());
+fn local_http_client(timeout_ms: u64) -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(timeout_ms))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AgvRemoteConvMeta {
+    pub title: String,
+    pub summary: String,
+    pub archived: bool,
+    pub running: bool,
+    pub updated_at_ms: i64,
+}
+
+/// Fetches archived & live metadata for Antigravity conversations from the local daemon hub.
+pub async fn fetch_conversation_meta_map() -> HashMap<String, AgvRemoteConvMeta> {
+    let mut map = HashMap::new();
+    let Some(bridge) = load_bridge_config() else {
+        return map;
+    };
+    let client = local_http_client(1200);
+    let url = format!(
+        "http://{}/product.v1.ConversationService/ListConversations",
+        bridge.ls_address
+    );
+    let resp = match client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("Connect-Protocol-Version", "1")
+        .header("x-antigravity-csrf-token", &bridge.csrf_token)
+        .json(&json!({ "pageSize": 100, "includeArchived": true }))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        _ => return map,
+    };
+    let Ok(data) = resp.json::<Value>().await else {
+        return map;
+    };
+    let Some(convs) = data.get("conversations").and_then(|x| x.as_array()) else {
+        return map;
+    };
+    for c in convs {
+        let Some(id) = c.get("id").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        let ann = c.get("annotations");
+        let st = c.get("state");
+        let archived = ann
+            .and_then(|a| a.get("archived"))
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        let title = ann
+            .and_then(|a| a.get("title"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let summary = st
+            .and_then(|s| s.get("summary"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let running = st
+            .and_then(|s| s.get("runState"))
+            .and_then(|x| x.as_str())
+            .is_some_and(|r| r.contains("RUNNING"));
+        let updated_at_ms = st
+            .and_then(|s| s.get("updateTime"))
+            .and_then(|x| x.as_str())
+            .map(parse_sqlite_timestamp_ms)
+            .unwrap_or(0);
+        map.insert(
+            id.to_owned(),
+            AgvRemoteConvMeta {
+                title,
+                summary,
+                archived,
+                running,
+                updated_at_ms,
+            },
+        );
     }
+    map
+}
+
+/// Archive or restore an Antigravity conversation via `ConversationService/UpdateConversation`.
+pub async fn set_archived(session_id: &str, archived: bool) -> Result<bool> {
+    let Some(bridge) = load_bridge_config() else {
+        return Ok(false);
+    };
+    let client = local_http_client(4000);
+    let url = format!(
+        "http://{}/product.v1.ConversationService/UpdateConversation",
+        bridge.ls_address
+    );
+    let resp = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("Connect-Protocol-Version", "1")
+        .header("x-antigravity-csrf-token", &bridge.csrf_token)
+        .json(&json!({
+            "conversationId": session_id,
+            "annotations": { "archived": archived }
+        }))
+        .send()
+        .await
+        .context("failed to call Antigravity ConversationService/UpdateConversation")?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        bail!("Antigravity UpdateConversation returned {status}: {text}");
+    }
+    Ok(true)
+}
+
+pub fn list_sessions(
+    limit: usize,
+    include_archived: bool,
+    remote_meta: &HashMap<String, AgvRemoteConvMeta>,
+) -> Result<Vec<AgentSession>> {
+    let db = agv_home()?.join("conversation_summaries.db");
     let runtime = detect();
-    let conn = open_ro(&db)?;
-    let mut stmt = conn.prepare(
-        "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, not_fully_idle
-         FROM conversation_summaries
-         WHERE parent_conversation_id = ''
-         ORDER BY last_modified_time DESC
-         LIMIT ?1",
-    )?;
+    let mut out = Vec::new();
+    let mut seen_ids = HashSet::new();
 
-    let rows = stmt.query_map([limit as i64], |row| {
-        let id: String = row.get(0)?;
-        let title: String = row.get(1)?;
-        let preview: String = row.get(2)?;
-        let step_count: i64 = row.get(3)?;
-        let modified: String = row.get(4)?;
-        let workspace_uris: String = row.get(5)?;
-        let status_str: String = row.get(6)?;
-        let not_fully_idle: i64 = row.get(7).unwrap_or(0);
+    if db.exists() {
+        let conn = open_ro(&db)?;
+        let mut stmt = conn.prepare(
+            "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, not_fully_idle
+             FROM conversation_summaries
+             WHERE parent_conversation_id = ''
+             ORDER BY last_modified_time DESC
+             LIMIT ?1",
+        )?;
 
-        let cwd = parse_first_workspace(&workspace_uris);
-        let updated_at_ms = parse_sqlite_timestamp_ms(&modified);
-        let status = if status_str.contains("RUNNING") || not_fully_idle != 0 {
-            SessionStatus::Running
-        } else if status_str.contains("ERROR") || status_str.contains("FAILED") {
-            SessionStatus::Error
-        } else {
-            SessionStatus::Idle
-        };
+        let rows = stmt.query_map([(limit.saturating_mul(2).max(100)) as i64], |row| {
+            let id: String = row.get(0)?;
+            let title: String = row.get(1)?;
+            let preview: String = row.get(2)?;
+            let step_count: i64 = row.get(3)?;
+            let modified: String = row.get(4)?;
+            let workspace_uris: String = row.get(5)?;
+            let status_str: String = row.get(6)?;
+            let not_fully_idle: i64 = row.get(7).unwrap_or(0);
 
-        let display_title = if title.trim().is_empty() {
-            if preview.trim().is_empty() {
-                id.clone()
+            let cwd = parse_first_workspace(&workspace_uris);
+            let updated_at_ms = parse_sqlite_timestamp_ms(&modified);
+            let rmeta = remote_meta.get(&id);
+            let archived = rmeta.is_some_and(|m| m.archived);
+            let status = if status_str.contains("RUNNING")
+                || not_fully_idle != 0
+                || rmeta.is_some_and(|m| m.running)
+            {
+                SessionStatus::Running
+            } else if status_str.contains("ERROR") || status_str.contains("FAILED") {
+                SessionStatus::Error
             } else {
+                SessionStatus::Idle
+            };
+
+            let display_title = if let Some(m) = rmeta.filter(|m| !m.title.trim().is_empty()) {
+                m.title.clone()
+            } else if !title.trim().is_empty() {
+                title
+            } else if let Some(m) = rmeta.filter(|m| !m.summary.trim().is_empty()) {
+                m.summary.clone()
+            } else if !preview.trim().is_empty() {
                 preview.clone()
+            } else {
+                id.clone()
+            };
+
+            let (model, context_usage) = read_transcript_telemetry(&id);
+
+            Ok(AgentSession {
+                id,
+                agent: AgentKind::Agv,
+                title: compact_title(&display_title, 72),
+                preview: compact_title(&preview, 140),
+                cwd,
+                status,
+                model,
+                updated_at_ms,
+                message_count: step_count.max(0) as usize,
+                controllable: runtime.controllable,
+                control_hint: if runtime.controllable {
+                    None
+                } else {
+                    Some("Run deploy/antigravity/sidecar-bridge.sh from Antigravity or install agy/google-antigravity to send messages remotely.".into())
+                },
+                context_usage,
+                source: Some("antigravity".into()),
+                queued_count: 0,
+                archived,
+            })
+        })?;
+
+        for r in rows {
+            let sess = r?;
+            seen_ids.insert(sess.id.clone());
+            if !sess.archived || include_archived {
+                out.push(sess);
             }
+        }
+    }
+
+    // Also surface any conversation known to ConversationService (including archived ones
+    // that may have been evicted from conversation_summaries.db).
+    for (id, m) in remote_meta {
+        if seen_ids.contains(id) {
+            continue;
+        }
+        if m.archived && !include_archived {
+            continue;
+        }
+        let display_title = if !m.title.trim().is_empty() {
+            m.title.clone()
+        } else if !m.summary.trim().is_empty() {
+            m.summary.clone()
         } else {
-            title
+            id.clone()
         };
-
-        let (model, context_usage) = read_transcript_telemetry(&id);
-
-        Ok(AgentSession {
-            id,
+        let (model, context_usage) = read_transcript_telemetry(id);
+        out.push(AgentSession {
+            id: id.clone(),
             agent: AgentKind::Agv,
             title: compact_title(&display_title, 72),
-            preview: compact_title(&preview, 140),
-            cwd,
-            status,
-            model,
-            updated_at_ms,
-            message_count: step_count.max(0) as usize,
-            controllable: runtime.controllable,
-            control_hint: if runtime.controllable {
-                None
+            preview: compact_title(&m.summary, 140),
+            cwd: String::new(),
+            status: if m.running {
+                SessionStatus::Running
             } else {
-                Some("Run deploy/antigravity/sidecar-bridge.sh from Antigravity or install agy/google-antigravity to send messages remotely.".into())
+                SessionStatus::Idle
             },
+            model,
+            updated_at_ms: m.updated_at_ms,
+            message_count: 0,
+            controllable: runtime.controllable,
+            control_hint: None,
             context_usage,
             source: Some("antigravity".into()),
             queued_count: 0,
-        })
-    })?;
-
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
+            archived: m.archived,
+        });
     }
+
+    out.sort_by_key(|a| std::cmp::Reverse(a.updated_at_ms));
+    out.truncate(limit);
     Ok(out)
 }
 
@@ -538,8 +718,12 @@ pub fn change_signature(session_id: &str) -> u64 {
     (meta.len() << 20) ^ mtime
 }
 
-pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
-    let sessions = list_sessions(200)?;
+pub fn get_session(
+    session_id: &str,
+    limit: usize,
+    remote_meta: &HashMap<String, AgvRemoteConvMeta>,
+) -> Result<SessionDetail> {
+    let sessions = list_sessions(200, true, remote_meta)?;
     let runtime = detect();
     let mut session = sessions
         .into_iter()
@@ -559,6 +743,7 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
             context_usage: None,
             source: Some("antigravity".into()),
             queued_count: 0,
+            archived: remote_meta.get(session_id).is_some_and(|m| m.archived),
         });
 
     if session.model.is_none() || session.context_usage.is_none() {
@@ -781,7 +966,7 @@ pub async fn create_conversation(
     run_id: String,
 ) -> Result<String> {
     if let Some(bridge) = load_bridge_config() {
-        let client = reqwest::Client::new();
+        let client = local_http_client(15_000);
         let url = format!(
             "http://{}/product.v1.ConversationService/CreateConversation",
             bridge.ls_address
