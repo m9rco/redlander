@@ -1125,20 +1125,30 @@ final class AppStore: ObservableObject {
             if !streamingBuffer.isEmpty && entry.kind == .assistant {
                 streamingBuffer = ""
             }
-            // Replace matching optimistic user bubble instead of duplicating it.
+            let incomingTrim = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Replace matching optimistic or just-echoed user bubble instead of duplicating it.
             if entry.kind == .user,
-               let optIdx = entries.lastIndex(where: {
-                   $0.id.hasPrefix("local-optimistic-")
-                       && $0.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                           == entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
+               let dupIdx = entries.lastIndex(where: { existing in
+                   guard existing.kind == .user else { return false }
+                   let sameText = existing.text.trimmingCharacters(in: .whitespacesAndNewlines) == incomingTrim
+                   guard sameText else { return false }
+                   if existing.id.hasPrefix("local-optimistic-") {
+                       return true
+                   }
+                   // Deduplicate `dispatch_send_now` synthetic UUID user bubble vs adapter transcript step.
+                   if let t1 = existing.timestampMs, let t2 = entry.timestampMs {
+                       return abs(t2 - t1) < 45_000
+                   }
+                   return false
                })
             {
-                entries[optIdx] = entry
+                entries[dupIdx] = entry
             } else if let existingIdx = entries.firstIndex(where: { $0.id == entry.id }) {
                 entries[existingIdx] = entry
             } else {
                 entries.append(entry)
             }
+            cachedEntriesBySession[modelKey(for: current)] = entries
             current.preview = String(entry.text.prefix(120))
             current.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
             activeSession = current

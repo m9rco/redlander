@@ -153,6 +153,9 @@ where
                             }
                         }
 
+                        let transitioned_to_idle = prev_state.status == SessionStatus::Running
+                            && cur_status == SessionStatus::Idle;
+
                         if !to_emit.is_empty() {
                             for entry in to_emit {
                                 let ev = SessionStreamEvent {
@@ -172,6 +175,45 @@ where
                                     if w.write_json(&env).await.is_err() {
                                         return;
                                     }
+                                }
+                            }
+                            if transitioned_to_idle {
+                                let ev = SessionStreamEvent {
+                                    agent,
+                                    session_id: sid.clone(),
+                                    run_id: None,
+                                    event_type: "completed".into(),
+                                    entry: None,
+                                    delta_text: None,
+                                    status: Some(SessionStatus::Idle),
+                                    error: None,
+                                    context_usage: detail.session.context_usage.clone(),
+                                    queued_prompts: None,
+                                };
+                                if let Ok(env) = WireEnvelope::event("session.event", &ev) {
+                                    let mut w = writer_poll.lock().await;
+                                    if w.write_json(&env).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        } else if transitioned_to_idle {
+                            let ev = SessionStreamEvent {
+                                agent,
+                                session_id: sid.clone(),
+                                run_id: None,
+                                event_type: "completed".into(),
+                                entry: None,
+                                delta_text: None,
+                                status: Some(SessionStatus::Idle),
+                                error: None,
+                                context_usage: detail.session.context_usage.clone(),
+                                queued_prompts: None,
+                            };
+                            if let Ok(env) = WireEnvelope::event("session.event", &ev) {
+                                let mut w = writer_poll.lock().await;
+                                if w.write_json(&env).await.is_err() {
+                                    return;
                                 }
                             }
                         } else if cur_status != prev_state.status
@@ -370,11 +412,15 @@ async fn dispatch(
 
             "session.send" => {
                 let p: SessionSendParams = serde_json::from_value(params)?;
-                subscriptions
-                    .lock()
-                    .await
-                    .insert((p.agent, p.session_id.clone()));
+                let target_key = (p.agent, p.session_id.clone());
+                subscriptions.lock().await.insert(target_key.clone());
                 let res = manager.send_message(p).await?;
+                if !res.queued
+                    && let Some(st) = poll_seen.lock().await.get_mut(&target_key)
+                {
+                    st.status = SessionStatus::Running;
+                    st.change_sig = 0;
+                }
                 Ok(serde_json::to_value(res)?)
             }
 
@@ -411,13 +457,15 @@ async fn dispatch(
 
             "session.queue.send_now" => {
                 let p: SessionQueueRemoveParams = serde_json::from_value(params)?;
-                subscriptions
-                    .lock()
-                    .await
-                    .insert((p.agent, p.session_id.clone()));
+                let target_key = (p.agent, p.session_id.clone());
+                subscriptions.lock().await.insert(target_key.clone());
                 let res = manager
                     .send_queued_now(p.agent, &p.session_id, &p.queue_id)
                     .await?;
+                if let Some(st) = poll_seen.lock().await.get_mut(&target_key) {
+                    st.status = SessionStatus::Running;
+                    st.change_sig = 0;
+                }
                 Ok(serde_json::to_value(res)?)
             }
 

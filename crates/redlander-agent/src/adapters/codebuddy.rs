@@ -841,10 +841,16 @@ fn summarize_session_file(
         .or(first_user)
         .unwrap_or_else(|| fallback_id.clone());
     let raw_preview = last_preview.unwrap_or_else(|| raw_title.clone());
+    let now_ms = chrono::Utc::now().timestamp_millis();
     let status = if running_ids.contains(&session_id) {
         SessionStatus::Running
     } else if let Some(m) = wb_meta {
-        m.status
+        // Guard against stale WorkBuddy DB 'working' status after a killed/crashed run.
+        if m.status == SessionStatus::Running && now_ms.saturating_sub(latest_ts) > 600_000 {
+            SessionStatus::Idle
+        } else {
+            m.status
+        }
     } else {
         SessionStatus::Idle
     };
@@ -1312,7 +1318,7 @@ pub async fn stream_child(
     run_id: String,
     tx: broadcast::Sender<SessionStreamEvent>,
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
-) -> Result<()> {
+) -> Result<bool> {
     let stdout = child.stdout.take().context("missing codebuddy stdout")?;
     let stderr = child.stderr.take();
     let mut lines = BufReader::new(stdout).lines();
@@ -1531,7 +1537,7 @@ pub async fn stream_child(
             queued_prompts: None,
         });
     }
-    Ok(())
+    Ok(cancelled)
 }
 
 fn extract_stream_context_usage(v: &Value) -> Option<ContextUsageInfo> {

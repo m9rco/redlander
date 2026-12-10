@@ -29,7 +29,7 @@ pub struct AgentManager {
     events_tx: broadcast::Sender<SessionStreamEvent>,
     active_runs: Mutex<HashMap<(AgentKind, String), oneshot::Sender<()>>>,
     prompt_queues: Mutex<HashMap<(AgentKind, String), VecDeque<QueuedPrompt>>>,
-    agv_drainers: Mutex<HashSet<String>>,
+    queue_drainers: Mutex<HashSet<(AgentKind, String)>>,
     overview_cache: Mutex<Option<(Instant, HostOverview)>>,
     workspaces_cache: Mutex<Option<(Instant, Vec<String>)>>,
 }
@@ -41,17 +41,29 @@ impl AgentManager {
 
     pub fn with_lan_endpoints(fingerprint: String, lan_endpoints: Vec<String>) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(512);
-        Arc::new(Self {
+        let restored_queues = load_persisted_queues();
+        let pending_keys: Vec<(AgentKind, String)> = restored_queues
+            .iter()
+            .filter(|(_, q)| !q.is_empty())
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mgr = Arc::new(Self {
             started_at: Instant::now(),
             fingerprint,
             lan_endpoints,
             events_tx,
             active_runs: Mutex::new(HashMap::new()),
-            prompt_queues: Mutex::new(HashMap::new()),
-            agv_drainers: Mutex::new(HashSet::new()),
+            prompt_queues: Mutex::new(restored_queues),
+            queue_drainers: Mutex::new(HashSet::new()),
             overview_cache: Mutex::new(None),
             workspaces_cache: Mutex::new(None),
-        })
+        });
+        if !pending_keys.is_empty() && tokio::runtime::Handle::try_current().is_ok() {
+            for (agent, sid) in pending_keys {
+                mgr.spawn_queue_drainer(agent, sid);
+            }
+        }
+        mgr
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<SessionStreamEvent> {
@@ -304,7 +316,13 @@ impl AgentManager {
             .unwrap_or_default();
 
         let agv_meta = if agent == AgentKind::Agv {
-            agv::fetch_conversation_meta_map().await
+            let mut map = HashMap::new();
+            if let Some(single) = agv::fetch_conversation_meta(&sid).await {
+                map.insert(sid.clone(), single);
+            } else {
+                map = agv::fetch_conversation_meta_map().await;
+            }
+            map
         } else {
             HashMap::new()
         };
@@ -371,12 +389,22 @@ impl AgentManager {
         {
             return true;
         }
-        if agent == AgentKind::Agv
-            && let Ok(detail) = self.get_session(agent, session_id, 1).await
-        {
-            return detail.session.status == SessionStatus::Running;
+        match agent {
+            AgentKind::Agv => {
+                if let Some(meta) = agv::fetch_conversation_meta(session_id).await {
+                    return meta.running;
+                }
+                if let Ok(detail) = self.get_session(agent, session_id, 1).await {
+                    return detail.session.status == SessionStatus::Running;
+                }
+                false
+            }
+            AgentKind::Codex | AgentKind::Codebuddy => self
+                .get_session(agent, session_id, 1)
+                .await
+                .map(|d| d.session.status == SessionStatus::Running)
+                .unwrap_or(false),
         }
-        false
     }
 
     pub async fn remove_queued_prompt(
@@ -387,26 +415,29 @@ impl AgentManager {
     ) -> Vec<QueuedPrompt> {
         let items = {
             let mut qs = self.prompt_queues.lock().await;
-            if let Some(q) = qs.get_mut(&(agent, session_id.to_owned())) {
+            let vec = if let Some(q) = qs.get_mut(&(agent, session_id.to_owned())) {
                 q.retain(|p| p.id != queue_id);
-                let vec: Vec<QueuedPrompt> = q.iter().cloned().collect();
+                let v: Vec<QueuedPrompt> = q.iter().cloned().collect();
                 if q.is_empty() {
                     qs.remove(&(agent, session_id.to_owned()));
                 }
-                vec
+                v
             } else {
                 Vec::new()
-            }
+            };
+            save_persisted_queues(&qs);
+            vec
         };
         self.broadcast_queue(agent, session_id).await;
         items
     }
 
     pub async fn clear_queue(&self, agent: AgentKind, session_id: &str) {
-        self.prompt_queues
-            .lock()
-            .await
-            .remove(&(agent, session_id.to_owned()));
+        {
+            let mut qs = self.prompt_queues.lock().await;
+            qs.remove(&(agent, session_id.to_owned()));
+            save_persisted_queues(&qs);
+        }
         self.broadcast_queue(agent, session_id).await;
     }
 
@@ -427,6 +458,7 @@ impl AgentManager {
                     qs.remove(&(agent, session_id.to_owned()));
                 }
             }
+            save_persisted_queues(&qs);
             found
         };
         let Some(item) = popped else {
@@ -445,12 +477,13 @@ impl AgentManager {
         .await
     }
 
-    fn spawn_agv_queue_drainer(self: &Arc<Self>, session_id: String) {
+    fn spawn_queue_drainer(self: &Arc<Self>, agent: AgentKind, session_id: String) {
         let mgr = self.clone();
         tokio::spawn(async move {
+            let key = (agent, session_id.clone());
             {
-                let mut drainers = mgr.agv_drainers.lock().await;
-                if !drainers.insert(session_id.clone()) {
+                let mut drainers = mgr.queue_drainers.lock().await;
+                if !drainers.insert(key.clone()) {
                     return;
                 }
             }
@@ -461,35 +494,26 @@ impl AgentManager {
                     .prompt_queues
                     .lock()
                     .await
-                    .get(&(AgentKind::Agv, session_id.clone()))
+                    .get(&key)
                     .is_some_and(|q| !q.is_empty());
                 if !has_items {
                     break;
                 }
-                let is_running = mgr
-                    .get_session(AgentKind::Agv, &session_id, 1)
-                    .await
-                    .map(|d| d.session.status == SessionStatus::Running)
-                    .unwrap_or(false);
-                if !is_running {
+                if !mgr.is_session_busy(agent, &session_id).await {
                     let next = {
                         let mut qs = mgr.prompt_queues.lock().await;
-                        let item = qs
-                            .get_mut(&(AgentKind::Agv, session_id.clone()))
-                            .and_then(|q| q.pop_front());
-                        if qs
-                            .get(&(AgentKind::Agv, session_id.clone()))
-                            .is_some_and(|q| q.is_empty())
-                        {
-                            qs.remove(&(AgentKind::Agv, session_id.clone()));
+                        let item = qs.get_mut(&key).and_then(|q| q.pop_front());
+                        if qs.get(&key).is_some_and(|q| q.is_empty()) {
+                            qs.remove(&key);
                         }
+                        save_persisted_queues(&qs);
                         item
                     };
-                    mgr.broadcast_queue(AgentKind::Agv, &session_id).await;
+                    mgr.broadcast_queue(agent, &session_id).await;
                     if let Some(item) = next {
-                        let _ = mgr
+                        if let Err(err) = mgr
                             .dispatch_send_now(SessionSendParams {
-                                agent: AgentKind::Agv,
+                                agent,
                                 session_id: session_id.clone(),
                                 prompt: item.prompt,
                                 cwd: None,
@@ -497,13 +521,19 @@ impl AgentManager {
                                 queue_if_busy: false,
                                 attachments: item.attachments,
                             })
-                            .await;
-                        // Give AGV a moment to flip status to RUNNING before checking again.
+                            .await
+                        {
+                            eprintln!(
+                                "redlander-agent: queued prompt dispatch failed ({}:{session_id}): {err}",
+                                agent.as_str()
+                            );
+                        }
+                        // Give the agent a moment to transition to Running before polling again.
                         tokio::time::sleep(Duration::from_secs(3)).await;
                     }
                 }
             }
-            mgr.agv_drainers.lock().await.remove(&session_id);
+            mgr.queue_drainers.lock().await.remove(&key);
         });
     }
 
@@ -519,6 +549,7 @@ impl AgentManager {
             {
                 qs.remove(&(agent, session_id.clone()));
             }
+            save_persisted_queues(&qs);
             item
         };
         if let Some(item) = next {
@@ -722,12 +753,12 @@ impl AgentManager {
                     .entry((params.agent, params.session_id.clone()))
                     .or_default();
                 q.push_back(item);
-                q.len()
+                let len = q.len();
+                save_persisted_queues(&qs);
+                len
             };
             self.broadcast_queue(params.agent, &params.session_id).await;
-            if params.agent == AgentKind::Agv {
-                self.spawn_agv_queue_drainer(params.session_id.clone());
-            }
+            self.spawn_queue_drainer(params.agent, params.session_id.clone());
             return Ok(SessionRunResult {
                 session_id: params.session_id,
                 run_id: queue_id.clone(),
@@ -809,19 +840,22 @@ impl AgentManager {
                     let sid = params.session_id.clone();
                     let rid = run_id.clone();
                     tokio::spawn(async move {
-                        let _ = codex::stream_child(
+                        let cancelled = codex::stream_child(
                             child,
                             sid.clone(),
                             rid,
                             mgr.events_tx.clone(),
                             cancel_rx,
                         )
-                        .await;
+                        .await
+                        .unwrap_or(false);
                         mgr.active_runs
                             .lock()
                             .await
                             .remove(&(AgentKind::Codex, sid.clone()));
-                        mgr.drain_next_after_run(AgentKind::Codex, sid).await;
+                        if !cancelled {
+                            mgr.drain_next_after_run(AgentKind::Codex, sid).await;
+                        }
                     });
 
                     let qlen = self
@@ -858,19 +892,22 @@ impl AgentManager {
                     let sid = params.session_id.clone();
                     let rid = run_id.clone();
                     tokio::spawn(async move {
-                        let _ = codebuddy::stream_child(
+                        let cancelled = codebuddy::stream_child(
                             child,
                             sid.clone(),
                             rid,
                             mgr.events_tx.clone(),
                             cancel_rx,
                         )
-                        .await;
+                        .await
+                        .unwrap_or(false);
                         mgr.active_runs
                             .lock()
                             .await
                             .remove(&(AgentKind::Codebuddy, sid.clone()));
-                        mgr.drain_next_after_run(AgentKind::Codebuddy, sid).await;
+                        if !cancelled {
+                            mgr.drain_next_after_run(AgentKind::Codebuddy, sid).await;
+                        }
                     });
 
                     let qlen = self
@@ -1123,6 +1160,68 @@ fn user_entry(prompt: &str) -> TranscriptEntry {
         status: Some("sent".into()),
         timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
         model: None,
+    }
+}
+
+// MARK: - Persistent Message Queue Store (`prompt_queues.json`)
+
+fn prompt_queues_path() -> Result<PathBuf> {
+    Ok(config_root()?.join("prompt_queues.json"))
+}
+
+fn parse_queue_store_key(key: &str) -> Option<(AgentKind, String)> {
+    let (prefix, sid) = key.split_once(':')?;
+    let agent = match prefix {
+        "codex" => AgentKind::Codex,
+        "agv" => AgentKind::Agv,
+        "codebuddy" => AgentKind::Codebuddy,
+        _ => return None,
+    };
+    if sid.is_empty() {
+        return None;
+    }
+    Some((agent, sid.to_owned()))
+}
+
+fn load_persisted_queues() -> HashMap<(AgentKind, String), VecDeque<QueuedPrompt>> {
+    let Ok(path) = prompt_queues_path() else {
+        return HashMap::new();
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        return HashMap::new();
+    };
+    let Ok(raw) = serde_json::from_slice::<HashMap<String, Vec<QueuedPrompt>>>(&bytes) else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    for (k, items) in raw {
+        if !items.is_empty()
+            && let Some(parsed) = parse_queue_store_key(&k)
+        {
+            out.insert(parsed, VecDeque::from(items));
+        }
+    }
+    out
+}
+
+fn save_persisted_queues(queues: &HashMap<(AgentKind, String), VecDeque<QueuedPrompt>>) {
+    let Ok(path) = prompt_queues_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let serializable: HashMap<String, Vec<&QueuedPrompt>> = queues
+        .iter()
+        .filter(|(_, q)| !q.is_empty())
+        .map(|((agent, sid), q)| (archive_store_key(*agent, sid), q.iter().collect()))
+        .collect();
+    if let Ok(json) = serde_json::to_vec_pretty(&serializable) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::write(&path, &json);
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }
 

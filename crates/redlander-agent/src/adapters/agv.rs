@@ -416,6 +416,70 @@ pub struct AgvRemoteConvMeta {
     pub updated_at_ms: i64,
 }
 
+fn parse_agv_conv_meta(c: &Value) -> Option<(String, AgvRemoteConvMeta)> {
+    let id = c.get("id").and_then(|x| x.as_str())?;
+    let ann = c.get("annotations");
+    let st = c.get("state");
+    let archived = ann
+        .and_then(|a| a.get("archived"))
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let title = ann
+        .and_then(|a| a.get("title"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let summary = st
+        .and_then(|s| s.get("summary"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let running = st
+        .and_then(|s| s.get("runState"))
+        .and_then(|x| x.as_str())
+        .is_some_and(|r| r.contains("RUNNING"));
+    let updated_at_ms = st
+        .and_then(|s| s.get("updateTime"))
+        .and_then(|x| x.as_str())
+        .map(parse_sqlite_timestamp_ms)
+        .unwrap_or(0);
+    Some((
+        id.to_owned(),
+        AgvRemoteConvMeta {
+            title,
+            summary,
+            archived,
+            running,
+            updated_at_ms,
+        },
+    ))
+}
+
+/// Fetches authoritative live metadata & runState for a single Antigravity conversation.
+pub async fn fetch_conversation_meta(session_id: &str) -> Option<AgvRemoteConvMeta> {
+    let bridge = load_bridge_config()?;
+    let client = local_http_client(1200);
+    let url = format!(
+        "http://{}/product.v1.ConversationService/GetConversation",
+        bridge.ls_address
+    );
+    let resp = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("Connect-Protocol-Version", "1")
+        .header("x-antigravity-csrf-token", &bridge.csrf_token)
+        .json(&json!({ "conversationId": session_id }))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let data = resp.json::<Value>().await.ok()?;
+    let conv = data.get("conversation").unwrap_or(&data);
+    parse_agv_conv_meta(conv).map(|(_, meta)| meta)
+}
+
 /// Fetches archived & live metadata for Antigravity conversations from the local daemon hub.
 pub async fn fetch_conversation_meta_map() -> HashMap<String, AgvRemoteConvMeta> {
     let mut map = HashMap::new();
@@ -446,44 +510,9 @@ pub async fn fetch_conversation_meta_map() -> HashMap<String, AgvRemoteConvMeta>
         return map;
     };
     for c in convs {
-        let Some(id) = c.get("id").and_then(|x| x.as_str()) else {
-            continue;
-        };
-        let ann = c.get("annotations");
-        let st = c.get("state");
-        let archived = ann
-            .and_then(|a| a.get("archived"))
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false);
-        let title = ann
-            .and_then(|a| a.get("title"))
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_owned();
-        let summary = st
-            .and_then(|s| s.get("summary"))
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_owned();
-        let running = st
-            .and_then(|s| s.get("runState"))
-            .and_then(|x| x.as_str())
-            .is_some_and(|r| r.contains("RUNNING"));
-        let updated_at_ms = st
-            .and_then(|s| s.get("updateTime"))
-            .and_then(|x| x.as_str())
-            .map(parse_sqlite_timestamp_ms)
-            .unwrap_or(0);
-        map.insert(
-            id.to_owned(),
-            AgvRemoteConvMeta {
-                title,
-                summary,
-                archived,
-                running,
-                updated_at_ms,
-            },
-        );
+        if let Some((id, meta)) = parse_agv_conv_meta(c) {
+            map.insert(id, meta);
+        }
     }
     map
 }
@@ -549,13 +578,21 @@ pub fn list_sessions(
             let not_fully_idle: i64 = row.get(7).unwrap_or(0);
 
             let cwd = parse_first_workspace(&workspace_uris);
-            let updated_at_ms = parse_sqlite_timestamp_ms(&modified);
             let rmeta = remote_meta.get(&id);
+            let updated_at_ms = parse_sqlite_timestamp_ms(&modified)
+                .max(rmeta.map(|m| m.updated_at_ms).unwrap_or(0));
             let archived = rmeta.is_some_and(|m| m.archived);
-            let status = if status_str.contains("RUNNING")
-                || not_fully_idle != 0
-                || rmeta.is_some_and(|m| m.running)
-            {
+            // Trust authoritative live `ConversationService` runState when available;
+            // SQLite `conversation_summaries.db` often lags with stale `not_fully_idle = 1`.
+            let status = if let Some(m) = rmeta {
+                if m.running {
+                    SessionStatus::Running
+                } else if status_str.contains("ERROR") || status_str.contains("FAILED") {
+                    SessionStatus::Error
+                } else {
+                    SessionStatus::Idle
+                }
+            } else if status_str.contains("RUNNING") || not_fully_idle != 0 {
                 SessionStatus::Running
             } else if status_str.contains("ERROR") || status_str.contains("FAILED") {
                 SessionStatus::Error
@@ -758,12 +795,27 @@ pub fn get_session(
 
     let path = transcript_path(session_id)?;
     let mut entries = Vec::new();
-    if path.exists() {
-        let file = File::open(&path)?;
-        let reader = StdBufReader::new(file);
-        for line in reader.lines().map_while(Result::ok) {
-            if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                entries.extend(parse_agv_step(&v));
+    if path.exists() && limit > 0 {
+        let mut file = File::open(&path)?;
+        let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let tail_window: u64 = 2 * 1024 * 1024;
+        if limit <= 200 && file_len > tail_window {
+            // Fast tail read for 2s live polling on multi-MB transcripts.
+            let _ = file.seek(SeekFrom::Start(file_len - tail_window));
+            let mut reader = StdBufReader::new(file);
+            let mut discard = String::new();
+            let _ = reader.read_line(&mut discard);
+            for line in reader.lines().map_while(Result::ok) {
+                if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                    entries.extend(parse_agv_step(&v));
+                }
+            }
+        } else {
+            let reader = StdBufReader::new(file);
+            for line in reader.lines().map_while(Result::ok) {
+                if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                    entries.extend(parse_agv_step(&v));
+                }
             }
         }
     }

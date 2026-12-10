@@ -493,12 +493,16 @@ fn load_running_thread_ids(history_db: &Path) -> std::collections::HashSet<Strin
     let Ok(conn) = open_ro(history_db) else {
         return set;
     };
+    let cutoff_secs = chrono::Utc::now().timestamp().saturating_sub(1800);
     let Ok(mut stmt) = conn.prepare(
-        "SELECT DISTINCT thread_id FROM thread_turns WHERE status IN ('in_progress', 'running', 'inProgress')",
+        "SELECT DISTINCT thread_id FROM thread_turns
+         WHERE status IN ('in_progress', 'running', 'inProgress')
+           AND completed_at IS NULL
+           AND COALESCE(started_at, 0) >= ?1",
     ) else {
         return set;
     };
-    if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+    if let Ok(rows) = stmt.query_map([cutoff_secs], |row| row.get::<_, String>(0)) {
         for id in rows.flatten() {
             set.insert(id);
         }
@@ -903,7 +907,7 @@ pub async fn stream_child(
     run_id: String,
     tx: broadcast::Sender<SessionStreamEvent>,
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
-) -> Result<()> {
+) -> Result<bool> {
     let stdout = child.stdout.take().context("missing codex stdout")?;
     let stderr = child.stderr.take();
     let mut lines = BufReader::new(stdout).lines();
@@ -1138,7 +1142,7 @@ pub async fn stream_child(
             queued_prompts: None,
         });
     }
-    Ok(())
+    Ok(cancelled)
 }
 
 pub fn compact_title(text: &str, max_chars: usize) -> String {

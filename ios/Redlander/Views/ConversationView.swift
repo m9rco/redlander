@@ -173,22 +173,13 @@ struct ConversationView: View {
                 }
                 .accessibilityLabel("Context, Model & Quota Inspector")
 
-                if session.status == .running {
-                    Button(role: .destructive) {
-                        Haptics.notify(.warning)
-                        Task { await store.cancelActiveRun() }
-                    } label: {
-                        Image(systemName: "stop.circle.fill")
-                            .foregroundStyle(.red)
-                    }
-                } else {
-                    Button {
-                        Haptics.impact(.light)
-                        Task { await store.openSession(session) }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
+                Button {
+                    Haptics.impact(.light)
+                    Task { await store.openSession(session) }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
                 }
+                .accessibilityLabel("Refresh Session")
             }
         }
         .sheet(isPresented: $showInspectorSheet) {
@@ -1001,16 +992,18 @@ private struct MessageQueueDrawer: View {
                                 }
                             }
 
-                            if !isAgentRunning {
-                                Button {
-                                    onSendNow(item)
-                                } label: {
-                                    Image(systemName: "paperplane.fill")
-                                        .font(.caption2)
-                                        .foregroundStyle(tint)
-                                }
-                                .buttonStyle(.plain)
+                            Button {
+                                Haptics.impact(.medium)
+                                onSendNow(item)
+                            } label: {
+                                Image(systemName: "paperplane.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(tint)
+                                    .padding(4)
+                                    .background(tint.opacity(0.12), in: Circle())
                             }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Send Queued Prompt Now")
 
                             Button {
                                 onRemove(item)
