@@ -188,20 +188,30 @@ struct WorkspaceExplorerSheet: View {
                                 .lineLimit(1)
 
                             if status.ahead > 0 {
-                                Label("\(status.ahead)", systemImage: "arrow.up")
-                                    .font(.caption2.weight(.semibold).monospacedDigit())
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.green.opacity(0.14), in: Capsule())
-                                    .foregroundStyle(.green)
+                                HStack(spacing: 2) {
+                                    Image(systemName: "arrow.up")
+                                        .font(.system(size: 9, weight: .bold))
+                                    Text("\(status.ahead)")
+                                        .font(.caption2.weight(.semibold).monospacedDigit())
+                                }
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.green.opacity(0.14), in: Capsule())
+                                .foregroundStyle(.green)
                             }
                             if status.behind > 0 {
-                                Label("\(status.behind)", systemImage: "arrow.down")
-                                    .font(.caption2.weight(.semibold).monospacedDigit())
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.orange.opacity(0.14), in: Capsule())
-                                    .foregroundStyle(.orange)
+                                HStack(spacing: 2) {
+                                    Image(systemName: "arrow.down")
+                                        .font(.system(size: 9, weight: .bold))
+                                    Text("\(status.behind)")
+                                        .font(.caption2.weight(.semibold).monospacedDigit())
+                                }
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.orange.opacity(0.14), in: Capsule())
+                                .foregroundStyle(.orange)
                             }
 
                             Spacer()
@@ -228,8 +238,14 @@ struct WorkspaceExplorerSheet: View {
                                         fullFilePath: nil
                                     )
                                 } label: {
-                                    Label("All Diff (\(status.files.count))", systemImage: "doc.text.magnifyingglass")
-                                        .font(.caption.weight(.semibold))
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "doc.text.magnifyingglass")
+                                            .font(.caption2.weight(.semibold))
+                                        Text("All Diff (\(status.files.count))")
+                                            .font(.caption.weight(.semibold))
+                                            .lineLimit(1)
+                                    }
+                                    .fixedSize(horizontal: true, vertical: false)
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
@@ -247,8 +263,14 @@ struct WorkspaceExplorerSheet: View {
                                             fullFilePath: nil
                                         )
                                     } label: {
-                                        Label("Staged (\(stagedCount))", systemImage: "checkmark.circle")
-                                            .font(.caption.weight(.semibold))
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "checkmark.circle")
+                                                .font(.caption2.weight(.semibold))
+                                            Text("Staged (\(stagedCount))")
+                                                .font(.caption.weight(.semibold))
+                                                .lineLimit(1)
+                                        }
+                                        .fixedSize(horizontal: true, vertical: false)
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)

@@ -199,15 +199,21 @@ struct SessionListView: View {
                         Text(statusTitle)
                             .font(.subheadline.weight(.semibold))
                         if case let .connected(_, route) = store.connectionState {
-                            Label(route.label, systemImage: route.isLAN ? "bolt.fill" : "cloud.fill")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(
-                                    (route.isLAN ? Color.green : Color.blue).opacity(0.14),
-                                    in: Capsule()
-                                )
-                                .foregroundStyle(route.isLAN ? .green : .blue)
+                            HStack(spacing: 4) {
+                                Image(systemName: route.isLAN ? "bolt.fill" : "cloud.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text(route.label)
+                                    .font(.caption2.weight(.semibold))
+                                    .lineLimit(1)
+                            }
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(
+                                (route.isLAN ? Color.green : Color.blue).opacity(0.14),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(route.isLAN ? .green : .blue)
                         }
                     }
 
@@ -245,8 +251,14 @@ struct SessionListView: View {
                         Haptics.impact(.medium)
                         Task { await store.connect(to: host, preferLAN: true, preserveSessionState: true, force: true) }
                     } label: {
-                        Label("LAN", systemImage: "bolt.fill")
-                            .font(.caption2.weight(.semibold))
+                        HStack(spacing: 4) {
+                            Image(systemName: "bolt.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("LAN")
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.green)
@@ -259,8 +271,14 @@ struct SessionListView: View {
                         Haptics.impact(.medium)
                         Task { await store.connect(to: host, preferLAN: false, preserveSessionState: true, force: true) }
                     } label: {
-                        Label("Center", systemImage: "cloud.fill")
-                            .font(.caption2.weight(.semibold))
+                        HStack(spacing: 4) {
+                            Image(systemName: "cloud.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("Center")
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -644,16 +662,22 @@ private struct FilterChip: View {
 
     var body: some View {
         Button(action: action) {
-            Label(title, systemImage: icon)
-                .font(.caption.weight(.semibold))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(isSelected ? tint : Color(.secondarySystemGroupedBackground), in: Capsule())
-                .foregroundStyle(isSelected ? .white : .primary)
-                .overlay(
-                    Capsule()
-                        .stroke(isSelected ? Color.clear : Color.primary.opacity(0.08), lineWidth: 1)
-                )
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .semibold))
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 7)
+            .background(isSelected ? tint : Color(.secondarySystemGroupedBackground), in: Capsule())
+            .foregroundStyle(isSelected ? .white : .primary)
+            .overlay(
+                Capsule()
+                    .stroke(isSelected ? Color.clear : Color.primary.opacity(0.08), lineWidth: 1)
+            )
         }
         .buttonStyle(.plain)
     }
@@ -683,68 +707,95 @@ private struct SessionRowView: View {
                 .padding(.vertical, 2)
 
             VStack(alignment: .leading, spacing: 6) {
-                // Header metadata strip
+                // Header metadata strip (explicit compact HStacks avoid SwiftUI List's wide Label icon column)
                 HStack(spacing: 6) {
-                    Label(session.agent.shortBadge, systemImage: session.agent.iconName)
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2.5)
-                        .background(session.agent.tint.opacity(0.15), in: Capsule())
-                        .foregroundStyle(session.agent.tint)
+                    let isWorkBuddy = (session.agent == .codebuddy && session.source == "workbuddy")
+                    let badgeTitle = isWorkBuddy ? "WorkBuddy" : session.agent.shortBadge
+                    let badgeTint: Color = isWorkBuddy ? .purple : session.agent.tint
 
-                    if session.source == "workbuddy" {
-                        Text("WorkBuddy")
+                    HStack(spacing: 4) {
+                        Image(systemName: session.agent.iconName)
                             .font(.system(size: 10, weight: .semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.purple.opacity(0.12), in: Capsule())
-                            .foregroundStyle(.purple)
+                        Text(badgeTitle)
+                            .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
                     }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(badgeTint.opacity(0.15), in: Capsule())
+                    .foregroundStyle(badgeTint)
 
                     if session.status == .running {
-                        HStack(spacing: 3) {
-                            ProgressView().scaleEffect(0.58)
+                        HStack(spacing: 4) {
+                            ProgressView()
+                                .scaleEffect(0.55)
+                                .frame(width: 11, height: 11)
                             Text("Running")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.orange)
+                                .lineLimit(1)
                         }
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
                         .background(Color.orange.opacity(0.12), in: Capsule())
                     } else if session.status == .error {
-                        Label("Error", systemImage: "exclamationmark.circle.fill")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.red)
+                        HStack(spacing: 3) {
+                            Image(systemName: "exclamationmark.circle.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("Error")
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(.red)
                     }
 
                     if session.archived {
-                        Label("Archived", systemImage: "archivebox.fill")
-                            .font(.system(size: 10, weight: .semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.orange.opacity(0.14), in: Capsule())
-                            .foregroundStyle(.orange)
+                        HStack(spacing: 3) {
+                            Image(systemName: "archivebox.fill")
+                                .font(.system(size: 9, weight: .semibold))
+                            Text("Archived")
+                                .font(.system(size: 10, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(Color.orange.opacity(0.14), in: Capsule())
+                        .foregroundStyle(.orange)
                     }
 
                     if session.queuedCount > 0 {
-                        Label("\(session.queuedCount)", systemImage: "clock.badge.fill")
-                            .font(.caption2.weight(.semibold).monospacedDigit())
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.blue.opacity(0.14), in: Capsule())
-                            .foregroundStyle(.blue)
+                        HStack(spacing: 3) {
+                            Image(systemName: "clock.badge.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("\(session.queuedCount)")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .lineLimit(1)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(Color.blue.opacity(0.14), in: Capsule())
+                        .foregroundStyle(.blue)
                     }
 
-                    Spacer()
+                    Spacer(minLength: 4)
 
                     if session.status == .running {
                         Text(session.updatedDate, style: .relative)
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.orange)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     } else {
                         Text(Self.staticTimestamp(for: session.updatedDate))
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
 
@@ -786,12 +837,18 @@ private struct SessionRowView: View {
 
                     if let onRestore, session.archived {
                         Button(action: onRestore) {
-                            Label("Restore", systemImage: "arrow.uturn.backward")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Color.green.opacity(0.16), in: Capsule())
-                                .foregroundStyle(.green)
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.uturn.backward")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text("Restore")
+                                    .font(.caption2.weight(.semibold))
+                                    .lineLimit(1)
+                            }
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.green.opacity(0.16), in: Capsule())
+                            .foregroundStyle(.green)
                         }
                         .buttonStyle(.borderless)
                     } else if let ctx = session.contextUsage, ctx.usedTokens > 0 {
@@ -810,7 +867,7 @@ private struct SessionRowView: View {
             return date.formatted(date: .omitted, time: .shortened)
         }
         if cal.isDateInYesterday(date) {
-            return "Yesterday \(date.formatted(date: .omitted, time: .shortened))"
+            return "Yest \(date.formatted(date: .omitted, time: .shortened))"
         }
         return date.formatted(.dateTime.month(.twoDigits).day(.twoDigits))
     }

@@ -174,18 +174,30 @@ private struct HostRowView: View {
                     Text(host.name)
                         .font(.headline)
                     if !host.cachedLanURLs.isEmpty, case .center = host.mode {
-                        Label("LAN-First", systemImage: "bolt.horizontal.fill")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.green)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Color.green.opacity(0.14), in: Capsule())
+                        HStack(spacing: 4) {
+                            Image(systemName: "bolt.horizontal.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("LAN-First")
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(.green)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(Color.green.opacity(0.14), in: Capsule())
                     } else {
-                        Label(host.mode.badgeText, systemImage: host.mode.badgeText == "Center" ? "cloud.fill" : "wifi")
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Color.secondary.opacity(0.14), in: Capsule())
+                        HStack(spacing: 4) {
+                            Image(systemName: host.mode.badgeText == "Center" ? "cloud.fill" : "wifi")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(host.mode.badgeText)
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(Color.secondary.opacity(0.14), in: Capsule())
                     }
                 }
                 Text("\(host.user) @ \(host.mode.subtitle)")
