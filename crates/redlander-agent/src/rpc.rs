@@ -65,7 +65,10 @@ where
     let forward_task = tokio::spawn(async move {
         while let Ok(ev) = events_rx.recv().await {
             let should_send = {
-                let subs = subs_ev.lock().await;
+                let mut subs = subs_ev.lock().await;
+                if ev.event_type == "session.bound" {
+                    subs.insert((ev.agent, ev.session_id.clone()));
+                }
                 subs.contains(&(ev.agent, ev.session_id.clone()))
                     || ev.event_type == "session.bound"
                     || ev.session_id.starts_with("pending-")

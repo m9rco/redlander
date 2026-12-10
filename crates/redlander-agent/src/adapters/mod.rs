@@ -28,6 +28,7 @@ pub struct AgentManager {
     lan_endpoints: Vec<String>,
     events_tx: broadcast::Sender<SessionStreamEvent>,
     active_runs: Mutex<HashMap<(AgentKind, String), oneshot::Sender<()>>>,
+    cancelled_runs: Mutex<HashMap<(AgentKind, String), i64>>,
     prompt_queues: Mutex<HashMap<(AgentKind, String), VecDeque<QueuedPrompt>>>,
     queue_drainers: Mutex<HashSet<(AgentKind, String)>>,
     overview_cache: Mutex<Option<(Instant, HostOverview)>>,
@@ -53,6 +54,7 @@ impl AgentManager {
             lan_endpoints,
             events_tx,
             active_runs: Mutex::new(HashMap::new()),
+            cancelled_runs: Mutex::new(HashMap::new()),
             prompt_queues: Mutex::new(restored_queues),
             queue_drainers: Mutex::new(HashSet::new()),
             overview_cache: Mutex::new(None),
@@ -157,6 +159,8 @@ impl AgentManager {
         let limit = limit.clamp(1, 200);
         let running_keys: HashSet<(AgentKind, String)> =
             self.active_runs.lock().await.keys().cloned().collect();
+        let cancelled_map: HashMap<(AgentKind, String), i64> =
+            self.cancelled_runs.lock().await.clone();
         let queue_counts: HashMap<(AgentKind, String), usize> = {
             let qs = self.prompt_queues.lock().await;
             qs.iter()
@@ -215,12 +219,23 @@ impl AgentManager {
 
         for sess in &mut all {
             let key = (sess.agent, sess.id.clone());
-            if running_keys.contains(&key) {
+            let actively_managed = running_keys.contains(&key);
+            if actively_managed {
                 sess.status = SessionStatus::Running;
             }
             sess.queued_count = queue_counts.get(&key).copied().unwrap_or(0);
             if local_archived.contains(&archive_store_key(sess.agent, &sess.id)) {
                 sess.archived = true;
+            }
+            // Archived or recently-cancelled sessions without an actively managed Redlander process
+            // must not stay stuck in Running due to stale SQLite inProgress turns.
+            if !actively_managed && sess.status == SessionStatus::Running {
+                let recently_cancelled = cancelled_map
+                    .get(&key)
+                    .is_some_and(|&ts| sess.updated_at_ms <= ts + 5_000);
+                if sess.archived || recently_cancelled {
+                    sess.status = SessionStatus::Idle;
+                }
             }
         }
         if !include_archived {
@@ -274,6 +289,12 @@ impl AgentManager {
         if !archived || !native_updated {
             update_local_archived_set(agent, session_id, archived)?;
         }
+
+        // Archiving a session should automatically stop any active run & clear queued prompts.
+        if archived {
+            let _ = self.cancel_run(agent, session_id).await;
+            self.clear_queue(agent, session_id).await;
+        }
         Ok(archived)
     }
 
@@ -307,6 +328,12 @@ impl AgentManager {
             .lock()
             .await
             .contains_key(&(agent, sid.clone()));
+        let cancelled_ts = self
+            .cancelled_runs
+            .lock()
+            .await
+            .get(&(agent, sid.clone()))
+            .copied();
         let queued: Vec<QueuedPrompt> = self
             .prompt_queues
             .lock()
@@ -341,6 +368,13 @@ impl AgentManager {
         detail.session.queued_count = queued.len();
         if local_archived.contains(&archive_store_key(agent, session_id)) {
             detail.session.archived = true;
+        }
+        if !is_running && detail.session.status == SessionStatus::Running {
+            let recently_cancelled =
+                cancelled_ts.is_some_and(|ts| detail.session.updated_at_ms <= ts + 5_000);
+            if detail.session.archived || recently_cancelled {
+                detail.session.status = SessionStatus::Idle;
+            }
         }
         detail.queued_prompts = queued;
         Ok(detail)
@@ -624,19 +658,51 @@ impl AgentManager {
                 let mgr = self.clone();
                 let pid = pending_id.clone();
                 let rid = run_id.clone();
+                let mut bind_rx = self.events_tx.subscribe();
                 tokio::spawn(async move {
-                    let _ = codex::stream_child(
+                    let bound_id = Arc::new(Mutex::new(pid.clone()));
+                    let mgr_bind = mgr.clone();
+                    let pid_bind = pid.clone();
+                    let rid_bind = rid.clone();
+                    let bound_id_w = bound_id.clone();
+                    let binder = tokio::spawn(async move {
+                        while let Ok(ev) = bind_rx.recv().await {
+                            if ev.event_type == "session.bound"
+                                && ev.agent == AgentKind::Codex
+                                && ev.run_id.as_deref() == Some(rid_bind.as_str())
+                                && ev.session_id != pid_bind
+                            {
+                                *bound_id_w.lock().await = ev.session_id.clone();
+                                mgr_bind
+                                    .rekey_active_session(
+                                        AgentKind::Codex,
+                                        &pid_bind,
+                                        &ev.session_id,
+                                    )
+                                    .await;
+                                break;
+                            }
+                        }
+                    });
+                    let cancelled = codex::stream_child(
                         child,
                         pid.clone(),
                         rid,
                         mgr.events_tx.clone(),
                         cancel_rx,
                     )
-                    .await;
-                    mgr.active_runs
-                        .lock()
-                        .await
-                        .remove(&(AgentKind::Codex, pid));
+                    .await
+                    .unwrap_or(false);
+                    binder.abort();
+                    let final_id = bound_id.lock().await.clone();
+                    {
+                        let mut runs = mgr.active_runs.lock().await;
+                        runs.remove(&(AgentKind::Codex, pid));
+                        runs.remove(&(AgentKind::Codex, final_id.clone()));
+                    }
+                    if !cancelled {
+                        mgr.drain_next_after_run(AgentKind::Codex, final_id).await;
+                    }
                 });
 
                 Ok(SessionRunResult {
@@ -679,19 +745,52 @@ impl AgentManager {
                 let mgr = self.clone();
                 let pid = pending_id.clone();
                 let rid = run_id.clone();
+                let mut bind_rx = self.events_tx.subscribe();
                 tokio::spawn(async move {
-                    let _ = codebuddy::stream_child(
+                    let bound_id = Arc::new(Mutex::new(pid.clone()));
+                    let mgr_bind = mgr.clone();
+                    let pid_bind = pid.clone();
+                    let rid_bind = rid.clone();
+                    let bound_id_w = bound_id.clone();
+                    let binder = tokio::spawn(async move {
+                        while let Ok(ev) = bind_rx.recv().await {
+                            if ev.event_type == "session.bound"
+                                && ev.agent == AgentKind::Codebuddy
+                                && ev.run_id.as_deref() == Some(rid_bind.as_str())
+                                && ev.session_id != pid_bind
+                            {
+                                *bound_id_w.lock().await = ev.session_id.clone();
+                                mgr_bind
+                                    .rekey_active_session(
+                                        AgentKind::Codebuddy,
+                                        &pid_bind,
+                                        &ev.session_id,
+                                    )
+                                    .await;
+                                break;
+                            }
+                        }
+                    });
+                    let cancelled = codebuddy::stream_child(
                         child,
                         pid.clone(),
                         rid,
                         mgr.events_tx.clone(),
                         cancel_rx,
                     )
-                    .await;
-                    mgr.active_runs
-                        .lock()
-                        .await
-                        .remove(&(AgentKind::Codebuddy, pid));
+                    .await
+                    .unwrap_or(false);
+                    binder.abort();
+                    let final_id = bound_id.lock().await.clone();
+                    {
+                        let mut runs = mgr.active_runs.lock().await;
+                        runs.remove(&(AgentKind::Codebuddy, pid));
+                        runs.remove(&(AgentKind::Codebuddy, final_id.clone()));
+                    }
+                    if !cancelled {
+                        mgr.drain_next_after_run(AgentKind::Codebuddy, final_id)
+                            .await;
+                    }
                 });
 
                 Ok(SessionRunResult {
@@ -806,6 +905,12 @@ impl AgentManager {
                     .map(|d| d.session.cwd)
                     .unwrap_or_default(),
             };
+
+            // Clear any prior cancellation suppression now that a new run is starting.
+            self.cancelled_runs
+                .lock()
+                .await
+                .remove(&(params.agent, params.session_id.clone()));
 
             // Emit immediate user bubble so mobile UI reflects the dispatched prompt cleanly.
             let _ = self.events_tx.send(SessionStreamEvent {
@@ -954,7 +1059,39 @@ impl AgentManager {
         })
     }
 
+    async fn rekey_active_session(&self, agent: AgentKind, old_id: &str, new_id: &str) {
+        if old_id == new_id {
+            return;
+        }
+        {
+            let mut runs = self.active_runs.lock().await;
+            if let Some(tx) = runs.remove(&(agent, old_id.to_owned())) {
+                runs.insert((agent, new_id.to_owned()), tx);
+            }
+        }
+        {
+            let mut cancelled = self.cancelled_runs.lock().await;
+            if let Some(ts) = cancelled.remove(&(agent, old_id.to_owned())) {
+                cancelled.insert((agent, new_id.to_owned()), ts);
+            }
+        }
+        {
+            let mut qs = self.prompt_queues.lock().await;
+            if let Some(old_q) = qs.remove(&(agent, old_id.to_owned())) {
+                qs.entry((agent, new_id.to_owned()))
+                    .or_default()
+                    .extend(old_q);
+                save_persisted_queues(&qs);
+            }
+        }
+    }
+
     pub async fn cancel_run(&self, agent: AgentKind, session_id: &str) -> Result<bool> {
+        let mut stopped = false;
+        self.cancelled_runs.lock().await.insert(
+            (agent, session_id.to_owned()),
+            chrono::Utc::now().timestamp_millis(),
+        );
         if let Some(cancel_tx) = self
             .active_runs
             .lock()
@@ -962,9 +1099,11 @@ impl AgentManager {
             .remove(&(agent, session_id.to_owned()))
         {
             let _ = cancel_tx.send(());
-            return Ok(true);
+            stopped = true;
         }
-        if agent == AgentKind::Codebuddy
+
+        if !stopped
+            && agent == AgentKind::Codebuddy
             && let Some(bin) = crate::config::resolve_binary("codebuddy")
         {
             let ok = crate::config::tokio_command(&bin)
@@ -975,9 +1114,48 @@ impl AgentManager {
                 .await
                 .map(|s| s.success())
                 .unwrap_or(false);
-            return Ok(ok);
+            if ok {
+                stopped = true;
+            }
         }
-        bail!("no active Redlander-managed run for {session_id}")
+
+        // Best-effort kill for any orphaned `codex exec resume ... <session_id>` process.
+        if !stopped
+            && agent == AgentKind::Codex
+            && session_id.len() >= 16
+            && session_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            #[cfg(not(windows))]
+            {
+                let pattern = format!("codex.*{session_id}");
+                if let Ok(st) = tokio::process::Command::new("pkill")
+                    .args(["-f", &pattern])
+                    .status()
+                    .await
+                    && st.success()
+                {
+                    stopped = true;
+                }
+            }
+        }
+
+        // Always emit Idle/completed so archived or externally-finished sessions immediately stop
+        // showing Running instead of leaving the user trapped behind an error banner.
+        let _ = self.events_tx.send(SessionStreamEvent {
+            agent,
+            session_id: session_id.to_owned(),
+            run_id: None,
+            event_type: "completed".into(),
+            entry: None,
+            delta_text: None,
+            status: Some(SessionStatus::Idle),
+            error: None,
+            context_usage: None,
+            queued_prompts: None,
+        });
+        Ok(stopped)
     }
 }
 

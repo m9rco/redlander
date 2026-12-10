@@ -367,6 +367,15 @@ pub fn resolve_binary(name: &str) -> Option<PathBuf> {
             return Some(candidate);
         }
     }
+    #[cfg(target_os = "macos")]
+    if name == "codex" {
+        let bundled = PathBuf::from(
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+        );
+        if bundled.is_file() {
+            return Some(bundled);
+        }
+    }
     None
 }
 
@@ -398,5 +407,155 @@ pub fn resolve_binary(name: &str) -> Option<PathBuf> {
             return Some(plain);
         }
     }
+
+    // Fallback for Microsoft Store packaged Codex Desktop (`WindowsApps\OpenAI.Codex_*\app\resources\codex.exe`).
+    if name.eq_ignore_ascii_case("codex") {
+        let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into());
+        let win_apps = Path::new(&pf).join("WindowsApps");
+        if let Ok(entries) = std::fs::read_dir(&win_apps) {
+            let mut candidates: Vec<PathBuf> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let fname = e.file_name().to_string_lossy().into_owned();
+                    if fname.starts_with("OpenAI.Codex_") {
+                        let exe = e.path().join("app").join("resources").join("codex.exe");
+                        if exe.is_file() {
+                            return Some(exe);
+                        }
+                    }
+                    None
+                })
+                .collect();
+            candidates.sort();
+            if let Some(newest) = candidates.pop() {
+                return Some(newest);
+            }
+        }
+    }
     None
+}
+
+/// Discovers the active OS HTTP/HTTPS proxy URL when background daemons (LaunchAgent / Scheduled Task)
+/// do not inherit interactive shell `http_proxy` / `https_proxy` variables.
+pub fn detect_system_proxy() -> Option<String> {
+    for var in ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"] {
+        if let Ok(val) = std::env::var(var)
+            && !val.trim().is_empty()
+        {
+            return Some(val.trim().to_owned());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("scutil").arg("--proxy").output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut https_en = false;
+            let mut https_host = String::new();
+            let mut https_port = String::new();
+            let mut http_en = false;
+            let mut http_host = String::new();
+            let mut http_port = String::new();
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    let key = k.trim();
+                    let val = v.trim();
+                    match key {
+                        "HTTPSEnable" => https_en = val == "1",
+                        "HTTPSProxy" => https_host = val.to_owned(),
+                        "HTTPSPort" => https_port = val.to_owned(),
+                        "HTTPEnable" => http_en = val == "1",
+                        "HTTPProxy" => http_host = val.to_owned(),
+                        "HTTPPort" => http_port = val.to_owned(),
+                        _ => {}
+                    }
+                }
+            }
+            if https_en && !https_host.is_empty() && !https_port.is_empty() {
+                return Some(format!("http://{https_host}:{https_port}"));
+            }
+            if http_en && !http_host.is_empty() && !http_port.is_empty() {
+                return Some(format!("http://{http_host}:{http_port}"));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Ok(out) = std::process::Command::new("reg.exe")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            ])
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut enabled = false;
+            let mut server = String::new();
+            for line in text.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 3 {
+                    if parts[0].eq_ignore_ascii_case("ProxyEnable") {
+                        enabled = parts[2].eq_ignore_ascii_case("0x1") || parts[2] == "1";
+                    } else if parts[0].eq_ignore_ascii_case("ProxyServer") {
+                        server = parts[2..].join(" ");
+                    }
+                }
+            }
+            if enabled && !server.trim().is_empty() {
+                let raw = server.trim();
+                let picked = if raw.contains('=') {
+                    raw.split(';')
+                        .find_map(|entry| {
+                            let (k, v) = entry.split_once('=')?;
+                            if k.eq_ignore_ascii_case("https") {
+                                Some(v.trim())
+                            } else {
+                                None
+                            }
+                        })
+                        .or_else(|| {
+                            raw.split(';')
+                                .find_map(|entry| entry.split_once('=').map(|(_, v)| v.trim()))
+                        })
+                        .unwrap_or(raw)
+                } else {
+                    raw
+                };
+                if picked.contains("://") {
+                    return Some(picked.to_owned());
+                }
+                return Some(format!("http://{picked}"));
+            }
+        }
+    }
+
+    None
+}
+
+/// Applies detected system proxy variables to spawned agent CLI subprocesses (`codex`, `codebuddy`)
+/// when not already present in the daemon environment.
+pub fn apply_proxy_env(cmd: &mut tokio::process::Command) {
+    if let Some(proxy) = detect_system_proxy() {
+        for var in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"] {
+            if std::env::var(var)
+                .map(|v| v.trim().is_empty())
+                .unwrap_or(true)
+            {
+                cmd.env(var, &proxy);
+            }
+        }
+        for var in ["no_proxy", "NO_PROXY"] {
+            if std::env::var(var)
+                .map(|v| v.trim().is_empty())
+                .unwrap_or(true)
+            {
+                cmd.env(var, "localhost,127.0.0.1,::1,*.local");
+            }
+        }
+    }
 }

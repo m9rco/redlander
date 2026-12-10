@@ -517,10 +517,16 @@ final class AppStore: ObservableObject {
 
         // Optimistic UI update so archive / restore feels instantaneous.
         if archived {
+            updated.status = .idle
+            updated.queuedCount = 0
             sessions.removeAll { $0.id == session.id && $0.agent == session.agent }
             archivedSessions.removeAll { $0.id == session.id && $0.agent == session.agent }
             archivedSessions.insert(updated, at: 0)
             recentlyArchivedSession = updated
+            if activeSession?.id == session.id && activeSession?.agent == session.agent {
+                queuedPrompts = []
+                streamingBuffer = ""
+            }
         } else {
             archivedSessions.removeAll { $0.id == session.id && $0.agent == session.agent }
             if !sessions.contains(where: { $0.id == session.id && $0.agent == session.agent }) {
@@ -1058,39 +1064,76 @@ final class AppStore: ObservableObject {
 
     func cancelActiveRun() async {
         guard let session = activeSession else { return }
+        await cancelRun(for: session)
+    }
+
+    func cancelRun(for target: AgentSession) async {
+        var session = target
         do {
             try await client.cancelRun(agent: session.agent, sessionId: session.id)
+            session.status = .idle
+            if activeSession?.id == session.id && activeSession?.agent == session.agent {
+                activeSession = session
+                streamingBuffer = ""
+                conversationError = nil
+            }
+            updateSessionInList(session)
+            Haptics.notify(.success)
         } catch {
-            conversationError = error.localizedDescription
+            Haptics.notify(.error)
+            if activeSession?.id == session.id && activeSession?.agent == session.agent {
+                conversationError = error.localizedDescription
+            }
         }
     }
 
     // MARK: - Live Streaming Events
 
     private func handleStreamEvent(_ event: SessionStreamEvent) {
-        if event.eventType == "session.bound",
-           let current = activeSession,
-           current.agent == event.agent,
-           current.id.hasPrefix("pending-")
-        {
-            let rebound = AgentSession(
-                id: event.sessionId,
-                agent: current.agent,
-                title: current.title,
-                preview: current.preview,
-                cwd: current.cwd,
-                status: event.status ?? .running,
-                model: current.model,
-                updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
-                messageCount: entries.count,
-                controllable: current.controllable,
-                controlHint: current.controlHint
-            )
-            sessions.removeAll { $0.id == current.id }
-            sessions.insert(rebound, at: 0)
-            activeSession = rebound
-            activeSubscribedKey = (event.agent, event.sessionId)
-            return
+        if event.eventType == "session.bound" {
+            let pendingId = event.runId.map { "pending-\($0)" }
+            if let current = activeSession,
+               current.agent == event.agent,
+               current.id.hasPrefix("pending-")
+            {
+                let rebound = AgentSession(
+                    id: event.sessionId,
+                    agent: current.agent,
+                    title: current.title,
+                    preview: current.preview,
+                    cwd: current.cwd,
+                    status: event.status ?? .running,
+                    model: current.model,
+                    updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
+                    messageCount: entries.count,
+                    controllable: current.controllable,
+                    controlHint: current.controlHint
+                )
+                sessions.removeAll { $0.id == current.id }
+                sessions.insert(rebound, at: 0)
+                activeSession = rebound
+                activeSubscribedKey = (event.agent, event.sessionId)
+                return
+            }
+            if let pendingId,
+               let idx = sessions.firstIndex(where: { $0.id == pendingId && $0.agent == event.agent })
+            {
+                let existing = sessions[idx]
+                sessions[idx] = AgentSession(
+                    id: event.sessionId,
+                    agent: existing.agent,
+                    title: existing.title,
+                    preview: existing.preview,
+                    cwd: existing.cwd,
+                    status: event.status ?? existing.status,
+                    model: existing.model,
+                    updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
+                    messageCount: existing.messageCount,
+                    controllable: existing.controllable,
+                    controlHint: existing.controlHint
+                )
+                return
+            }
         }
 
         if let status = event.status {
@@ -1104,6 +1147,12 @@ final class AppStore: ObservableObject {
                 }
                 sess.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
                 updateSessionInList(sess)
+            } else if var archived = archivedSessions.first(where: { $0.id == event.sessionId && $0.agent == event.agent }) {
+                archived.status = status
+                if let qp = event.queuedPrompts {
+                    archived.queuedCount = qp.count
+                }
+                updateSessionInList(archived)
             }
         }
 
@@ -1138,8 +1187,11 @@ final class AppStore: ObservableObject {
         }
 
         if let entry = event.entry {
-            if !streamingBuffer.isEmpty && entry.kind == .assistant {
-                streamingBuffer = ""
+            if entry.kind == .assistant {
+                if !streamingBuffer.isEmpty {
+                    streamingBuffer = ""
+                }
+                conversationError = nil
             }
             let incomingTrim = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
             // Replace matching optimistic or just-echoed user bubble instead of duplicating it.
@@ -1173,6 +1225,7 @@ final class AppStore: ObservableObject {
 
         if event.eventType == "completed" {
             Haptics.notify(.success)
+            conversationError = nil
             if !streamingBuffer.isEmpty {
                 entries.append(
                     TranscriptEntry(
@@ -1206,6 +1259,9 @@ final class AppStore: ObservableObject {
     private func updateSessionInList(_ updated: AgentSession) {
         if let idx = sessions.firstIndex(where: { $0.id == updated.id && $0.agent == updated.agent }) {
             sessions[idx] = updated
+        }
+        if let idx = archivedSessions.firstIndex(where: { $0.id == updated.id && $0.agent == updated.agent }) {
+            archivedSessions[idx] = updated
         }
     }
 }

@@ -455,6 +455,14 @@ struct SessionListView: View {
                         )
                     }
                     .contextMenu {
+                        if session.status == .running {
+                            Button(role: .destructive) {
+                                Haptics.notify(.warning)
+                                Task { await store.cancelRun(for: session) }
+                            } label: {
+                                Label("Stop Run", systemImage: "stop.circle.fill")
+                            }
+                        }
                         if session.archived {
                             Button {
                                 Haptics.impact(.medium)

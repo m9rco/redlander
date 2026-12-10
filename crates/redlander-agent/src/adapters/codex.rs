@@ -408,6 +408,7 @@ pub fn list_sessions(limit: usize, include_archived: bool) -> Result<Vec<AgentSe
     };
 
     let mut stmt = conn.prepare(sql)?;
+    let now_ms = chrono::Utc::now().timestamp_millis();
     let rows = stmt.query_map([limit as i64], |row| {
         let id: String = row.get(0)?;
         let raw_title: String = row.get(1)?;
@@ -418,7 +419,8 @@ pub fn list_sessions(limit: usize, include_archived: bool) -> Result<Vec<AgentSe
         let rollout_path: Option<String> = row.get(6)?;
         let tokens_used: Option<i64> = row.get(7)?;
         let archived: bool = row.get::<_, i64>(8).unwrap_or(0) != 0;
-        let status = if running_threads.contains(&id) {
+        let recently_active = now_ms.saturating_sub(updated_at_ms) < 600_000;
+        let status = if running_threads.contains(&id) && recently_active {
             SessionStatus::Running
         } else {
             SessionStatus::Idle
@@ -860,12 +862,15 @@ pub fn spawn_run(
     let bin = resolve_binary("codex").context("codex CLI not found in PATH")?;
     let mut cmd = tokio_command(&bin);
     cmd.env("PATH", augmented_path());
+    crate::config::apply_proxy_env(&mut cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    if let Some(id) = session_id {
-        cmd.args(["exec", "resume", "--json", "--skip-git-repo-check"]);
+    let resumable_id = session_id.filter(|id| !id.trim().is_empty() && !id.starts_with("pending-"));
+
+    if let Some(id) = resumable_id {
+        cmd.args(["exec", "resume", "--json", "--skip-git-repo-check", "--all"]);
         if let Some(m) = model
             && !m.trim().is_empty()
         {
@@ -874,6 +879,8 @@ pub fn spawn_run(
         for img in image_paths {
             cmd.arg("-i").arg(img);
         }
+        // `--` prevents variadic `-i <FILE>...` or dash-prefixed prompts from swallowing positional args.
+        cmd.arg("--");
         cmd.arg(id);
         cmd.arg(prompt);
     } else {
@@ -889,6 +896,7 @@ pub fn spawn_run(
         for img in image_paths {
             cmd.arg("-i").arg(img);
         }
+        cmd.arg("--");
         cmd.arg(prompt);
     }
 
@@ -1049,6 +1057,12 @@ pub async fn stream_child(
                                     .or_else(|| v.get("message").and_then(|x| x.as_str()))
                                     .unwrap_or("Codex run failed")
                                     .to_owned();
+                                // Transient reconnect notices emitted by `codex exec --json` are non-fatal.
+                                if ev_type == "error"
+                                    && msg.trim().to_ascii_lowercase().starts_with("reconnecting")
+                                {
+                                    continue;
+                                }
                                 let _ = tx.send(SessionStreamEvent {
                                     agent: AgentKind::Codex,
                                     session_id: current_session_id.clone(),

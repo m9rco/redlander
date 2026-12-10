@@ -1241,6 +1241,7 @@ pub fn spawn_run(
     let bin = resolve_binary("codebuddy").context("codebuddy CLI not found in PATH")?;
     let mut cmd = tokio_command(&bin);
     cmd.env("PATH", augmented_path());
+    crate::config::apply_proxy_env(&mut cmd);
     cmd.env("CODEBUDDY_SKIP_GIT_BASH_CHECK", "1");
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
