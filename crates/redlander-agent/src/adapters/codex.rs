@@ -419,8 +419,10 @@ pub fn list_sessions(limit: usize, include_archived: bool) -> Result<Vec<AgentSe
         let rollout_path: Option<String> = row.get(6)?;
         let tokens_used: Option<i64> = row.get(7)?;
         let archived: bool = row.get::<_, i64>(8).unwrap_or(0) != 0;
-        let recently_active = now_ms.saturating_sub(updated_at_ms) < 600_000;
-        let status = if running_threads.contains(&id) && recently_active {
+        let recently_active = running_threads.get(&id).is_some_and(|&turn_started_ms| {
+            now_ms.saturating_sub(updated_at_ms.max(turn_started_ms)) < 600_000
+        });
+        let status = if recently_active {
             SessionStatus::Running
         } else {
             SessionStatus::Idle
@@ -490,26 +492,29 @@ pub fn set_archived(session_id: &str, archived: bool) -> Result<bool> {
     Ok(updated > 0)
 }
 
-fn load_running_thread_ids(history_db: &Path) -> std::collections::HashSet<String> {
-    let mut set = std::collections::HashSet::new();
+fn load_running_thread_ids(history_db: &Path) -> std::collections::HashMap<String, i64> {
+    let mut map = std::collections::HashMap::new();
     let Ok(conn) = open_ro(history_db) else {
-        return set;
+        return map;
     };
     let cutoff_secs = chrono::Utc::now().timestamp().saturating_sub(1800);
     let Ok(mut stmt) = conn.prepare(
-        "SELECT DISTINCT thread_id FROM thread_turns
+        "SELECT thread_id, MAX(COALESCE(started_at, 0)) FROM thread_turns
          WHERE status IN ('in_progress', 'running', 'inProgress')
            AND completed_at IS NULL
-           AND COALESCE(started_at, 0) >= ?1",
+           AND COALESCE(started_at, 0) >= ?1
+         GROUP BY thread_id",
     ) else {
-        return set;
+        return map;
     };
-    if let Ok(rows) = stmt.query_map([cutoff_secs], |row| row.get::<_, String>(0)) {
-        for id in rows.flatten() {
-            set.insert(id);
+    if let Ok(rows) = stmt.query_map([cutoff_secs], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    }) {
+        for (id, started_s) in rows.flatten() {
+            map.insert(id, started_s.saturating_mul(1000));
         }
     }
-    set
+    map
 }
 
 fn list_sessions_from_index(path: &Path, limit: usize) -> Result<Vec<AgentSession>> {
@@ -566,7 +571,11 @@ pub fn change_signature(_session_id: &str) -> u64 {
         return 0;
     };
     let mut sig = 0u64;
-    for name in ["thread_history_1.sqlite", "thread_history_1.sqlite-wal"] {
+    for name in [
+        "thread_history_1.sqlite",
+        "thread_history_1.sqlite-wal",
+        "state_5.sqlite-wal",
+    ] {
         if let Ok(meta) = fs::metadata(home.join(name)) {
             let mtime = meta
                 .modified()
@@ -578,6 +587,70 @@ pub fn change_signature(_session_id: &str) -> u64 {
         }
     }
     sig
+}
+
+fn is_lock_file_held(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    match file.try_lock_shared() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(_) => false,
+    }
+}
+
+/// Returns `true` when another live Codex process (such as Codex Desktop `app-server` or an
+/// active TUI session) currently holds the exclusive writer lock for `session_id`.
+pub fn has_active_writer_lock(session_id: &str) -> bool {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() || trimmed.starts_with("pending-") {
+        return false;
+    }
+    let Ok(home) = codex_home() else {
+        return false;
+    };
+    let lock_path = home
+        .join("thread-writer-locks")
+        .join(format!("{trimmed}.lock"));
+    is_lock_file_held(&lock_path)
+}
+
+/// Deliver a message to a Codex session owned by a live writer (e.g. Codex Desktop `app-server`)
+/// via `codex queue --thread=<id> --message=<prompt>`, which writes to `queue_1.sqlite` and is
+/// automatically picked up and executed by the active Desktop session.
+pub async fn enqueue_message(session_id: &str, prompt: &str) -> Result<()> {
+    let bin = resolve_binary("codex").context("codex CLI not found in PATH")?;
+    let mut cmd = tokio_command(&bin);
+    cmd.env("PATH", augmented_path());
+    crate::config::apply_proxy_env(&mut cmd);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .arg("queue")
+        .arg(format!("--thread={session_id}"))
+        .arg(format!("--message={prompt}"));
+
+    let out = cmd
+        .output()
+        .await
+        .context("failed to spawn 'codex queue'")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim().to_owned()
+        } else if !stdout.trim().is_empty() {
+            stdout.trim().to_owned()
+        } else {
+            format!("codex queue exited with status {}", out.status)
+        };
+        bail!("{}", truncate_str(&detail, 800));
+    }
+    Ok(())
 }
 
 pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
@@ -915,6 +988,7 @@ pub async fn stream_child(
     run_id: String,
     tx: broadcast::Sender<SessionStreamEvent>,
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    fallback_queue_prompt: Option<String>,
 ) -> Result<bool> {
     let stdout = child.stdout.take().context("missing codex stdout")?;
     let stderr = child.stderr.take();
@@ -1138,11 +1212,45 @@ pub async fn stream_child(
             queued_prompts: None,
         });
     } else {
+        let lower_err = stderr_text.to_ascii_lowercase();
+        let is_writer_conflict = lower_err.contains("already has an active writer")
+            || lower_err.contains("thread-store conflict");
+        if is_writer_conflict
+            && !current_session_id.starts_with("pending-")
+            && let Some(ref queue_prompt) = fallback_queue_prompt
+        {
+            eprintln!(
+                "redlander-agent: codex thread {current_session_id} has active writer; falling back to 'codex queue'"
+            );
+            match enqueue_message(&current_session_id, queue_prompt).await {
+                Ok(()) => {
+                    let _ = tx.send(SessionStreamEvent {
+                        agent: AgentKind::Codex,
+                        session_id: current_session_id,
+                        run_id: Some(run_id),
+                        event_type: "status".into(),
+                        entry: None,
+                        delta_text: None,
+                        status: Some(SessionStatus::Running),
+                        error: None,
+                        context_usage: latest_context,
+                        queued_prompts: None,
+                    });
+                    return Ok(false);
+                }
+                Err(queue_err) => {
+                    eprintln!(
+                        "redlander-agent: codex queue fallback failed ({current_session_id}): {queue_err}"
+                    );
+                }
+            }
+        }
         let err_msg = if stderr_text.trim().is_empty() {
             format!("codex exited with status {status}")
         } else {
             truncate_str(stderr_text.trim(), 1000)
         };
+        eprintln!("redlander-agent: codex exec failed ({current_session_id}): {err_msg}");
         let _ = tx.send(SessionStreamEvent {
             agent: AgentKind::Codex,
             session_id: current_session_id,
@@ -1182,4 +1290,30 @@ pub fn truncate_str(text: &str, max_chars: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_exclusive_writer_lock_file() {
+        let dir =
+            std::env::temp_dir().join(format!("redlander-lock-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join("test-thread.lock");
+        let holder = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        holder.lock().unwrap();
+        assert!(is_lock_file_held(&lock_path));
+        holder.unlock().unwrap();
+        assert!(!is_lock_file_held(&lock_path));
+        drop(holder);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

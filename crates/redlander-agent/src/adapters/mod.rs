@@ -690,6 +690,7 @@ impl AgentManager {
                         rid,
                         mgr.events_tx.clone(),
                         cancel_rx,
+                        None,
                     )
                     .await
                     .unwrap_or(false);
@@ -928,6 +929,32 @@ impl AgentManager {
 
             match params.agent {
                 AgentKind::Codex => {
+                    // When Codex Desktop (`app-server`) or another live Codex session owns this
+                    // thread's exclusive writer lock, `codex exec resume` fails with a thread-store
+                    // conflict. Route directly via `codex queue` so the live Desktop session picks
+                    // up and executes the prompt immediately.
+                    if codex::has_active_writer_lock(&params.session_id) {
+                        eprintln!(
+                            "redlander-agent: codex thread {} is owned by active writer; delivering via 'codex queue'",
+                            params.session_id
+                        );
+                        codex::enqueue_message(&params.session_id, &effective_prompt).await?;
+                        let qlen = self
+                            .prompt_queues
+                            .lock()
+                            .await
+                            .get(&(AgentKind::Codex, params.session_id.clone()))
+                            .map(|q| q.len())
+                            .unwrap_or(0);
+                        return Ok(SessionRunResult {
+                            session_id: params.session_id,
+                            run_id,
+                            queued: false,
+                            queue_id: None,
+                            queue_length: qlen,
+                        });
+                    }
+
                     let child = codex::spawn_run(
                         Some(&params.session_id),
                         &cwd,
@@ -944,6 +971,7 @@ impl AgentManager {
                     let mgr = self.clone();
                     let sid = params.session_id.clone();
                     let rid = run_id.clone();
+                    let fallback_prompt = effective_prompt.clone();
                     tokio::spawn(async move {
                         let cancelled = codex::stream_child(
                             child,
@@ -951,6 +979,7 @@ impl AgentManager {
                             rid,
                             mgr.events_tx.clone(),
                             cancel_rx,
+                            Some(fallback_prompt),
                         )
                         .await
                         .unwrap_or(false);
