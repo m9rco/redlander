@@ -180,6 +180,46 @@ pub enum EntryKind {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InteractionOption {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recommended: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InteractionQuestion {
+    pub question: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub multi_select: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<InteractionOption>,
+}
+
+/// Interactive feedback / choice / plan-review / desktop-approval prompt from an agent.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentInteraction {
+    /// `"question"` | `"plan_review"` | `"desktop_approval"`
+    pub kind: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<InteractionQuestion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<InteractionOption>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub requires_desktop: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pending: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TranscriptEntry {
     pub id: String,
     pub kind: EntryKind,
@@ -196,6 +236,8 @@ pub struct TranscriptEntry {
     pub timestamp_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interaction: Option<AgentInteraction>,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -212,6 +254,8 @@ pub struct SessionDetail {
     pub subscribed: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_interaction: Option<AgentInteraction>,
 }
 
 /// Top-level message transmitted inside an E2E encrypted frame.

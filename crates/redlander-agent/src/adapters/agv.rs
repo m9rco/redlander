@@ -8,13 +8,14 @@
 //!   3. `google-antigravity` Python SDK (when installed).
 
 use crate::{
-    adapters::codex::{compact_title, truncate_str},
+    adapters::codex::{compact_title, strip_recommended_prefix, truncate_str},
     config::{augmented_path, config_root, home_dir, resolve_binary},
 };
 use anyhow::{Context, Result, bail};
 use redlander_core::protocol::{
-    AgentKind, AgentModelOption, AgentQuotaInfo, AgentRuntimeInfo, AgentSession, ContextUsageInfo,
-    EntryKind, SessionDetail, SessionStatus, SessionStreamEvent, TranscriptEntry,
+    AgentInteraction, AgentKind, AgentModelOption, AgentQuotaInfo, AgentRuntimeInfo, AgentSession,
+    ContextUsageInfo, EntryKind, InteractionOption, InteractionQuestion, SessionDetail,
+    SessionStatus, SessionStreamEvent, TranscriptEntry,
 };
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
@@ -632,14 +633,22 @@ pub fn list_sessions(
             // SQLite `conversation_summaries.db` often lags with stale `not_fully_idle = 1`.
             let status = if let Some(m) = rmeta {
                 if m.running {
-                    SessionStatus::Running
+                    if has_pending_interaction_fast(&id) {
+                        SessionStatus::WaitingInput
+                    } else {
+                        SessionStatus::Running
+                    }
                 } else if status_str.contains("ERROR") || status_str.contains("FAILED") {
                     SessionStatus::Error
                 } else {
                     SessionStatus::Idle
                 }
             } else if status_str.contains("RUNNING") || not_fully_idle != 0 {
-                SessionStatus::Running
+                if has_pending_interaction_fast(&id) {
+                    SessionStatus::WaitingInput
+                } else {
+                    SessionStatus::Running
+                }
             } else if status_str.contains("ERROR") || status_str.contains("FAILED") {
                 SessionStatus::Error
             } else {
@@ -836,14 +845,22 @@ fn get_session_meta(
             let archived = rmeta.is_some_and(|m| m.archived);
             let status = if let Some(m) = rmeta {
                 if m.running {
-                    SessionStatus::Running
+                    if has_pending_interaction_fast(&id) {
+                        SessionStatus::WaitingInput
+                    } else {
+                        SessionStatus::Running
+                    }
                 } else if status_str.contains("ERROR") || status_str.contains("FAILED") {
                     SessionStatus::Error
                 } else {
                     SessionStatus::Idle
                 }
             } else if status_str.contains("RUNNING") || not_fully_idle != 0 {
-                SessionStatus::Running
+                if has_pending_interaction_fast(&id) {
+                    SessionStatus::WaitingInput
+                } else {
+                    SessionStatus::Running
+                }
             } else if status_str.contains("ERROR") || status_str.contains("FAILED") {
                 SessionStatus::Error
             } else {
@@ -958,29 +975,124 @@ pub fn get_session(
 
     let path = transcript_path(session_id)?;
     let mut entries = Vec::new();
+    let mut last_planner_calls: Vec<(String, Value)> = Vec::new();
+    let mut results_after_last_planner: usize = 0;
+    let mut user_after_last_planner = false;
+    let mut last_step_ts_ms: i64 = 0;
+
+    let mut process_line = |line: &str| {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        if let Some(ts) = v
+            .get("created_at")
+            .and_then(|x| x.as_str())
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.timestamp_millis())
+        {
+            last_step_ts_ms = last_step_ts_ms.max(ts);
+        }
+        match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+            "PLANNER_RESPONSE" => {
+                last_planner_calls.clear();
+                results_after_last_planner = 0;
+                user_after_last_planner = false;
+                if let Some(calls) = v.get("tool_calls").and_then(|x| x.as_array()) {
+                    for call in calls {
+                        let name = call
+                            .get("name")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("tool")
+                            .to_owned();
+                        let args = call
+                            .get("arguments")
+                            .or_else(|| call.get("args"))
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        last_planner_calls.push((name, args));
+                    }
+                }
+            }
+            "GENERIC" => {
+                results_after_last_planner = results_after_last_planner.saturating_add(1);
+            }
+            "USER_INPUT" => {
+                user_after_last_planner = true;
+            }
+            "SYSTEM_MESSAGE"
+                if v.get("content")
+                    .and_then(|x| x.as_str())
+                    .and_then(extract_remote_user_message)
+                    .is_some() =>
+            {
+                user_after_last_planner = true;
+            }
+            _ => {}
+        }
+        entries.extend(parse_agv_step(&v));
+    };
+
     if path.exists() && limit > 0 {
         let mut file = File::open(&path)?;
         let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
         let tail_window: u64 = 2 * 1024 * 1024;
         if limit <= 200 && file_len > tail_window {
-            // Fast tail read for 2s live polling on multi-MB transcripts.
+            // Fast tail read for 1s live polling on multi-MB transcripts.
             let _ = file.seek(SeekFrom::Start(file_len - tail_window));
             let mut reader = StdBufReader::new(file);
             let mut discard = String::new();
             let _ = reader.read_line(&mut discard);
             for line in reader.lines().map_while(Result::ok) {
-                if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                    entries.extend(parse_agv_step(&v));
-                }
+                process_line(&line);
             }
         } else {
             let reader = StdBufReader::new(file);
             for line in reader.lines().map_while(Result::ok) {
-                if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                    entries.extend(parse_agv_step(&v));
-                }
+                process_line(&line);
             }
         }
+    }
+
+    let mut pending_interaction: Option<AgentInteraction> = None;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let stalled_ms = if last_step_ts_ms > 0 {
+        now_ms.saturating_sub(last_step_ts_ms)
+    } else {
+        0
+    };
+
+    if !user_after_last_planner && last_planner_calls.len() > results_after_last_planner {
+        let unreturned = &last_planner_calls[results_after_last_planner..];
+        if let Some((_, q_args)) = unreturned.iter().find(|(n, _)| n == "ask_question") {
+            if let Some(mut inter) = build_agv_question_interaction(q_args) {
+                inter.pending = true;
+                pending_interaction = Some(inter);
+                session.status = SessionStatus::WaitingInput;
+            }
+        } else if (session.status == SessionStatus::Running
+            || session.status == SessionStatus::WaitingInput)
+            && stalled_ms >= agv_stall_threshold_ms(unreturned)
+        {
+            let inter = build_agv_desktop_approval_interaction(unreturned);
+            pending_interaction = Some(inter);
+            session.status = SessionStatus::WaitingInput;
+        }
+    }
+
+    // Also surface unanswered RequestFeedback plan/artifact reviews at the tail of an idle turn.
+    if pending_interaction.is_none()
+        && !user_after_last_planner
+        && session.status != SessionStatus::Running
+        && let Some(last_inter_entry) = entries.iter_mut().rev().take(6).find(|e| {
+            e.interaction
+                .as_ref()
+                .is_some_and(|i| i.kind == "plan_review" || i.kind == "question")
+        })
+        && let Some(ref mut inter) = last_inter_entry.interaction
+    {
+        inter.pending = true;
+        pending_interaction = Some(inter.clone());
+        session.status = SessionStatus::WaitingInput;
     }
 
     let has_more = entries.len() > limit;
@@ -995,7 +1107,300 @@ pub fn get_session(
         queued_prompts: Vec::new(),
         subscribed: false,
         has_more,
+        pending_interaction,
     })
+}
+
+fn unwrap_json_val(v: &Value) -> Value {
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        let looks_json = (trimmed.starts_with('{') && trimmed.ends_with('}'))
+            || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+            || (trimmed.starts_with('"') && trimmed.ends_with('"'));
+        if looks_json && let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            return parsed;
+        }
+    }
+    v.clone()
+}
+
+fn arg_str(args: &Value, key: &str) -> Option<String> {
+    let raw = args.get(key)?;
+    match unwrap_json_val(raw) {
+        Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        }
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn build_agv_question_interaction(args: &Value) -> Option<AgentInteraction> {
+    let raw_q = args.get("questions")?;
+    let parsed_q = unwrap_json_val(raw_q);
+    let arr = parsed_q.as_array()?;
+    let mut questions = Vec::new();
+    for item in arr {
+        let q_text = item
+            .get("question")
+            .or_else(|| item.get("title"))
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Please choose an option")
+            .to_owned();
+        let multi = item
+            .get("is_multi_select")
+            .or_else(|| item.get("multiSelect"))
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        let mut options = Vec::new();
+        if let Some(opts) = item.get("options").and_then(|x| x.as_array()) {
+            for opt in opts {
+                let raw = opt
+                    .as_str()
+                    .or_else(|| opt.get("label").and_then(|x| x.as_str()))
+                    .map(str::trim)
+                    .unwrap_or("");
+                if raw.is_empty() {
+                    continue;
+                }
+                let (label, recommended) = strip_recommended_prefix(raw);
+                options.push(InteractionOption {
+                    label,
+                    value: Some(raw.to_owned()),
+                    recommended,
+                });
+            }
+        }
+        questions.push(InteractionQuestion {
+            question: q_text,
+            multi_select: multi,
+            options,
+        });
+    }
+    if questions.is_empty() {
+        return None;
+    }
+    Some(AgentInteraction {
+        kind: "question".into(),
+        title: "Antigravity Question".into(),
+        summary: None,
+        artifact_path: None,
+        command_detail: None,
+        questions,
+        actions: Vec::new(),
+        requires_desktop: false,
+        pending: false,
+    })
+}
+
+fn build_agv_artifact_review_interaction(args: &Value) -> Option<AgentInteraction> {
+    let raw_meta = args.get("ArtifactMetadata")?;
+    let meta = unwrap_json_val(raw_meta);
+    let req_fb = meta
+        .get("RequestFeedback")
+        .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "true")))
+        .unwrap_or(false);
+    if !req_fb {
+        return None;
+    }
+    let path = arg_str(args, "Path");
+    let summary = meta
+        .get("Summary")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(AgentInteraction {
+        kind: "plan_review".into(),
+        title: "Review Plan & Proceed".into(),
+        summary,
+        artifact_path: path,
+        command_detail: None,
+        questions: Vec::new(),
+        actions: vec![
+            InteractionOption {
+                label: "Proceed".into(),
+                value: Some("proceed".into()),
+                recommended: true,
+            },
+            InteractionOption {
+                label: "Request Changes".into(),
+                value: Some(String::new()),
+                recommended: false,
+            },
+        ],
+        requires_desktop: false,
+        pending: false,
+    })
+}
+
+fn describe_agv_tool_call(name: &str, args: &Value) -> String {
+    match name {
+        "run_command" => arg_str(args, "toolSummary")
+            .or_else(|| arg_str(args, "CommandLine").map(|c| compact_title(&c, 96)))
+            .unwrap_or_else(|| "run_command".into()),
+        "read_file" | "write_file" | "edit_file" => {
+            arg_str(args, "Path").unwrap_or_else(|| name.to_owned())
+        }
+        "update_focus" => arg_str(args, "focus").unwrap_or_else(|| "update_focus".into()),
+        "update_steps" => {
+            if let Some(raw) = args.get("steps")
+                && let Some(arr) = unwrap_json_val(raw).as_array()
+                && let Some(active) = arr
+                    .iter()
+                    .find(|s| s.get("status").and_then(|x| x.as_str()) == Some("in_progress"))
+                    .and_then(|s| s.get("title").and_then(|x| x.as_str()))
+            {
+                return active.to_owned();
+            }
+            "update_steps".into()
+        }
+        "invoke_subagent" => arg_str(args, "Role")
+            .or_else(|| arg_str(args, "TypeName"))
+            .unwrap_or_else(|| "subagent".into()),
+        _ => name.to_owned(),
+    }
+}
+
+fn build_agv_desktop_approval_interaction(unreturned: &[(String, Value)]) -> AgentInteraction {
+    let mut lines = Vec::new();
+    let mut first_path: Option<String> = None;
+    let mut first_cmd: Option<String> = None;
+    for (name, args) in unreturned.iter().take(4) {
+        if first_path.is_none()
+            && let Some(p) = arg_str(args, "Path")
+        {
+            first_path = Some(p);
+        }
+        if first_cmd.is_none()
+            && let Some(c) = arg_str(args, "CommandLine")
+        {
+            first_cmd = Some(truncate_str(&c, 360));
+        }
+        lines.push(format!("• {name}: {}", describe_agv_tool_call(name, args)));
+    }
+    let first_name = unreturned
+        .first()
+        .map(|(n, _)| n.as_str())
+        .unwrap_or("tool");
+    let count = unreturned.len();
+    let title = if count == 1 {
+        format!("Waiting Approval · {first_name}")
+    } else {
+        format!("Waiting Approval · {count} pending actions")
+    };
+    AgentInteraction {
+        kind: "desktop_approval".into(),
+        title,
+        summary: Some(lines.join("\n")),
+        artifact_path: first_path,
+        command_detail: first_cmd,
+        questions: Vec::new(),
+        actions: vec![
+            InteractionOption {
+                label: "Skip & Try Alternative".into(),
+                value: Some(
+                    "请跳过当前等待桌面权限授权的步骤，改用无需额外授权的替代方案继续。".into(),
+                ),
+                recommended: false,
+            },
+            InteractionOption {
+                label: "Send Proceed".into(),
+                value: Some("proceed".into()),
+                recommended: false,
+            },
+        ],
+        requires_desktop: true,
+        pending: true,
+    }
+}
+
+/// Minimum quiet duration before an unreturned AGV tool call is surfaced as waiting for desktop approval.
+/// Fast file I/O or explicit sandbox-bypass calls trip quickly (6s); regular shell commands & subagents get 25s
+/// so ordinary builds/tests do not flash false approval prompts.
+fn agv_stall_threshold_ms(unreturned: &[(String, Value)]) -> i64 {
+    let any_fast_gate = unreturned.iter().any(|(name, args)| {
+        matches!(
+            name.as_str(),
+            "read_file"
+                | "write_file"
+                | "edit_file"
+                | "replace_file_content"
+                | "multi_replace_file_content"
+                | "delete_file"
+                | "browser"
+        ) || (name == "run_command"
+            && arg_str(args, "BypassSandbox").is_some_and(|v| v.eq_ignore_ascii_case("true")))
+    });
+    if any_fast_gate { 6_000 } else { 25_000 }
+}
+
+/// Fast tail check used by `list_sessions` to flag WaitingInput AGV sessions in <0.1ms.
+fn has_pending_interaction_fast(session_id: &str) -> bool {
+    let Ok(path) = transcript_path(session_id) else {
+        return false;
+    };
+    let Some(tail) = read_tail_str(&path, 24 * 1024) else {
+        return false;
+    };
+    let mut last_calls: Vec<(String, Value)> = Vec::new();
+    let mut results_after = 0usize;
+    let mut last_ts_ms: i64 = 0;
+    for line in tail.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if let Some(ts) = v
+            .get("created_at")
+            .and_then(|x| x.as_str())
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.timestamp_millis())
+        {
+            last_ts_ms = last_ts_ms.max(ts);
+        }
+        match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+            "PLANNER_RESPONSE" => {
+                last_calls.clear();
+                results_after = 0;
+                if let Some(calls) = v.get("tool_calls").and_then(|x| x.as_array()) {
+                    for c in calls {
+                        let name = c
+                            .get("name")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("tool")
+                            .to_owned();
+                        let args = c
+                            .get("arguments")
+                            .or_else(|| c.get("args"))
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        last_calls.push((name, args));
+                    }
+                }
+            }
+            "GENERIC" => {
+                results_after = results_after.saturating_add(1);
+            }
+            "USER_INPUT" => {
+                last_calls.clear();
+                results_after = 0;
+            }
+            _ => {}
+        }
+    }
+    if last_calls.len() <= results_after {
+        return false;
+    }
+    let unreturned = &last_calls[results_after..];
+    if unreturned.iter().any(|(n, _)| n == "ask_question") {
+        return true;
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    last_ts_ms > 0 && now_ms.saturating_sub(last_ts_ms) >= agv_stall_threshold_ms(unreturned)
 }
 
 pub fn parse_agv_step(v: &Value) -> Vec<TranscriptEntry> {
@@ -1057,6 +1462,7 @@ pub fn parse_agv_step(v: &Value) -> Vec<TranscriptEntry> {
                     status,
                     timestamp_ms: ts_ms,
                     model: None,
+                    interaction: None,
                 });
             }
         }
@@ -1074,6 +1480,7 @@ pub fn parse_agv_step(v: &Value) -> Vec<TranscriptEntry> {
                     status: status.clone(),
                     timestamp_ms: ts_ms,
                     model: model.clone(),
+                    interaction: None,
                 });
             }
 
@@ -1091,6 +1498,7 @@ pub fn parse_agv_step(v: &Value) -> Vec<TranscriptEntry> {
                         status: status.clone(),
                         timestamp_ms: ts_ms,
                         model: model.clone(),
+                        interaction: None,
                     });
                     break;
                 }
@@ -1103,20 +1511,83 @@ pub fn parse_agv_step(v: &Value) -> Vec<TranscriptEntry> {
                         .and_then(|x| x.as_str())
                         .unwrap_or("tool")
                         .to_owned();
-                    let args = call
+                    let raw_args = call
                         .get("arguments")
                         .or_else(|| call.get("args"))
-                        .map(|a| truncate_str(&a.to_string(), 1500));
+                        .cloned()
+                        .unwrap_or(Value::Null);
+
+                    if name == "ask_question"
+                        && let Some(inter) = build_agv_question_interaction(&raw_args)
+                    {
+                        let q_summary = inter
+                            .questions
+                            .iter()
+                            .enumerate()
+                            .map(|(qi, q)| format!("{}. {}", qi + 1, q.question))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        out.push(TranscriptEntry {
+                            id: format!("agv-step-{step_idx}-ask-{i}"),
+                            kind: EntryKind::Assistant,
+                            text: q_summary,
+                            tool_name: Some("Question".into()),
+                            tool_args: None,
+                            tool_output: None,
+                            status: status.clone(),
+                            timestamp_ms: ts_ms,
+                            model: model.clone(),
+                            interaction: Some(inter),
+                        });
+                        continue;
+                    }
+
+                    if matches!(name.as_str(), "write_file" | "edit_file")
+                        && let Some(inter) = build_agv_artifact_review_interaction(&raw_args)
+                    {
+                        let mut body = inter
+                            .summary
+                            .clone()
+                            .unwrap_or_else(|| "Artifact ready for review.".into());
+                        if let Some(ref p) = inter.artifact_path {
+                            let norm = p.replace('\\', "/");
+                            let uri = if norm.starts_with('/') {
+                                format!("file://{norm}")
+                            } else {
+                                format!("file:///{norm}")
+                            };
+                            let fname = norm.rsplit('/').next().unwrap_or("artifact.md");
+                            body.push_str(&format!("\n\n[{fname}]({uri})"));
+                        }
+                        out.push(TranscriptEntry {
+                            id: format!("agv-step-{step_idx}-artifact-{i}"),
+                            kind: EntryKind::Assistant,
+                            text: body,
+                            tool_name: Some("PlanReview".into()),
+                            tool_args: None,
+                            tool_output: None,
+                            status: status.clone(),
+                            timestamp_ms: ts_ms,
+                            model: model.clone(),
+                            interaction: Some(inter),
+                        });
+                        continue;
+                    }
+
+                    let args_str =
+                        (!raw_args.is_null()).then(|| truncate_str(&raw_args.to_string(), 1500));
+                    let summary_text = describe_agv_tool_call(&name, &raw_args);
                     out.push(TranscriptEntry {
                         id: format!("agv-step-{step_idx}-tool-{i}"),
                         kind: EntryKind::ToolCall,
-                        text: name.clone(),
+                        text: summary_text,
                         tool_name: Some(name),
-                        tool_args: args,
+                        tool_args: args_str,
                         tool_output: None,
                         status: status.clone(),
                         timestamp_ms: ts_ms,
                         model: model.clone(),
+                        interaction: None,
                     });
                 }
             }
@@ -1135,6 +1606,7 @@ pub fn parse_agv_step(v: &Value) -> Vec<TranscriptEntry> {
                     status,
                     timestamp_ms: ts_ms,
                     model: None,
+                    interaction: None,
                 });
             }
         }
@@ -1152,6 +1624,7 @@ pub fn parse_agv_step(v: &Value) -> Vec<TranscriptEntry> {
                         status,
                         timestamp_ms: ts_ms,
                         model: None,
+                        interaction: None,
                     });
                 }
             }

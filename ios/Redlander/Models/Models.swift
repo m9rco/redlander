@@ -631,6 +631,75 @@ enum EntryKind: String, Codable, Hashable {
     case error
 }
 
+struct InteractionOption: Codable, Identifiable, Hashable {
+    var id: String { "\(label)::\(value ?? "")" }
+    let label: String
+    let value: String?
+    let recommended: Bool
+
+    var submitValue: String {
+        value ?? label
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        label = try c.decode(String.self, forKey: .label)
+        value = try c.decodeIfPresent(String.self, forKey: .value)
+        recommended = try c.decodeIfPresent(Bool.self, forKey: .recommended) ?? false
+    }
+}
+
+struct InteractionQuestion: Codable, Identifiable, Hashable {
+    var id: String { question }
+    let question: String
+    let multiSelect: Bool
+    let options: [InteractionOption]
+
+    enum CodingKeys: String, CodingKey {
+        case question, options
+        case multiSelect = "multi_select"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        question = try c.decode(String.self, forKey: .question)
+        multiSelect = try c.decodeIfPresent(Bool.self, forKey: .multiSelect) ?? false
+        options = try c.decodeIfPresent([InteractionOption].self, forKey: .options) ?? []
+    }
+}
+
+struct AgentInteraction: Codable, Hashable {
+    let kind: String
+    let title: String
+    let summary: String?
+    let artifactPath: String?
+    let commandDetail: String?
+    let questions: [InteractionQuestion]
+    let actions: [InteractionOption]
+    let requiresDesktop: Bool
+    let pending: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case kind, title, summary, questions, actions, pending
+        case artifactPath = "artifact_path"
+        case commandDetail = "command_detail"
+        case requiresDesktop = "requires_desktop"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try c.decode(String.self, forKey: .kind)
+        title = try c.decode(String.self, forKey: .title)
+        summary = try c.decodeIfPresent(String.self, forKey: .summary)
+        artifactPath = try c.decodeIfPresent(String.self, forKey: .artifactPath)
+        commandDetail = try c.decodeIfPresent(String.self, forKey: .commandDetail)
+        questions = try c.decodeIfPresent([InteractionQuestion].self, forKey: .questions) ?? []
+        actions = try c.decodeIfPresent([InteractionOption].self, forKey: .actions) ?? []
+        requiresDesktop = try c.decodeIfPresent(Bool.self, forKey: .requiresDesktop) ?? false
+        pending = try c.decodeIfPresent(Bool.self, forKey: .pending) ?? false
+    }
+}
+
 struct TranscriptEntry: Codable, Identifiable, Hashable {
     let id: String
     let kind: EntryKind
@@ -641,6 +710,7 @@ struct TranscriptEntry: Codable, Identifiable, Hashable {
     var status: String?
     var timestampMs: Int64?
     var model: String?
+    var interaction: AgentInteraction?
 
     enum CodingKeys: String, CodingKey {
         case id, kind, text
@@ -650,6 +720,31 @@ struct TranscriptEntry: Codable, Identifiable, Hashable {
         case status
         case timestampMs = "timestamp_ms"
         case model
+        case interaction
+    }
+
+    init(
+        id: String,
+        kind: EntryKind,
+        text: String,
+        toolName: String?,
+        toolArgs: String?,
+        toolOutput: String?,
+        status: String?,
+        timestampMs: Int64?,
+        model: String?,
+        interaction: AgentInteraction? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.text = text
+        self.toolName = toolName
+        self.toolArgs = toolArgs
+        self.toolOutput = toolOutput
+        self.status = status
+        self.timestampMs = timestampMs
+        self.model = model
+        self.interaction = interaction
     }
 }
 
@@ -659,12 +754,14 @@ struct SessionDetail: Codable, Hashable {
     var queuedPrompts: [QueuedPrompt]
     var subscribed: Bool
     var hasMore: Bool?
+    var pendingInteraction: AgentInteraction?
 
     enum CodingKeys: String, CodingKey {
         case session, entries
         case queuedPrompts = "queued_prompts"
         case subscribed
         case hasMore = "has_more"
+        case pendingInteraction = "pending_interaction"
     }
 
     init(from decoder: Decoder) throws {
@@ -674,6 +771,7 @@ struct SessionDetail: Codable, Hashable {
         queuedPrompts = try c.decodeIfPresent([QueuedPrompt].self, forKey: .queuedPrompts) ?? []
         subscribed = try c.decodeIfPresent(Bool.self, forKey: .subscribed) ?? false
         hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore)
+        pendingInteraction = try c.decodeIfPresent(AgentInteraction.self, forKey: .pendingInteraction)
     }
 }
 

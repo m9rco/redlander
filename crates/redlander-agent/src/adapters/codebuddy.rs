@@ -1,15 +1,16 @@
 //! Local CodeBuddy CLI (`codebuddy` / `cbc`) & WorkBuddy (`~/.workbuddy` + `~/.codebuddy`) adapter.
 
 use crate::{
-    adapters::codex::{compact_title, truncate_str},
+    adapters::codex::{compact_title, strip_recommended_prefix, truncate_str},
     config::{
         augmented_path, cached_binary_version, home_dir, resolve_binary, std_command, tokio_command,
     },
 };
 use anyhow::{Context, Result, bail};
 use redlander_core::protocol::{
-    AgentKind, AgentModelOption, AgentQuotaInfo, AgentRuntimeInfo, AgentSession, ContextUsageInfo,
-    EntryKind, SessionDetail, SessionStatus, SessionStreamEvent, TranscriptEntry,
+    AgentInteraction, AgentKind, AgentModelOption, AgentQuotaInfo, AgentRuntimeInfo, AgentSession,
+    ContextUsageInfo, EntryKind, InteractionOption, InteractionQuestion, SessionDetail,
+    SessionStatus, SessionStreamEvent, TranscriptEntry,
 };
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
@@ -1054,6 +1055,7 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
                 queued_prompts: Vec::new(),
                 subscribed: false,
                 has_more: false,
+                pending_interaction: None,
             });
         }
         bail!("CodeBuddy session '{session_id}' not found");
@@ -1071,6 +1073,16 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
         }
     }
 
+    let mut pending_interaction = None;
+    if session.status != SessionStatus::Running
+        && let Some(last) = all_entries.last_mut()
+        && let Some(ref mut inter) = last.interaction
+    {
+        inter.pending = true;
+        pending_interaction = Some(inter.clone());
+        session.status = SessionStatus::WaitingInput;
+    }
+
     let has_more = all_entries.len() > limit;
     if has_more {
         let start = all_entries.len() - limit;
@@ -1083,6 +1095,7 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
         queued_prompts: Vec::new(),
         subscribed: false,
         has_more,
+        pending_interaction,
     })
 }
 
@@ -1127,6 +1140,7 @@ fn parse_cb_line(v: &Value) -> Vec<TranscriptEntry> {
                 status: v.get("status").and_then(|x| x.as_str()).map(str::to_owned),
                 timestamp_ms: ts,
                 model,
+                interaction: None,
             });
         }
         "reasoning" => {
@@ -1158,6 +1172,7 @@ fn parse_cb_line(v: &Value) -> Vec<TranscriptEntry> {
                     status: None,
                     timestamp_ms: ts,
                     model,
+                    interaction: None,
                 });
             }
         }
@@ -1167,6 +1182,35 @@ fn parse_cb_line(v: &Value) -> Vec<TranscriptEntry> {
                 .and_then(|x| x.as_str())
                 .unwrap_or("Tool")
                 .to_owned();
+            if let Some(inter) = parse_cb_interaction(&name, v.get("arguments")) {
+                let body = inter
+                    .summary
+                    .clone()
+                    .or_else(|| {
+                        let q = inter
+                            .questions
+                            .iter()
+                            .enumerate()
+                            .map(|(i, q)| format!("{}. {}", i + 1, q.question))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        (!q.is_empty()).then_some(q)
+                    })
+                    .unwrap_or_else(|| inter.title.clone());
+                out.push(TranscriptEntry {
+                    id,
+                    kind: EntryKind::Assistant,
+                    text: body,
+                    tool_name: Some(name),
+                    tool_args: None,
+                    tool_output: None,
+                    status: Some("waiting_input".into()),
+                    timestamp_ms: ts,
+                    model,
+                    interaction: Some(inter),
+                });
+                return out;
+            }
             let args = v
                 .get("providerData")
                 .and_then(|p| p.get("argumentsDisplayText"))
@@ -1196,6 +1240,7 @@ fn parse_cb_line(v: &Value) -> Vec<TranscriptEntry> {
                 status: Some("called".into()),
                 timestamp_ms: ts,
                 model,
+                interaction: None,
             });
         }
         "function_call_result" => {
@@ -1224,11 +1269,110 @@ fn parse_cb_line(v: &Value) -> Vec<TranscriptEntry> {
                 status: v.get("status").and_then(|x| x.as_str()).map(str::to_owned),
                 timestamp_ms: ts,
                 model,
+                interaction: None,
             });
         }
         _ => {}
     }
     out
+}
+
+fn parse_cb_interaction(name: &str, raw_args: Option<&Value>) -> Option<AgentInteraction> {
+    let lower = name.to_ascii_lowercase();
+    let parsed_args = raw_args.map(|a| {
+        if let Some(s) = a.as_str() {
+            serde_json::from_str::<Value>(s).unwrap_or_else(|_| a.clone())
+        } else {
+            a.clone()
+        }
+    });
+    if lower.contains("askuserquestion") || lower == "ask_user_question" || lower == "ask_question"
+    {
+        let args = parsed_args.as_ref()?;
+        let arr = args.get("questions").and_then(|x| x.as_array())?;
+        let mut questions = Vec::new();
+        for item in arr {
+            let q_text = item
+                .get("question")
+                .or_else(|| item.get("header"))
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Please select an option")
+                .to_owned();
+            let multi = item
+                .get("multiSelect")
+                .or_else(|| item.get("is_multi_select"))
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let mut options = Vec::new();
+            if let Some(opts) = item.get("options").and_then(|x| x.as_array()) {
+                for opt in opts {
+                    let raw = opt
+                        .as_str()
+                        .or_else(|| opt.get("label").and_then(|x| x.as_str()))
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    let (label, recommended) = strip_recommended_prefix(raw);
+                    options.push(InteractionOption {
+                        label,
+                        value: Some(raw.to_owned()),
+                        recommended,
+                    });
+                }
+            }
+            questions.push(InteractionQuestion {
+                question: q_text,
+                multi_select: multi,
+                options,
+            });
+        }
+        if !questions.is_empty() {
+            return Some(AgentInteraction {
+                kind: "question".into(),
+                title: "CodeBuddy Question".into(),
+                summary: None,
+                artifact_path: None,
+                command_detail: None,
+                questions,
+                actions: Vec::new(),
+                requires_desktop: false,
+                pending: false,
+            });
+        }
+    }
+    if lower == "exitplanmode" || lower == "exit_plan_mode" {
+        let summary = parsed_args
+            .as_ref()
+            .and_then(|a| a.get("plan").and_then(|x| x.as_str()))
+            .map(|s| compact_title(s, 180));
+        return Some(AgentInteraction {
+            kind: "plan_review".into(),
+            title: "Plan Ready to Proceed".into(),
+            summary,
+            artifact_path: None,
+            command_detail: None,
+            questions: Vec::new(),
+            actions: vec![
+                InteractionOption {
+                    label: "Approve & Proceed".into(),
+                    value: Some("proceed".into()),
+                    recommended: true,
+                },
+                InteractionOption {
+                    label: "Request Changes".into(),
+                    value: Some(String::new()),
+                    recommended: false,
+                },
+            ],
+            requires_desktop: false,
+            pending: false,
+        });
+    }
+    None
 }
 
 pub fn spawn_run(
@@ -1497,6 +1641,7 @@ pub async fn stream_child(
                 status: Some("cancelled".into()),
                 timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
                 model: None,
+                interaction: None,
             }),
             delta_text: None,
             status: Some(SessionStatus::Idle),
@@ -1628,6 +1773,7 @@ fn parse_cb_stream_events(v: &Value, last_assistant_text: &mut String) -> Vec<Tr
                                     status: None,
                                     timestamp_ms: Some(now_ms),
                                     model: model.clone(),
+                                    interaction: None,
                                 });
                             }
                         }
@@ -1659,6 +1805,7 @@ fn parse_cb_stream_events(v: &Value, last_assistant_text: &mut String) -> Vec<Tr
                                 status: Some("running".into()),
                                 timestamp_ms: Some(now_ms),
                                 model: model.clone(),
+                                interaction: None,
                             });
                         }
                         "text" | "output_text" => {
@@ -1679,6 +1826,7 @@ fn parse_cb_stream_events(v: &Value, last_assistant_text: &mut String) -> Vec<Tr
                                     status: None,
                                     timestamp_ms: Some(now_ms),
                                     model: model.clone(),
+                                    interaction: None,
                                 });
                             }
                         }
@@ -1719,6 +1867,7 @@ fn parse_cb_stream_events(v: &Value, last_assistant_text: &mut String) -> Vec<Tr
                             status: Some(if is_err { "error" } else { "completed" }.into()),
                             timestamp_ms: Some(now_ms),
                             model: None,
+                            interaction: None,
                         });
                     }
                 }
@@ -1746,6 +1895,7 @@ fn parse_cb_stream_events(v: &Value, last_assistant_text: &mut String) -> Vec<Tr
                     status: Some("completed".into()),
                     timestamp_ms: Some(now_ms),
                     model: None,
+                    interaction: None,
                 });
             }
         }

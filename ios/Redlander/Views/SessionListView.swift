@@ -753,7 +753,20 @@ private struct SessionRowView: View {
                     .background(badgeTint.opacity(0.15), in: Capsule())
                     .foregroundStyle(badgeTint)
 
-                    if session.status == .running {
+                    if session.status == .waitingInput {
+                        HStack(spacing: 3) {
+                            Image(systemName: "hand.raised.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("Needs Input")
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(Color.orange.opacity(0.18), in: Capsule())
+                        .foregroundStyle(.orange)
+                    } else if session.status == .running {
                         HStack(spacing: 4) {
                             ProgressView()
                                 .scaleEffect(0.55)
@@ -811,7 +824,7 @@ private struct SessionRowView: View {
 
                     Spacer(minLength: 4)
 
-                    if session.status == .running {
+                    if session.status == .running || session.status == .waitingInput {
                         Text(session.updatedDate, style: .relative)
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.orange)

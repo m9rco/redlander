@@ -42,6 +42,7 @@ final class AppStore: ObservableObject {
 
     @Published var activeSession: AgentSession?
     @Published var entries: [TranscriptEntry] = []
+    @Published var pendingInteraction: AgentInteraction?
     @Published var queuedPrompts: [QueuedPrompt] = []
     @Published var selectedModelOverrides: [String: String] = [:]
     @Published var isLoadingConversation = false
@@ -319,6 +320,7 @@ final class AppStore: ObservableObject {
                 self.workspaces = []
                 self.activeSession = nil
                 self.entries = []
+                self.pendingInteraction = nil
                 self.queuedPrompts = []
                 self.streamingBuffer = ""
                 self.activeSubscribedKey = nil
@@ -391,6 +393,7 @@ final class AppStore: ObservableObject {
                             self.hasReachedHistoryStart = !more || self.loadedEntryLimit >= 2000
                             self.cachedEntriesBySession[self.modelKey(for: current)] = detail.entries
                             self.queuedPrompts = detail.queuedPrompts
+                            self.pendingInteraction = detail.pendingInteraction
                             self.conversationError = nil
                             if !detail.subscribed {
                                 try? await self.client.subscribe(agent: current.agent, sessionId: current.id)
@@ -466,6 +469,7 @@ final class AppStore: ObservableObject {
         activeSubscribedKey = nil
         activeSession = nil
         entries = []
+        pendingInteraction = nil
         queuedPrompts = []
         streamingBuffer = ""
         connectionState = .disconnected
@@ -859,6 +863,7 @@ final class AppStore: ObservableObject {
         let cacheKey = modelKey(for: session)
         activeSession = session
         entries = cachedEntriesBySession[cacheKey] ?? []
+        pendingInteraction = nil
         queuedPrompts = []
         loadedEntryLimit = 150
         isLoadingEarlierEntries = false
@@ -880,6 +885,7 @@ final class AppStore: ObservableObject {
             hasReachedHistoryStart = !more
             cachedEntriesBySession[cacheKey] = detail.entries
             queuedPrompts = detail.queuedPrompts
+            pendingInteraction = detail.pendingInteraction
             if !detail.subscribed {
                 try? await client.subscribe(agent: session.agent, sessionId: session.id)
             }
@@ -916,6 +922,7 @@ final class AppStore: ObservableObject {
             entries = detail.entries
             cachedEntriesBySession[modelKey(for: session)] = detail.entries
             queuedPrompts = detail.queuedPrompts
+            pendingInteraction = detail.pendingInteraction
             let more = detail.hasMore ?? (detail.entries.count >= nextLimit)
             if !more || detail.entries.count <= oldCount || nextLimit >= 2000 {
                 hasReachedHistoryStart = true
@@ -930,6 +937,7 @@ final class AppStore: ObservableObject {
         await unsubscribeActive()
         activeSession = nil
         entries = []
+        pendingInteraction = nil
         queuedPrompts = []
         loadedEntryLimit = 150
         isLoadingEarlierEntries = false
@@ -953,6 +961,7 @@ final class AppStore: ObservableObject {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (!trimmed.isEmpty || !attachments.isEmpty), var session = activeSession else { return }
         conversationError = nil
+        pendingInteraction = nil
 
         let payloads = attachments.map { $0.toPayload() }
         let displayText: String = {
@@ -1165,6 +1174,7 @@ final class AppStore: ObservableObject {
             session.status = .idle
             if activeSession?.id == session.id && activeSession?.agent == session.agent {
                 activeSession = session
+                pendingInteraction = nil
                 streamingBuffer = ""
                 conversationError = nil
             }
@@ -1269,8 +1279,26 @@ final class AppStore: ObservableObject {
         }
 
         if let status = event.status {
+            let prevStatus = current.status
             current.status = status
             activeSession = current
+            if status == .waitingInput && pendingInteraction == nil && prevStatus != .waitingInput {
+                let targetAgent = current.agent
+                let targetId = current.id
+                let limit = loadedEntryLimit
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          let detail = try? await self.client.getSession(agent: targetAgent, sessionId: targetId, limit: limit),
+                          self.activeSession?.id == targetId,
+                          self.activeSession?.agent == targetAgent
+                    else { return }
+                    self.activeSession = detail.session
+                    self.pendingInteraction = detail.pendingInteraction
+                    self.updateSessionInList(detail.session)
+                }
+            } else if status != .waitingInput && pendingInteraction?.requiresDesktop == true {
+                pendingInteraction = nil
+            }
         }
 
         if let delta = event.deltaText, !delta.isEmpty {
@@ -1278,6 +1306,11 @@ final class AppStore: ObservableObject {
         }
 
         if let entry = event.entry {
+            if let inter = entry.interaction {
+                pendingInteraction = inter
+            } else if entry.kind == .user {
+                pendingInteraction = nil
+            }
             if entry.kind == .assistant {
                 if !streamingBuffer.isEmpty {
                     streamingBuffer = ""
@@ -1334,6 +1367,9 @@ final class AppStore: ObservableObject {
                 streamingBuffer = ""
             }
             current.status = .idle
+            if pendingInteraction?.requiresDesktop == true {
+                pendingInteraction = nil
+            }
             activeSession = current
             updateSessionInList(current)
         }

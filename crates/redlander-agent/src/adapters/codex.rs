@@ -5,8 +5,9 @@ use crate::config::{
 };
 use anyhow::{Context, Result, bail};
 use redlander_core::protocol::{
-    AgentKind, AgentModelOption, AgentQuotaInfo, AgentRuntimeInfo, AgentSession, ContextUsageInfo,
-    EntryKind, SessionDetail, SessionStatus, SessionStreamEvent, TranscriptEntry,
+    AgentInteraction, AgentKind, AgentModelOption, AgentQuotaInfo, AgentRuntimeInfo, AgentSession,
+    ContextUsageInfo, EntryKind, InteractionOption, InteractionQuestion, SessionDetail,
+    SessionStatus, SessionStreamEvent, TranscriptEntry,
 };
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
@@ -830,7 +831,8 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
                            'collabAgentToolCall',
                            'subAgentActivity', 'sub_agent_activity',
                            'imageGeneration', 'image_generation',
-                           'imageView', 'image_view'
+                           'imageView', 'image_view',
+                           'plan'
                        )
                    )
                  ORDER BY rollout_ordinal DESC
@@ -885,6 +887,17 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
         }
     }
 
+    // If the latest entry carries an unanswered question or plan review while idle, mark pending.
+    let mut pending_interaction = None;
+    if session.status != SessionStatus::Running
+        && let Some(last) = entries.last_mut()
+        && let Some(ref mut inter) = last.interaction
+    {
+        inter.pending = true;
+        pending_interaction = Some(inter.clone());
+        session.status = SessionStatus::WaitingInput;
+    }
+
     session.message_count = entries.len();
     Ok(SessionDetail {
         session,
@@ -892,6 +905,7 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
         queued_prompts: Vec::new(),
         subscribed: false,
         has_more,
+        pending_interaction,
     })
 }
 
@@ -1048,6 +1062,7 @@ fn parse_codex_item(
                 status: None,
                 timestamp_ms: Some(created_at_ms),
                 model: None,
+                interaction: None,
             })
         }
         "agentMessage" | "agent_message" => {
@@ -1060,6 +1075,7 @@ fn parse_codex_item(
             if text.is_empty() {
                 return None;
             }
+            let interaction = parse_codex_questions(&v);
             Some(TranscriptEntry {
                 id: item_id.to_owned(),
                 kind: EntryKind::Assistant,
@@ -1070,6 +1086,52 @@ fn parse_codex_item(
                 status: v.get("phase").and_then(|x| x.as_str()).map(str::to_owned),
                 timestamp_ms: Some(created_at_ms),
                 model: None,
+                interaction,
+            })
+        }
+        "plan" => {
+            let text = v
+                .get("text")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if text.is_empty() {
+                return None;
+            }
+            let interaction = Some(AgentInteraction {
+                kind: "plan_review".into(),
+                title: "Implementation Plan".into(),
+                summary: Some(compact_title(&text, 180)),
+                artifact_path: None,
+                command_detail: None,
+                questions: Vec::new(),
+                actions: vec![
+                    InteractionOption {
+                        label: "Proceed with Plan".into(),
+                        value: Some("按此方案继续执行".into()),
+                        recommended: true,
+                    },
+                    InteractionOption {
+                        label: "Ask for Changes".into(),
+                        value: Some(String::new()),
+                        recommended: false,
+                    },
+                ],
+                requires_desktop: false,
+                pending: false,
+            });
+            Some(TranscriptEntry {
+                id: item_id.to_owned(),
+                kind: EntryKind::Assistant,
+                text,
+                tool_name: Some("Plan".into()),
+                tool_args: None,
+                tool_output: None,
+                status: Some("plan".into()),
+                timestamp_ms: Some(created_at_ms),
+                model: None,
+                interaction,
             })
         }
         "reasoning" => {
@@ -1102,6 +1164,7 @@ fn parse_codex_item(
                 status: None,
                 timestamp_ms: Some(created_at_ms),
                 model: None,
+                interaction: None,
             })
         }
         "commandExecution" | "command_execution" => {
@@ -1127,6 +1190,7 @@ fn parse_codex_item(
                 status,
                 timestamp_ms: Some(created_at_ms),
                 model: None,
+                interaction: None,
             })
         }
         "fileChange" | "file_change" => {
@@ -1164,6 +1228,7 @@ fn parse_codex_item(
                 status: v.get("status").and_then(|x| x.as_str()).map(str::to_owned),
                 timestamp_ms: Some(created_at_ms),
                 model: None,
+                interaction: None,
             })
         }
         "mcpToolCall" | "mcp_tool_call" => {
@@ -1210,6 +1275,7 @@ fn parse_codex_item(
                 status: v.get("status").and_then(|x| x.as_str()).map(str::to_owned),
                 timestamp_ms: Some(created_at_ms),
                 model: None,
+                interaction: None,
             })
         }
         "webSearch" | "web_search" => {
@@ -1237,6 +1303,7 @@ fn parse_codex_item(
                 status: v.get("status").and_then(|x| x.as_str()).map(str::to_owned),
                 timestamp_ms: Some(created_at_ms),
                 model: None,
+                interaction: None,
             })
         }
         "collabAgentToolCall" => {
@@ -1268,6 +1335,7 @@ fn parse_codex_item(
                 status: v.get("status").and_then(|x| x.as_str()).map(str::to_owned),
                 timestamp_ms: Some(created_at_ms),
                 model: None,
+                interaction: None,
             })
         }
         "subAgentActivity" | "sub_agent_activity" => {
@@ -1300,6 +1368,7 @@ fn parse_codex_item(
                 status: Some(kind_str.to_owned()),
                 timestamp_ms: Some(created_at_ms),
                 model: v.get("model").and_then(|x| x.as_str()).map(str::to_owned),
+                interaction: None,
             })
         }
         "imageGeneration" | "image_generation" => {
@@ -1347,6 +1416,7 @@ fn parse_codex_item(
                 status: v.get("status").and_then(|x| x.as_str()).map(str::to_owned),
                 timestamp_ms: Some(created_at_ms),
                 model: Some("imagegen".into()),
+                interaction: None,
             })
         }
         "imageView" | "image_view" => {
@@ -1374,10 +1444,82 @@ fn parse_codex_item(
                 status: Some("viewed".into()),
                 timestamp_ms: Some(created_at_ms),
                 model: None,
+                interaction: None,
             })
         }
         _ => None,
     }
+}
+
+fn parse_codex_questions(v: &Value) -> Option<AgentInteraction> {
+    let arr = v.get("questions").and_then(|x| x.as_array())?;
+    if arr.is_empty() {
+        return None;
+    }
+    let mut questions = Vec::new();
+    for item in arr {
+        let q_text = item
+            .get("title")
+            .or_else(|| item.get("question"))
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Please select an option")
+            .to_owned();
+        let multi = item
+            .get("multiSelect")
+            .or_else(|| item.get("is_multi_select"))
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        let mut options = Vec::new();
+        if let Some(opts) = item.get("options").and_then(|x| x.as_array()) {
+            for opt in opts {
+                let raw = opt
+                    .as_str()
+                    .or_else(|| opt.get("label").and_then(|x| x.as_str()))
+                    .map(str::trim)
+                    .unwrap_or("");
+                if raw.is_empty() {
+                    continue;
+                }
+                let (label, recommended) = strip_recommended_prefix(raw);
+                options.push(InteractionOption {
+                    label,
+                    value: Some(raw.to_owned()),
+                    recommended,
+                });
+            }
+        }
+        questions.push(InteractionQuestion {
+            question: q_text,
+            multi_select: multi,
+            options,
+        });
+    }
+    if questions.is_empty() {
+        return None;
+    }
+    Some(AgentInteraction {
+        kind: "question".into(),
+        title: "Codex Needs Input".into(),
+        summary: None,
+        artifact_path: None,
+        command_detail: None,
+        questions,
+        actions: Vec::new(),
+        requires_desktop: false,
+        pending: false,
+    })
+}
+
+pub fn strip_recommended_prefix(raw: &str) -> (String, bool) {
+    let trimmed = raw.trim();
+    for prefix in ["(Recommended) ", "(Recommended)", "[Recommended] "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return (rest.trim().to_owned(), true);
+        }
+    }
+    (trimmed.to_owned(), false)
 }
 
 /// Spawn a live Codex run (`exec --json` for new session, `exec resume --json` for existing).
@@ -1653,6 +1795,7 @@ pub async fn stream_child(
                 status: Some("cancelled".into()),
                 timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
                 model: None,
+                interaction: None,
             }),
             delta_text: None,
             status: Some(SessionStatus::Idle),
@@ -1814,5 +1957,15 @@ mod tests {
             .expect("subAgentActivity should parse");
         assert_eq!(sub_entry.tool_name.as_deref(), Some("Subagent"));
         assert_eq!(sub_entry.text, "pig_lifetime · interacted");
+
+        let q_json = r#"{"type":"agentMessage","id":"call-5","text":"Choose mode","questions":[{"title":"Mode?","options":["(Recommended) Fast","Safe"]}]}"#;
+        let q_entry = parse_codex_item("thread-1", "call-5", "agentMessage", q_json, 1238)
+            .expect("agentMessage with questions should parse");
+        let inter = q_entry.interaction.expect("interaction should be present");
+        assert_eq!(inter.kind, "question");
+        assert_eq!(inter.questions.len(), 1);
+        assert_eq!(inter.questions[0].options.len(), 2);
+        assert!(inter.questions[0].options[0].recommended);
+        assert_eq!(inter.questions[0].options[0].label, "Fast");
     }
 }

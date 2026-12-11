@@ -115,6 +115,37 @@ struct ConversationView: View {
                     handleOpenURL(url)
                 })
 
+            if let pending = store.pendingInteraction {
+                AgentInteractionCardView(
+                    interaction: pending,
+                    tint: session.agent.tint,
+                    isDocked: true,
+                    onSubmitReply: { reply in
+                        Task {
+                            await store.sendPrompt(
+                                reply,
+                                model: activeModel,
+                                queueIfBusy: false
+                            )
+                        }
+                    },
+                    onOpenArtifact: { path in
+                        openedFileLink = RemoteFileTarget(path: path, startLine: nil, endLine: nil)
+                    },
+                    onFocusComposer: {
+                        composerFocused = true
+                    },
+                    onCancelRun: {
+                        Task { await store.cancelActiveRun() }
+                    }
+                )
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color(.systemBackground))
+                .overlay(alignment: .top) { Divider() }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
             if !store.queuedPrompts.isEmpty {
                 MessageQueueDrawer(
                     items: store.queuedPrompts,
@@ -561,7 +592,25 @@ struct ConversationView: View {
                                     EntryBubbleView(
                                         entry: entry,
                                         agent: session.agent,
-                                        onSelectText: { text in selectableText = text }
+                                        onSelectText: { text in selectableText = text },
+                                        onSubmitInteraction: { reply in
+                                            Task {
+                                                await store.sendPrompt(
+                                                    reply,
+                                                    model: activeModel,
+                                                    queueIfBusy: false
+                                                )
+                                            }
+                                        },
+                                        onOpenArtifact: { path in
+                                            openedFileLink = RemoteFileTarget(path: path, startLine: nil, endLine: nil)
+                                        },
+                                        onFocusComposer: {
+                                            composerFocused = true
+                                        },
+                                        onCancelRun: {
+                                            Task { await store.cancelActiveRun() }
+                                        }
                                     )
                                         .id(entry.id)
                                 case let .toolGroup(gid, items):
@@ -1294,6 +1343,10 @@ private struct EntryBubbleView: View {
     let entry: TranscriptEntry
     let agent: AgentKind
     var onSelectText: ((String) -> Void)? = nil
+    var onSubmitInteraction: ((String) -> Void)? = nil
+    var onOpenArtifact: ((String) -> Void)? = nil
+    var onFocusComposer: (() -> Void)? = nil
+    var onCancelRun: (() -> Void)? = nil
 
     @State private var expanded = false
     @State private var copied = false
@@ -1397,6 +1450,26 @@ private struct EntryBubbleView: View {
                         RoundedRectangle(cornerRadius: 16)
                             .stroke(Color.primary.opacity(0.05), lineWidth: 1)
                     )
+
+                if let interaction = entry.interaction {
+                    AgentInteractionCardView(
+                        interaction: interaction,
+                        tint: agent.tint,
+                        isDocked: false,
+                        onSubmitReply: { reply in
+                            onSubmitInteraction?(reply)
+                        },
+                        onOpenArtifact: { path in
+                            onOpenArtifact?(path)
+                        },
+                        onFocusComposer: {
+                            onFocusComposer?()
+                        },
+                        onCancelRun: {
+                            onCancelRun?()
+                        }
+                    )
+                }
             }
 
         case .thinking:
@@ -1571,5 +1644,335 @@ private struct EntryBubbleView: View {
         case .toolResult: return .teal
         default: return .indigo
         }
+    }
+}
+
+// MARK: - Interactive Agent Feedback / Choice / Approval Card
+
+private struct AgentInteractionCardView: View {
+    let interaction: AgentInteraction
+    let tint: Color
+    let isDocked: Bool
+    let onSubmitReply: (String) -> Void
+    let onOpenArtifact: (String) -> Void
+    let onFocusComposer: () -> Void
+    let onCancelRun: () -> Void
+
+    @State private var selections: [Int: Set<String>] = [:]
+    @State private var isExpanded = true
+    @State private var copiedDetail = false
+
+    private var accentColor: Color {
+        switch interaction.kind {
+        case "desktop_approval": return .orange
+        case "plan_review": return .green
+        default: return tint
+        }
+    }
+
+    private var headerIcon: String {
+        switch interaction.kind {
+        case "desktop_approval": return "hand.raised.fill"
+        case "plan_review": return "checkmark.seal.fill"
+        default: return "questionmark.bubble.fill"
+        }
+    }
+
+    private var isSingleOneTapQuestion: Bool {
+        interaction.questions.count == 1 && !(interaction.questions[0].multiSelect)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: headerIcon)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(accentColor)
+                Text(interaction.title)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                if interaction.pending {
+                    Text("Action Needed")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(accentColor, in: Capsule())
+                }
+                Spacer()
+                if isDocked {
+                    Button {
+                        withAnimation(.spring(duration: 0.2)) {
+                            isExpanded.toggle()
+                        }
+                    } label: {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.up")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if !isDocked || isExpanded {
+                if let summary = interaction.summary, !summary.isEmpty {
+                    Text(summary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .lineLimit(isDocked ? 5 : 10)
+                }
+
+                if let cmd = interaction.commandDetail, !cmd.isEmpty {
+                    HStack(alignment: .top, spacing: 6) {
+                        Text(cmd)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.primary)
+                            .lineLimit(3)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button {
+                            UIPasteboard.general.string = cmd
+                            Haptics.notify(.success)
+                            copiedDetail = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+                                copiedDetail = false
+                            }
+                        } label: {
+                            Image(systemName: copiedDetail ? "checkmark" : "doc.on.doc")
+                                .font(.caption2)
+                                .foregroundStyle(copiedDetail ? .green : .secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(8)
+                    .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 8))
+                }
+
+                if let path = interaction.artifactPath, !path.isEmpty {
+                    Button {
+                        Haptics.selection()
+                        onOpenArtifact(path)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "doc.richtext")
+                                .font(.caption)
+                            Text((path.replacingOccurrences(of: "\\", with: "/") as NSString).lastPathComponent)
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                            Spacer()
+                            Text("Preview")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 9))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if interaction.requiresDesktop {
+                    HStack(spacing: 6) {
+                        Image(systemName: "desktopcomputer")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                        Text("Permission prompt requires Allow/Deny in Desktop UI, or choose an action below.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                // Multiple-choice / single-choice questions
+                if !interaction.questions.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(Array(interaction.questions.enumerated()), id: \.offset) { qIdx, q in
+                            VStack(alignment: .leading, spacing: 6) {
+                                if interaction.questions.count > 1 || !isDocked {
+                                    Text(interaction.questions.count > 1 ? "\(qIdx + 1). \(q.question)" : q.question)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                }
+                                if q.options.isEmpty {
+                                    Button {
+                                        Haptics.selection()
+                                        onFocusComposer()
+                                    } label: {
+                                        Label("Type Reply…", systemImage: "keyboard")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                } else {
+                                    ForEach(q.options) { opt in
+                                        let isSelected = selections[qIdx]?.contains(opt.submitValue) == true
+                                        Button {
+                                            Haptics.impact(.light)
+                                            if isSingleOneTapQuestion {
+                                                onSubmitReply(opt.submitValue)
+                                            } else {
+                                                var set = selections[qIdx] ?? []
+                                                if q.multiSelect {
+                                                    if set.contains(opt.submitValue) {
+                                                        set.remove(opt.submitValue)
+                                                    } else {
+                                                        set.insert(opt.submitValue)
+                                                    }
+                                                } else {
+                                                    set = [opt.submitValue]
+                                                }
+                                                selections[qIdx] = set
+                                            }
+                                        } label: {
+                                            HStack(spacing: 8) {
+                                                if !isSingleOneTapQuestion {
+                                                    Image(systemName: q.multiSelect
+                                                          ? (isSelected ? "checkmark.square.fill" : "square")
+                                                          : (isSelected ? "largecircle.fill.circle" : "circle"))
+                                                        .font(.caption)
+                                                        .foregroundStyle(isSelected ? accentColor : .secondary)
+                                                } else {
+                                                    Image(systemName: opt.recommended ? "star.fill" : "arrow.right.circle.fill")
+                                                        .font(.caption)
+                                                        .foregroundStyle(opt.recommended ? .orange : accentColor)
+                                                }
+                                                Text(opt.label)
+                                                    .font(.caption.weight(opt.recommended || isSelected ? .semibold : .regular))
+                                                    .foregroundStyle(.primary)
+                                                    .multilineTextAlignment(.leading)
+                                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                                if opt.recommended {
+                                                    Text("Recommended")
+                                                        .font(.system(size: 9, weight: .bold))
+                                                        .foregroundStyle(.orange)
+                                                        .padding(.horizontal, 5)
+                                                        .padding(.vertical, 2)
+                                                        .background(Color.orange.opacity(0.14), in: Capsule())
+                                                }
+                                            }
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 8)
+                                            .background(
+                                                (isSelected ? accentColor.opacity(0.14) : Color(.systemBackground)),
+                                                in: RoundedRectangle(cornerRadius: 10)
+                                            )
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 10)
+                                                    .stroke(isSelected ? accentColor.opacity(0.55) : Color.primary.opacity(0.10), lineWidth: 1)
+                                            )
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+
+                        if !isSingleOneTapQuestion {
+                            HStack(spacing: 8) {
+                                Button {
+                                    Haptics.notify(.success)
+                                    let formatted = formatMultiQuestionReply()
+                                    if !formatted.isEmpty {
+                                        onSubmitReply(formatted)
+                                    }
+                                } label: {
+                                    Label("Submit Selected", systemImage: "paperplane.fill")
+                                        .font(.caption.weight(.semibold))
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(accentColor)
+                                .controlSize(.small)
+                                .disabled(selections.values.allSatisfy(\.isEmpty))
+
+                                Button {
+                                    Haptics.selection()
+                                    onFocusComposer()
+                                } label: {
+                                    Text("Other…")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+
+                // Quick 1-tap action buttons (Proceed / Request Changes / Skip / Stop)
+                if !interaction.actions.isEmpty || interaction.requiresDesktop {
+                    HStack(spacing: 8) {
+                        ForEach(interaction.actions) { action in
+                            if action.recommended {
+                                Button {
+                                    Haptics.notify(.success)
+                                    if action.submitValue.isEmpty {
+                                        onFocusComposer()
+                                    } else {
+                                        onSubmitReply(action.submitValue)
+                                    }
+                                } label: {
+                                    Label(action.label, systemImage: "checkmark.circle.fill")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(accentColor)
+                                .controlSize(.small)
+                            } else {
+                                Button {
+                                    Haptics.impact(.light)
+                                    if action.submitValue.isEmpty {
+                                        onFocusComposer()
+                                    } else {
+                                        onSubmitReply(action.submitValue)
+                                    }
+                                } label: {
+                                    Text(action.label)
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                        if interaction.requiresDesktop {
+                            Button(role: .destructive) {
+                                Haptics.notify(.warning)
+                                onCancelRun()
+                            } label: {
+                                Label("Stop", systemImage: "stop.fill")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .stroke(accentColor.opacity(0.28), lineWidth: 1)
+        )
+    }
+
+    private func formatMultiQuestionReply() -> String {
+        var lines: [String] = []
+        for (idx, q) in interaction.questions.enumerated() {
+            guard let picked = selections[idx], !picked.isEmpty else { continue }
+            let ordered = q.options.map(\.submitValue).filter { picked.contains($0) }
+            let joined = ordered.isEmpty ? picked.sorted().joined(separator: ", ") : ordered.joined(separator: ", ")
+            if interaction.questions.count == 1 {
+                lines.append(joined)
+            } else {
+                lines.append("A\(idx + 1): \(joined)")
+            }
+        }
+        return lines.joined(separator: "\n")
     }
 }

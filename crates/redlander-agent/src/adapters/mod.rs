@@ -1367,6 +1367,7 @@ fn user_entry(prompt: &str) -> TranscriptEntry {
         status: Some("sent".into()),
         timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
         model: None,
+        interaction: None,
     }
 }
 
