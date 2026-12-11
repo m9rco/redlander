@@ -96,11 +96,11 @@ impl AgentManager {
         }
     }
 
-    /// Returns a cached HostOverview (15s TTL) without blocking the Tokio runtime.
+    /// Returns a cached HostOverview (60s TTL) without blocking the Tokio runtime.
     pub async fn host_overview_cached(&self, force_refresh: bool) -> HostOverview {
         if !force_refresh
             && let Some((ts, mut cached)) = self.overview_cache.lock().await.clone()
-            && ts.elapsed() < Duration::from_secs(15)
+            && ts.elapsed() < Duration::from_secs(60)
         {
             cached.uptime_secs = self.started_at.elapsed().as_secs();
             return cached;

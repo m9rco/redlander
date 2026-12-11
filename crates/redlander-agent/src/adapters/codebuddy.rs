@@ -2,7 +2,9 @@
 
 use crate::{
     adapters::codex::{compact_title, truncate_str},
-    config::{augmented_path, home_dir, resolve_binary, std_command, tokio_command},
+    config::{
+        augmented_path, cached_binary_version, home_dir, resolve_binary, std_command, tokio_command,
+    },
 };
 use anyhow::{Context, Result, bail};
 use redlander_core::protocol::{
@@ -351,16 +353,9 @@ fn sum_credit_json(raw: &str) -> f64 {
 
 pub fn detect() -> AgentRuntimeInfo {
     let bin = resolve_binary("codebuddy");
-    let version = bin.as_ref().and_then(|p| {
-        std_command(p)
-            .arg("--version")
-            .env("PATH", augmented_path())
-            .env("CODEBUDDY_SKIP_GIT_BASH_CHECK", "1")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-    });
+    let version = bin
+        .as_ref()
+        .and_then(|p| cached_binary_version(p, &[("CODEBUDDY_SKIP_GIT_BASH_CHECK", "1")]));
     let has_cb_projects = codebuddy_home()
         .map(|h| h.join("projects").is_dir())
         .unwrap_or(false);
@@ -1057,6 +1052,7 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
                 },
                 entries: Vec::new(),
                 queued_prompts: Vec::new(),
+                subscribed: false,
             });
         }
         bail!("CodeBuddy session '{session_id}' not found");
@@ -1083,6 +1079,7 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
         session,
         entries: all_entries,
         queued_prompts: Vec::new(),
+        subscribed: false,
     })
 }
 

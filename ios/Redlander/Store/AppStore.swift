@@ -377,12 +377,13 @@ final class AppStore: ObservableObject {
                     self.workspaces = (try? await workspacesTask) ?? []
                     self.isLoadingSessions = false
 
-                    // If we reconnected while viewing a conversation, seamlessly refresh & resubscribe.
+                    // If we reconnected while viewing a conversation, seamlessly refresh & resubscribe in 1 RPC.
                     if let current = self.activeSession {
                         if let detail = try? await self.client.getSession(
                             agent: current.agent,
                             sessionId: current.id,
-                            limit: self.loadedEntryLimit
+                            limit: self.loadedEntryLimit,
+                            subscribe: true
                         ) {
                             self.activeSession = detail.session
                             self.entries = detail.entries
@@ -390,8 +391,12 @@ final class AppStore: ObservableObject {
                             self.cachedEntriesBySession[self.modelKey(for: current)] = detail.entries
                             self.queuedPrompts = detail.queuedPrompts
                             self.conversationError = nil
+                            if !detail.subscribed {
+                                try? await self.client.subscribe(agent: current.agent, sessionId: current.id)
+                            }
+                        } else {
+                            try? await self.client.subscribe(agent: current.agent, sessionId: current.id)
                         }
-                        try? await self.client.subscribe(agent: current.agent, sessionId: current.id)
                         self.activeSubscribedKey = (current.agent, current.id)
                     }
                     return
@@ -485,7 +490,7 @@ final class AppStore: ObservableObject {
         defer { isLoadingSessions = false }
         do {
             async let pingTask = client.pingLatencyMs(timeoutSeconds: 3.5)
-            async let infoTask = client.hostInfo(refresh: true)
+            async let infoTask = client.hostInfo(refresh: false)
             async let listTask = client.listSessions(
                 agent: agent,
                 limit: 80,
@@ -715,23 +720,66 @@ final class AppStore: ObservableObject {
             }
         }
 
-        var offset: UInt64 = 0
         let chunkSize = 2 * 1024 * 1024
-        while true {
-            try Task.checkCancellation()
-            let chunk = try await client.readFileChunk(path: path, offset: offset, length: chunkSize)
-            if !chunk.dataBase64.isEmpty {
-                guard let decoded = Data(base64Encoded: chunk.dataBase64) else {
-                    throw AgentClientError.rpcError("Corrupt base64 chunk while downloading \(chunk.filename)")
-                }
-                if !decoded.isEmpty {
-                    try handle.write(contentsOf: decoded)
-                    offset += UInt64(decoded.count)
+        var writtenBytes: UInt64 = 0
+
+        // First chunk establishes `totalSize` and handles small files in a single RTT.
+        try Task.checkCancellation()
+        let firstChunk = try await client.readFileChunk(path: path, offset: 0, length: chunkSize)
+        if !firstChunk.dataBase64.isEmpty {
+            guard let decoded = Data(base64Encoded: firstChunk.dataBase64) else {
+                throw AgentClientError.rpcError("Corrupt base64 chunk while downloading \(firstChunk.filename)")
+            }
+            if !decoded.isEmpty {
+                try handle.write(contentsOf: decoded)
+                writtenBytes += UInt64(decoded.count)
+            }
+        }
+        onProgress(Int64(writtenBytes), Int64(firstChunk.totalSize))
+
+        // Pipeline up to 3 concurrent chunk fetches in strict offset order to saturate LAN/5G throughput.
+        if !firstChunk.eof && writtenBytes < firstChunk.totalSize {
+            let totalSize = firstChunk.totalSize
+            let maxInFlight = 3
+            var nextRequestOffset = writtenBytes
+            var inFlight: [Task<FileChunkResult, Error>] = []
+            defer {
+                for task in inFlight {
+                    task.cancel()
                 }
             }
-            onProgress(Int64(offset), Int64(chunk.totalSize))
-            if chunk.eof || offset >= chunk.totalSize {
-                break
+
+            let rpcClient = self.client
+            func enqueueMore() {
+                while inFlight.count < maxInFlight && nextRequestOffset < totalSize {
+                    let reqOffset = nextRequestOffset
+                    let reqLen = Int(min(UInt64(chunkSize), totalSize - reqOffset))
+                    nextRequestOffset += UInt64(reqLen)
+                    inFlight.append(Task {
+                        try await rpcClient.readFileChunk(path: path, offset: reqOffset, length: reqLen)
+                    })
+                }
+            }
+
+            enqueueMore()
+            while !inFlight.isEmpty {
+                try Task.checkCancellation()
+                let headTask = inFlight.removeFirst()
+                let chunk = try await headTask.value
+                if !chunk.dataBase64.isEmpty {
+                    guard let decoded = Data(base64Encoded: chunk.dataBase64) else {
+                        throw AgentClientError.rpcError("Corrupt base64 chunk while downloading \(chunk.filename)")
+                    }
+                    if !decoded.isEmpty {
+                        try handle.write(contentsOf: decoded)
+                        writtenBytes += UInt64(decoded.count)
+                    }
+                }
+                onProgress(Int64(writtenBytes), Int64(totalSize))
+                if chunk.eof || writtenBytes >= totalSize {
+                    break
+                }
+                enqueueMore()
             }
         }
         try handle.close()
@@ -817,13 +865,20 @@ final class AppStore: ObservableObject {
         isLoadingConversation = entries.isEmpty
 
         do {
-            let detail = try await client.getSession(agent: session.agent, sessionId: session.id, limit: loadedEntryLimit)
+            let detail = try await client.getSession(
+                agent: session.agent,
+                sessionId: session.id,
+                limit: loadedEntryLimit,
+                subscribe: true
+            )
             activeSession = detail.session
             entries = detail.entries
             hasReachedHistoryStart = detail.entries.count < loadedEntryLimit
             cachedEntriesBySession[cacheKey] = detail.entries
             queuedPrompts = detail.queuedPrompts
-            try? await client.subscribe(agent: session.agent, sessionId: session.id)
+            if !detail.subscribed {
+                try? await client.subscribe(agent: session.agent, sessionId: session.id)
+            }
             activeSubscribedKey = (session.agent, session.id)
             isLoadingConversation = false
         } catch {

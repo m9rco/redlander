@@ -25,7 +25,8 @@ use std::{
     io::{BufRead, BufReader as StdBufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    sync::{Mutex as StdMutex, OnceLock},
+    time::{Duration, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -160,6 +161,9 @@ fn read_tail_str(path: &Path, max_bytes: u64) -> Option<String> {
 }
 
 fn read_transcript_telemetry(session_id: &str) -> (Option<String>, Option<ContextUsageInfo>) {
+    type TelemetryCacheVal = (u64, u128, Option<String>, Option<ContextUsageInfo>);
+    static TELEMETRY_CACHE: OnceLock<StdMutex<HashMap<String, TelemetryCacheVal>>> = OnceLock::new();
+
     let Ok(logs_dir) = agv_home().map(|h| {
         h.join("brain")
             .join(session_id)
@@ -174,41 +178,72 @@ fn read_transcript_telemetry(session_id: &str) -> (Option<String>, Option<Contex
     } else {
         logs_dir.join("transcript_full.jsonl")
     };
-    let Some(tail) = read_tail_str(&path, 256 * 1024) else {
+    let Ok(meta) = std::fs::metadata(&path) else {
         return (None, None);
     };
-    for line in tail.lines().rev() {
-        if !line.contains("\"PLANNER_RESPONSE\"") {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if v.get("type").and_then(|x| x.as_str()) != Some("PLANNER_RESPONSE") {
-            continue;
-        }
-        let model = v.get("model").and_then(|x| x.as_str()).map(str::to_owned);
-        let input = v.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
-        let cached = v.get("cache_read_tokens").and_then(|x| x.as_u64());
-        let output = v.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
-        let context_total = input + cached.unwrap_or(0) + output;
-        let ctx = if context_total > 0 {
-            Some(ContextUsageInfo {
-                used_tokens: context_total,
-                max_tokens: Some(1_000_000),
-                total_tokens: Some(context_total),
-                cached_tokens: cached,
-                output_tokens: Some(output),
-                credits_used: None,
-            })
-        } else {
-            None
-        };
-        if model.is_some() || ctx.is_some() {
-            return (model, ctx);
+    let file_len = meta.len();
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+
+    let cache = TELEMETRY_CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some((clen, cmt, cmodel, cctx)) = guard.get(session_id)
+        && *clen == file_len
+        && *cmt == mtime_ms
+    {
+        return (cmodel.clone(), cctx.clone());
+    }
+
+    let mut result: (Option<String>, Option<ContextUsageInfo>) = (None, None);
+    if let Some(tail) = read_tail_str(&path, 256 * 1024) {
+        for line in tail.lines().rev() {
+            if !line.contains("\"PLANNER_RESPONSE\"") {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if v.get("type").and_then(|x| x.as_str()) != Some("PLANNER_RESPONSE") {
+                continue;
+            }
+            let model = v.get("model").and_then(|x| x.as_str()).map(str::to_owned);
+            let input = v.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+            let cached = v.get("cache_read_tokens").and_then(|x| x.as_u64());
+            let output = v.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+            let context_total = input + cached.unwrap_or(0) + output;
+            let ctx = if context_total > 0 {
+                Some(ContextUsageInfo {
+                    used_tokens: context_total,
+                    max_tokens: Some(1_000_000),
+                    total_tokens: Some(context_total),
+                    cached_tokens: cached,
+                    output_tokens: Some(output),
+                    credits_used: None,
+                })
+            } else {
+                None
+            };
+            if model.is_some() || ctx.is_some() {
+                result = (model, ctx);
+                break;
+            }
         }
     }
-    (None, None)
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 512 {
+            guard.clear();
+        }
+        guard.insert(
+            session_id.to_owned(),
+            (file_len, mtime_ms, result.0.clone(), result.1.clone()),
+        );
+    }
+    result
 }
 
 fn load_models() -> (Option<String>, Vec<AgentModelOption>) {
@@ -399,12 +434,15 @@ fn open_ro(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-fn local_http_client(timeout_ms: u64) -> reqwest::Client {
-    reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_millis(timeout_ms))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+fn shared_local_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .pool_max_idle_per_host(4)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
 }
 
 #[derive(Clone, Debug, Default)]
@@ -458,13 +496,14 @@ fn parse_agv_conv_meta(c: &Value) -> Option<(String, AgvRemoteConvMeta)> {
 /// Fetches authoritative live metadata & runState for a single Antigravity conversation.
 pub async fn fetch_conversation_meta(session_id: &str) -> Option<AgvRemoteConvMeta> {
     let bridge = load_bridge_config()?;
-    let client = local_http_client(1200);
+    let client = shared_local_http_client();
     let url = format!(
         "http://{}/product.v1.ConversationService/GetConversation",
         bridge.ls_address
     );
     let resp = client
         .post(&url)
+        .timeout(Duration::from_millis(1200))
         .header("Content-Type", "application/json")
         .header("Connect-Protocol-Version", "1")
         .header("x-antigravity-csrf-token", &bridge.csrf_token)
@@ -486,13 +525,14 @@ pub async fn fetch_conversation_meta_map() -> HashMap<String, AgvRemoteConvMeta>
     let Some(bridge) = load_bridge_config() else {
         return map;
     };
-    let client = local_http_client(1200);
+    let client = shared_local_http_client();
     let url = format!(
         "http://{}/product.v1.ConversationService/ListConversations",
         bridge.ls_address
     );
     let resp = match client
         .post(&url)
+        .timeout(Duration::from_millis(1200))
         .header("Content-Type", "application/json")
         .header("Connect-Protocol-Version", "1")
         .header("x-antigravity-csrf-token", &bridge.csrf_token)
@@ -522,13 +562,14 @@ pub async fn set_archived(session_id: &str, archived: bool) -> Result<bool> {
     let Some(bridge) = load_bridge_config() else {
         return Ok(false);
     };
-    let client = local_http_client(4000);
+    let client = shared_local_http_client();
     let url = format!(
         "http://{}/product.v1.ConversationService/UpdateConversation",
         bridge.ls_address
     );
     let resp = client
         .post(&url)
+        .timeout(Duration::from_millis(4000))
         .header("Content-Type", "application/json")
         .header("Connect-Protocol-Version", "1")
         .header("x-antigravity-csrf-token", &bridge.csrf_token)
@@ -547,13 +588,17 @@ pub async fn set_archived(session_id: &str, archived: bool) -> Result<bool> {
     Ok(true)
 }
 
+fn is_controllable_fast() -> bool {
+    load_bridge_config().is_some() || resolve_agy_cli().is_some()
+}
+
 pub fn list_sessions(
     limit: usize,
     include_archived: bool,
     remote_meta: &HashMap<String, AgvRemoteConvMeta>,
 ) -> Result<Vec<AgentSession>> {
     let db = agv_home()?.join("conversation_summaries.db");
-    let runtime = detect();
+    let controllable = is_controllable_fast();
     let mut out = Vec::new();
     let mut seen_ids = HashSet::new();
 
@@ -612,7 +657,11 @@ pub fn list_sessions(
                 id.clone()
             };
 
-            let (model, context_usage) = read_transcript_telemetry(&id);
+            let (model, context_usage) = if archived && !include_archived {
+                (None, None)
+            } else {
+                read_transcript_telemetry(&id)
+            };
 
             Ok(AgentSession {
                 id,
@@ -624,8 +673,8 @@ pub fn list_sessions(
                 model,
                 updated_at_ms,
                 message_count: step_count.max(0) as usize,
-                controllable: runtime.controllable,
-                control_hint: if runtime.controllable {
+                controllable,
+                control_hint: if controllable {
                     None
                 } else {
                     Some("Run deploy/antigravity/sidecar-bridge.sh from Antigravity or install agy/google-antigravity to send messages remotely.".into())
@@ -677,7 +726,7 @@ pub fn list_sessions(
             model,
             updated_at_ms: m.updated_at_ms,
             message_count: 0,
-            controllable: runtime.controllable,
+            controllable,
             control_hint: None,
             context_usage,
             source: Some("antigravity".into()),
@@ -755,33 +804,146 @@ pub fn change_signature(session_id: &str) -> u64 {
     (meta.len() << 20) ^ mtime
 }
 
+fn get_session_meta(
+    session_id: &str,
+    remote_meta: &HashMap<String, AgvRemoteConvMeta>,
+) -> Option<AgentSession> {
+    let controllable = is_controllable_fast();
+    let rmeta = remote_meta.get(session_id);
+    let db = agv_home().ok()?.join("conversation_summaries.db");
+    if db.exists()
+        && let Ok(conn) = open_ro(&db)
+        && let Ok(mut stmt) = conn.prepare(
+            "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, not_fully_idle
+             FROM conversation_summaries
+             WHERE conversation_id = ?1
+             LIMIT 1",
+        )
+        && let Ok(sess) = stmt.query_row([session_id], |row| {
+            let id: String = row.get(0)?;
+            let title: String = row.get(1)?;
+            let preview: String = row.get(2)?;
+            let step_count: i64 = row.get(3)?;
+            let modified: String = row.get(4)?;
+            let workspace_uris: String = row.get(5)?;
+            let status_str: String = row.get(6)?;
+            let not_fully_idle: i64 = row.get(7).unwrap_or(0);
+
+            let cwd = parse_first_workspace(&workspace_uris);
+            let updated_at_ms = parse_sqlite_timestamp_ms(&modified)
+                .max(rmeta.map(|m| m.updated_at_ms).unwrap_or(0));
+            let archived = rmeta.is_some_and(|m| m.archived);
+            let status = if let Some(m) = rmeta {
+                if m.running {
+                    SessionStatus::Running
+                } else if status_str.contains("ERROR") || status_str.contains("FAILED") {
+                    SessionStatus::Error
+                } else {
+                    SessionStatus::Idle
+                }
+            } else if status_str.contains("RUNNING") || not_fully_idle != 0 {
+                SessionStatus::Running
+            } else if status_str.contains("ERROR") || status_str.contains("FAILED") {
+                SessionStatus::Error
+            } else {
+                SessionStatus::Idle
+            };
+
+            let display_title = if let Some(m) = rmeta.filter(|m| !m.title.trim().is_empty()) {
+                m.title.clone()
+            } else if !title.trim().is_empty() {
+                title
+            } else if let Some(m) = rmeta.filter(|m| !m.summary.trim().is_empty()) {
+                m.summary.clone()
+            } else if !preview.trim().is_empty() {
+                preview.clone()
+            } else {
+                id.clone()
+            };
+            let (model, context_usage) = read_transcript_telemetry(&id);
+
+            Ok(AgentSession {
+                id,
+                agent: AgentKind::Agv,
+                title: compact_title(&display_title, 72),
+                preview: compact_title(&preview, 140),
+                cwd,
+                status,
+                model,
+                updated_at_ms,
+                message_count: step_count.max(0) as usize,
+                controllable,
+                control_hint: if controllable {
+                    None
+                } else {
+                    Some("Run deploy/antigravity/sidecar-bridge.sh from Antigravity or install agy/google-antigravity to send messages remotely.".into())
+                },
+                context_usage,
+                source: Some("antigravity".into()),
+                queued_count: 0,
+                archived,
+            })
+        })
+    {
+        return Some(sess);
+    }
+
+    rmeta.map(|m| {
+        let display_title = if !m.title.trim().is_empty() {
+            m.title.clone()
+        } else if !m.summary.trim().is_empty() {
+            m.summary.clone()
+        } else {
+            session_id.to_owned()
+        };
+        let (model, context_usage) = read_transcript_telemetry(session_id);
+        AgentSession {
+            id: session_id.to_owned(),
+            agent: AgentKind::Agv,
+            title: compact_title(&display_title, 72),
+            preview: compact_title(&m.summary, 140),
+            cwd: String::new(),
+            status: if m.running {
+                SessionStatus::Running
+            } else {
+                SessionStatus::Idle
+            },
+            model,
+            updated_at_ms: m.updated_at_ms,
+            message_count: 0,
+            controllable,
+            control_hint: None,
+            context_usage,
+            source: Some("antigravity".into()),
+            queued_count: 0,
+            archived: m.archived,
+        }
+    })
+}
+
 pub fn get_session(
     session_id: &str,
     limit: usize,
     remote_meta: &HashMap<String, AgvRemoteConvMeta>,
 ) -> Result<SessionDetail> {
-    let sessions = list_sessions(200, true, remote_meta)?;
-    let runtime = detect();
-    let mut session = sessions
-        .into_iter()
-        .find(|s| s.id == session_id)
-        .unwrap_or(AgentSession {
-            id: session_id.to_owned(),
-            agent: AgentKind::Agv,
-            title: session_id.to_owned(),
-            preview: String::new(),
-            cwd: String::new(),
-            status: SessionStatus::Idle,
-            model: None,
-            updated_at_ms: 0,
-            message_count: 0,
-            controllable: runtime.controllable,
-            control_hint: None,
-            context_usage: None,
-            source: Some("antigravity".into()),
-            queued_count: 0,
-            archived: remote_meta.get(session_id).is_some_and(|m| m.archived),
-        });
+    let controllable = is_controllable_fast();
+    let mut session = get_session_meta(session_id, remote_meta).unwrap_or(AgentSession {
+        id: session_id.to_owned(),
+        agent: AgentKind::Agv,
+        title: session_id.to_owned(),
+        preview: String::new(),
+        cwd: String::new(),
+        status: SessionStatus::Idle,
+        model: None,
+        updated_at_ms: 0,
+        message_count: 0,
+        controllable,
+        control_hint: None,
+        context_usage: None,
+        source: Some("antigravity".into()),
+        queued_count: 0,
+        archived: remote_meta.get(session_id).is_some_and(|m| m.archived),
+    });
 
     if session.model.is_none() || session.context_usage.is_none() {
         let (m, ctx) = read_transcript_telemetry(session_id);
@@ -829,6 +991,7 @@ pub fn get_session(
         session,
         entries,
         queued_prompts: Vec::new(),
+        subscribed: false,
     })
 }
 
@@ -1047,7 +1210,7 @@ pub async fn create_conversation(
     run_id: String,
 ) -> Result<String> {
     if let Some(bridge) = load_bridge_config() {
-        let client = local_http_client(15_000);
+        let client = shared_local_http_client();
         let url = format!(
             "http://{}/product.v1.ConversationService/CreateConversation",
             bridge.ls_address
@@ -1071,6 +1234,7 @@ pub async fn create_conversation(
         }
         let resp = client
             .post(&url)
+            .timeout(Duration::from_millis(15_000))
             .header("Content-Type", "application/json")
             .header("Connect-Protocol-Version", "1")
             .header("x-antigravity-csrf-token", &bridge.csrf_token)

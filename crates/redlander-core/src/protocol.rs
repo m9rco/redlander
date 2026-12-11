@@ -198,12 +198,18 @@ pub struct TranscriptEntry {
     pub model: Option<String>,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionDetail {
     pub session: AgentSession,
     pub entries: Vec<TranscriptEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued_prompts: Vec<QueuedPrompt>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub subscribed: bool,
 }
 
 /// Top-level message transmitted inside an E2E encrypted frame.
@@ -284,6 +290,8 @@ pub struct SessionGetParams {
     pub session_id: String,
     #[serde(default = "default_entry_limit")]
     pub limit: usize,
+    #[serde(default)]
+    pub subscribe: bool,
 }
 
 fn default_entry_limit() -> usize {

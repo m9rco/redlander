@@ -1,6 +1,8 @@
 //! Local Codex CLI & SQLite thread store adapter.
 
-use crate::config::{augmented_path, home_dir, resolve_binary, std_command, tokio_command};
+use crate::config::{
+    augmented_path, cached_binary_version, home_dir, resolve_binary, tokio_command,
+};
 use anyhow::{Context, Result, bail};
 use redlander_core::protocol::{
     AgentKind, AgentModelOption, AgentQuotaInfo, AgentRuntimeInfo, AgentSession, ContextUsageInfo,
@@ -9,10 +11,12 @@ use redlander_core::protocol::{
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Mutex as StdMutex, OnceLock},
     time::UNIX_EPOCH,
 };
 use tokio::{
@@ -262,50 +266,105 @@ fn read_rollout_context(
     tokens_used_total: Option<i64>,
     model_window_hint: Option<u64>,
 ) -> Option<ContextUsageInfo> {
+    type CacheVal = (u64, u128, Option<ContextUsageInfo>);
+    static ROLLOUT_CACHE: OnceLock<StdMutex<HashMap<String, CacheVal>>> = OnceLock::new();
+
     if let Some(p) = rollout_path
         && !p.trim().is_empty()
-        && let Some(tail) = read_tail_string(Path::new(p), 128 * 1024)
     {
-        for line in tail.lines().rev() {
-            if !line.contains("\"token_count\"") {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            let Some(info) = v.get("payload").and_then(|p| p.get("info")) else {
-                continue;
-            };
-            let last = info.get("last_token_usage");
-            let total = info.get("total_token_usage");
-            let used = last
-                .and_then(|u| u.get("total_tokens").or_else(|| u.get("input_tokens")))
-                .and_then(|x| x.as_u64())
+        let path_ref = Path::new(p);
+        let file_sig = fs::metadata(path_ref).ok().map(|m| {
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis())
                 .unwrap_or(0);
-            let max_tokens = info
-                .get("model_context_window")
-                .and_then(|x| x.as_u64())
-                .or(model_window_hint);
-            let total_tokens = total
-                .and_then(|u| u.get("total_tokens"))
-                .and_then(|x| x.as_u64())
-                .or_else(|| tokens_used_total.filter(|&t| t > 0).map(|t| t as u64));
-            let cached_tokens = last
-                .and_then(|u| u.get("cached_input_tokens"))
-                .and_then(|x| x.as_u64());
-            let output_tokens = last
-                .and_then(|u| u.get("output_tokens"))
-                .and_then(|x| x.as_u64());
-            if used > 0 || total_tokens.is_some() {
-                return Some(ContextUsageInfo {
-                    used_tokens: used,
-                    max_tokens,
-                    total_tokens,
-                    cached_tokens,
-                    output_tokens,
+            (m.len(), mt)
+        });
+        let cache = ROLLOUT_CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
+        if let Some((len, mt)) = file_sig
+            && let Ok(guard) = cache.lock()
+            && let Some((clen, cmt, cached_ctx)) = guard.get(p)
+            && *clen == len
+            && *cmt == mt
+        {
+            if let Some(mut ctx) = cached_ctx.clone() {
+                if ctx.max_tokens.is_none() {
+                    ctx.max_tokens = model_window_hint;
+                }
+                if ctx.total_tokens.is_none() {
+                    ctx.total_tokens = tokens_used_total.filter(|&t| t > 0).map(|t| t as u64);
+                }
+                return Some(ctx);
+            }
+            return tokens_used_total
+                .filter(|&t| t > 0)
+                .map(|t| ContextUsageInfo {
+                    used_tokens: 0,
+                    max_tokens: model_window_hint,
+                    total_tokens: Some(t as u64),
+                    cached_tokens: None,
+                    output_tokens: None,
                     credits_used: None,
                 });
+        }
+
+        let mut parsed_ctx: Option<ContextUsageInfo> = None;
+        if let Some(tail) = read_tail_string(path_ref, 128 * 1024) {
+            for line in tail.lines().rev() {
+                if !line.contains("\"token_count\"") {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                let Some(info) = v.get("payload").and_then(|p| p.get("info")) else {
+                    continue;
+                };
+                let last = info.get("last_token_usage");
+                let total = info.get("total_token_usage");
+                let used = last
+                    .and_then(|u| u.get("total_tokens").or_else(|| u.get("input_tokens")))
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                let max_tokens = info
+                    .get("model_context_window")
+                    .and_then(|x| x.as_u64())
+                    .or(model_window_hint);
+                let total_tokens = total
+                    .and_then(|u| u.get("total_tokens"))
+                    .and_then(|x| x.as_u64())
+                    .or_else(|| tokens_used_total.filter(|&t| t > 0).map(|t| t as u64));
+                let cached_tokens = last
+                    .and_then(|u| u.get("cached_input_tokens"))
+                    .and_then(|x| x.as_u64());
+                let output_tokens = last
+                    .and_then(|u| u.get("output_tokens"))
+                    .and_then(|x| x.as_u64());
+                if used > 0 || total_tokens.is_some() {
+                    parsed_ctx = Some(ContextUsageInfo {
+                        used_tokens: used,
+                        max_tokens,
+                        total_tokens,
+                        cached_tokens,
+                        output_tokens,
+                        credits_used: None,
+                    });
+                    break;
+                }
             }
+        }
+        if let Some((len, mt)) = file_sig
+            && let Ok(mut guard) = cache.lock()
+        {
+            if guard.len() > 512 {
+                guard.clear();
+            }
+            guard.insert(p.to_owned(), (len, mt, parsed_ctx.clone()));
+        }
+        if parsed_ctx.is_some() {
+            return parsed_ctx;
         }
     }
 
@@ -323,15 +382,7 @@ fn read_rollout_context(
 
 pub fn detect() -> AgentRuntimeInfo {
     let bin = resolve_binary("codex");
-    let version = bin.as_ref().and_then(|p| {
-        std_command(p)
-            .arg("--version")
-            .env("PATH", augmented_path())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-    });
+    let version = bin.as_ref().and_then(|p| cached_binary_version(p, &[]));
 
     let has_state = codex_home()
         .map(|h| h.join("state_5.sqlite").exists() || h.join("session_index.jsonl").exists())
@@ -653,29 +704,103 @@ pub async fn enqueue_message(session_id: &str, prompt: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
-    let home = codex_home()?;
-    let sessions = list_sessions(200, true)?;
-    let mut session = sessions
+fn get_session_meta(home: &Path, session_id: &str) -> Option<AgentSession> {
+    let state_db = home.join("state_5.sqlite");
+    if !state_db.exists() {
+        return list_sessions_from_index(&home.join("session_index.jsonl"), 200)
+            .ok()?
+            .into_iter()
+            .find(|s| s.id == session_id);
+    }
+
+    let conn = open_ro(&state_db).ok()?;
+    let controllable = resolve_binary("codex").is_some();
+    let (_, models) = load_models();
+    let model_windows: HashMap<String, u64> = models
         .into_iter()
-        .find(|s| s.id == session_id)
-        .unwrap_or(AgentSession {
-            id: session_id.to_owned(),
+        .filter_map(|m| m.context_window.map(|w| (m.id, w)))
+        .collect();
+    let running_threads = load_running_thread_ids(&home.join("thread_history_1.sqlite"));
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let sql = "SELECT id, COALESCE(NULLIF(name,''), NULLIF(title,''), NULLIF(preview,''), first_user_message, id) AS display_title,
+                      COALESCE(NULLIF(preview,''), first_user_message, title, '') AS preview_text,
+                      cwd, COALESCE(updated_at_ms, updated_at * 1000) AS ts_ms, model, rollout_path, tokens_used, archived
+               FROM threads
+               WHERE id = ?1
+               LIMIT 1";
+    let mut stmt = conn.prepare(sql).ok()?;
+    stmt.query_row([session_id], |row| {
+        let id: String = row.get(0)?;
+        let raw_title: String = row.get(1)?;
+        let raw_preview: String = row.get(2)?;
+        let cwd: String = row.get(3)?;
+        let updated_at_ms: i64 = row.get(4)?;
+        let model: Option<String> = row.get(5)?;
+        let rollout_path: Option<String> = row.get(6)?;
+        let tokens_used: Option<i64> = row.get(7)?;
+        let archived: bool = row.get::<_, i64>(8).unwrap_or(0) != 0;
+        let recently_active = running_threads.get(&id).is_some_and(|&turn_started_ms| {
+            now_ms.saturating_sub(updated_at_ms.max(turn_started_ms)) < 600_000
+        });
+        let status = if recently_active {
+            SessionStatus::Running
+        } else {
+            SessionStatus::Idle
+        };
+        let title = compact_title(&raw_title, 72);
+        let display_title = if title.is_empty() {
+            format!("Codex {}", &id[..id.len().min(8)])
+        } else {
+            title
+        };
+        let win_hint = model.as_deref().and_then(|m| model_windows.get(m).copied());
+        let context_usage = read_rollout_context(rollout_path.as_deref(), tokens_used, win_hint);
+
+        Ok(AgentSession {
+            id,
             agent: AgentKind::Codex,
-            title: session_id.to_owned(),
-            preview: String::new(),
-            cwd: String::new(),
-            status: SessionStatus::Idle,
-            model: None,
-            updated_at_ms: 0,
+            title: display_title,
+            preview: compact_title(&raw_preview, 140),
+            cwd,
+            status,
+            model,
+            updated_at_ms,
             message_count: 0,
-            controllable: resolve_binary("codex").is_some(),
-            control_hint: None,
-            context_usage: None,
+            controllable,
+            control_hint: if controllable {
+                None
+            } else {
+                Some("codex CLI not found in PATH".into())
+            },
+            context_usage,
             source: Some("codex".into()),
             queued_count: 0,
-            archived: false,
-        });
+            archived,
+        })
+    })
+    .ok()
+}
+
+pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
+    let home = codex_home()?;
+    let mut session = get_session_meta(&home, session_id).unwrap_or(AgentSession {
+        id: session_id.to_owned(),
+        agent: AgentKind::Codex,
+        title: session_id.to_owned(),
+        preview: String::new(),
+        cwd: String::new(),
+        status: SessionStatus::Idle,
+        model: None,
+        updated_at_ms: 0,
+        message_count: 0,
+        controllable: resolve_binary("codex").is_some(),
+        control_hint: None,
+        context_usage: None,
+        source: Some("codex".into()),
+        queued_count: 0,
+        archived: false,
+    });
 
     let history_db = home.join("thread_history_1.sqlite");
     let mut entries = Vec::new();
@@ -715,6 +840,7 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
         session,
         entries,
         queued_prompts: Vec::new(),
+        subscribed: false,
     })
 }
 

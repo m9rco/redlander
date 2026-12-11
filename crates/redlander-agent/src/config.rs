@@ -9,9 +9,12 @@ use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{
+    collections::HashMap,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -535,6 +538,57 @@ pub fn detect_system_proxy() -> Option<String> {
     }
 
     None
+}
+
+/// Cached `<bin> --version` lookup keyed by `(path, file_size, mtime_ms)` with 10-minute TTL.
+/// Eliminates repeated 80ms–1000ms subprocess spawns (especially Windows Node/Electron CLIs)
+/// during `host.info` refreshes while automatically invalidating if the binary is updated on disk.
+pub fn cached_binary_version(bin: &Path, extra_env: &[(&str, &str)]) -> Option<String> {
+    type CacheEntry = (u64, u128, Instant, Option<String>);
+    static VERSION_CACHE: OnceLock<Mutex<HashMap<PathBuf, CacheEntry>>> = OnceLock::new();
+
+    let (file_len, mtime_ms) = fs::metadata(bin)
+        .ok()
+        .map(|m| {
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            (m.len(), mt)
+        })
+        .unwrap_or((0, 0));
+
+    let cache = VERSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_len, cached_mt, cached_at, cached_ver)) = guard.get(bin)
+        && *cached_len == file_len
+        && *cached_mt == mtime_ms
+        && cached_at.elapsed() < Duration::from_secs(600)
+    {
+        return cached_ver.clone();
+    }
+
+    let mut cmd = std_command(bin);
+    cmd.arg("--version").env("PATH", augmented_path());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let version = cmd
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(
+            bin.to_path_buf(),
+            (file_len, mtime_ms, Instant::now(), version.clone()),
+        );
+    }
+    version
 }
 
 /// Applies detected system proxy variables to spawned agent CLI subprocesses (`codex`, `codebuddy`)

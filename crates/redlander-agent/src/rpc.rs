@@ -40,6 +40,7 @@ type PollSeenMap = Arc<Mutex<HashMap<(AgentKind, String), PollState>>>;
 pub async fn serve_connection<S>(
     session: EncryptedSession<S>,
     manager: Arc<AgentManager>,
+    route_label: &str,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -51,7 +52,9 @@ where
         ..
     } = session;
 
-    eprintln!("redlander-agent: E2E client authenticated ({peer_fingerprint})");
+    eprintln!(
+        "redlander-agent: E2E client authenticated ({peer_fingerprint}, via {route_label})"
+    );
 
     let writer = Arc::new(Mutex::new(writer));
     let subscriptions: Arc<Mutex<HashSet<(AgentKind, String)>>> =
@@ -258,11 +261,11 @@ where
             continue;
         };
 
-        // Enable transparent RFC 1951 raw-DEFLATE compression as soon as client advertises `"deflate"`.
-        if let Some(caps) = params.get("caps").and_then(|c| c.as_array())
-            && caps.iter().any(|c| c.as_str() == Some("deflate"))
-        {
-            writer.lock().await.set_compression(true);
+        // Negotiate transparent RFC 1951 raw-DEFLATE compression based on client `caps`.
+        // LAN clients omit `"deflate"` from `caps` so high-speed Wi-Fi skips compression CPU.
+        if let Some(caps) = params.get("caps").and_then(|c| c.as_array()) {
+            let wants_deflate = caps.iter().any(|c| c.as_str() == Some("deflate"));
+            writer.lock().await.set_compression(wants_deflate);
         }
 
         let mgr = manager.clone();
@@ -271,15 +274,22 @@ where
         let writer_req = writer.clone();
 
         tokio::spawn(async move {
-            let response = dispatch(&mgr, &subs, &seen, id, &method, params).await;
+            let (response, skip_compression) =
+                dispatch(&mgr, &subs, &seen, id, &method, params).await;
             let mut w = writer_req.lock().await;
-            let _ = w.write_json(&response).await;
+            if skip_compression {
+                let _ = w.write_json_uncompressed(&response).await;
+            } else {
+                let _ = w.write_json(&response).await;
+            }
         });
     }
 
     forward_task.abort();
     watch_task.abort();
-    eprintln!("redlander-agent: E2E client disconnected ({peer_fingerprint})");
+    eprintln!(
+        "redlander-agent: E2E client disconnected ({peer_fingerprint}, via {route_label})"
+    );
     Ok(())
 }
 
@@ -290,7 +300,8 @@ async fn dispatch(
     id: String,
     method: &str,
     params: Value,
-) -> WireEnvelope {
+) -> (WireEnvelope, bool) {
+    let mut skip_compression = method == "file.read_chunk";
     let result: Result<Value> = async {
         match method {
             "ping" => Ok(json!({
@@ -339,13 +350,20 @@ async fn dispatch(
                 let sig = manager
                     .session_change_signature(p.agent, &p.session_id)
                     .await;
-                let detail = manager.get_session(p.agent, &p.session_id, p.limit).await?;
+                let mut detail = manager.get_session(p.agent, &p.session_id, p.limit).await?;
                 let used = detail
                     .session
                     .context_usage
                     .as_ref()
                     .map(|c| c.used_tokens)
                     .unwrap_or(0);
+                if p.subscribe {
+                    subscriptions
+                        .lock()
+                        .await
+                        .insert((p.agent, p.session_id.clone()));
+                    detail.subscribed = true;
+                }
                 poll_seen.lock().await.insert(
                     (p.agent, p.session_id),
                     PollState {
@@ -365,7 +383,13 @@ async fn dispatch(
                     .lock()
                     .await
                     .insert((p.agent, p.session_id.clone()));
-                if let Ok(detail) = manager.get_session(p.agent, &p.session_id, 200).await {
+                let already_seeded = poll_seen
+                    .lock()
+                    .await
+                    .contains_key(&(p.agent, p.session_id.clone()));
+                if !already_seeded
+                    && let Ok(detail) = manager.get_session(p.agent, &p.session_id, 200).await
+                {
                     let sig = manager
                         .session_change_signature(p.agent, &p.session_id)
                         .await;
@@ -495,6 +519,9 @@ async fn dispatch(
             "file.read" => {
                 let p: FileReadParams = serde_json::from_value(params)?;
                 let res = manager.read_file(p).await?;
+                if res.is_binary || res.data_base64.is_some() {
+                    skip_compression = true;
+                }
                 Ok(serde_json::to_value(res)?)
             }
 
@@ -521,7 +548,7 @@ async fn dispatch(
     }
     .await;
 
-    match result {
+    let env = match result {
         Ok(val) => WireEnvelope::Response {
             id,
             ok: true,
@@ -529,5 +556,6 @@ async fn dispatch(
             error: None,
         },
         Err(err) => WireEnvelope::err_response(id, err.to_string()),
-    }
+    };
+    (env, skip_compression)
 }

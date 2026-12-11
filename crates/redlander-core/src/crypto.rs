@@ -305,6 +305,16 @@ impl<W: AsyncWrite + Unpin> EncryptedWriter<W> {
 
     /// Encrypts in-place using BoringSSL assembly ChaCha20-Poly1305 and writes `[len || ct || tag]` in ONE syscall.
     pub async fn write_frame(&mut self, plaintext: &[u8]) -> Result<()> {
+        self.write_frame_with_compression(plaintext, true).await
+    }
+
+    /// Encrypts and writes a frame, optionally bypassing RFC 1951 deflate compression (used for
+    /// already-compressed binary/base64 media chunks so CPU is never wasted on incompressible data).
+    pub async fn write_frame_with_compression(
+        &mut self,
+        plaintext: &[u8],
+        allow_compression: bool,
+    ) -> Result<()> {
         ensure!(
             plaintext.len() <= MAX_PLAINTEXT_FRAME,
             "plaintext frame exceeds maximum allowed size"
@@ -320,7 +330,8 @@ impl<W: AsyncWrite + Unpin> EncryptedWriter<W> {
         self.scratch.extend_from_slice(&[0u8; 4]);
 
         let mut compressed_ok = false;
-        if self.compression_enabled && plaintext.len() >= COMPRESSION_MIN_BYTES {
+        if allow_compression && self.compression_enabled && plaintext.len() >= COMPRESSION_MIN_BYTES
+        {
             self.scratch.push(FRAME_DEFLATE_MARKER);
             let start_len = self.scratch.len();
             let write_ok = {
@@ -365,6 +376,11 @@ impl<W: AsyncWrite + Unpin> EncryptedWriter<W> {
     pub async fn write_json<T: serde::Serialize>(&mut self, value: &T) -> Result<()> {
         let bytes = serde_json::to_vec(value)?;
         self.write_frame(&bytes).await
+    }
+
+    pub async fn write_json_uncompressed<T: serde::Serialize>(&mut self, value: &T) -> Result<()> {
+        let bytes = serde_json::to_vec(value)?;
+        self.write_frame_with_compression(&bytes, false).await
     }
 }
 
@@ -586,6 +602,34 @@ mod tests {
         client.writer.write_frame(b"hello from iphone").await?;
         let reply: serde_json::Value = client.reader.read_json().await?;
         assert_eq!(reply["items"].as_array().unwrap().len(), 200);
+
+        host_task.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mixed_compressed_and_uncompressed_frames_roundtrip() -> Result<()> {
+        let host_key = IdentityKey::generate();
+        let phone_key = IdentityKey::generate();
+        let phone_pub = phone_key.public_bytes();
+        let host_pin = host_key.fingerprint();
+
+        let (a, b) = tokio::io::duplex(262_144);
+        let host_task = tokio::spawn(async move {
+            let mut host = handshake_host(a, &host_key, |k| *k == phone_pub).await?;
+            host.writer.set_compression(true);
+            let big_text = serde_json::json!({ "text": "a".repeat(8192) });
+            host.writer.write_json(&big_text).await?;
+            let big_media = serde_json::json!({ "data_base64": "b".repeat(8192) });
+            host.writer.write_json_uncompressed(&big_media).await?;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let mut client = handshake_client(b, &phone_key, &host_pin).await?;
+        let r1: serde_json::Value = client.reader.read_json().await?;
+        let r2: serde_json::Value = client.reader.read_json().await?;
+        assert_eq!(r1["text"].as_str().unwrap().len(), 8192);
+        assert_eq!(r2["data_base64"].as_str().unwrap().len(), 8192);
 
         host_task.await??;
         Ok(())

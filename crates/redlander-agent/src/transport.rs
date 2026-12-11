@@ -191,7 +191,9 @@ pub async fn serve_paired(config: PairedHostConfig, lan_port: Option<u16>) -> Re
                         let stream = websocket::byte_stream(ws);
                         match handshake_host(stream, &id_key, is_phone_authorized).await {
                             Ok(e2e_session) => {
-                                if let Err(err) = rpc::serve_connection(e2e_session, mgr).await {
+                                if let Err(err) =
+                                    rpc::serve_connection(e2e_session, mgr, "lan").await
+                                {
                                     eprintln!("redlander-agent [lan-fast {peer_addr}]: {err}");
                                 }
                             }
@@ -224,7 +226,9 @@ pub async fn serve_paired(config: PairedHostConfig, lan_port: Option<u16>) -> Re
                         match handshake_host(stream, &id_key_conn, is_phone_authorized).await {
                             Ok(e2e_session) => {
                                 tokio::spawn(async move {
-                                    if let Err(err) = rpc::serve_connection(e2e_session, mgr_conn).await {
+                                    if let Err(err) =
+                                        rpc::serve_connection(e2e_session, mgr_conn, "center").await
+                                    {
                                         eprintln!("redlander-agent [slot {slot}]: session error: {err}");
                                     }
                                 });
@@ -353,7 +357,7 @@ pub async fn serve_lan(listen: &str, name: Option<String>, enable_pair: bool) ->
             // /redlander/direct -> Full Redlander E2E v1 handshake + encrypted RPC
             match handshake_host(stream, &id_key, is_phone_authorized).await {
                 Ok(e2e_session) => {
-                    if let Err(err) = rpc::serve_connection(e2e_session, mgr).await {
+                    if let Err(err) = rpc::serve_connection(e2e_session, mgr, "lan").await {
                         eprintln!("redlander-agent [lan {peer_addr}]: {err}");
                     }
                 }

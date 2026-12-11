@@ -45,6 +45,7 @@ enum AgentClientError: LocalizedError {
 actor AgentClient {
     private var stream: WebSocketByteStream?
     private var cipher: E2ECipherState?
+    private var currentRoute: ActiveRoute?
     private var receiveTask: Task<Void, Never>?
     private var writeTask: Task<Void, Never>?
     private var writeContinuation: AsyncStream<(String, Data)>.Continuation?
@@ -140,13 +141,15 @@ actor AgentClient {
                         route: .lan(clean),
                         url: lanURL,
                         delayNs: 0,
-                        timeoutSeconds: 0.9,
+                        timeoutSeconds: 1.2,
                         isCenter: false
                     )
                 )
             }
 
-            let centerStaggerNs: UInt64 = lanURLs.isEmpty ? 0 : 180_000_000
+            // Give LAN a generous 400ms head-start when Wi-Fi radio is waking up; if all LAN
+            // probes fail earlier (e.g. foreign Wi-Fi), raceEndpoints wakes Center immediately.
+            let centerStaggerNs: UInt64 = lanURLs.isEmpty ? 0 : 400_000_000
             candidates.append(
                 EndpointCandidate(
                     route: .center(centerHost),
@@ -192,8 +195,61 @@ actor AgentClient {
         winner.stream.startKeepalive()
         self.stream = winner.stream
         self.cipher = winner.cipher
+        self.currentRoute = winner.route
+        // Skip DEFLATE on LAN where high-speed Wi-Fi is faster than single-threaded compression.
+        winner.cipher.compressionEnabled = false
         startIO(stream: winner.stream, cipher: winner.cipher)
         return winner.route
+    }
+
+    private actor LanFastFailGate {
+        private var remainingLan: Int
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        init(lanCount: Int) {
+            self.remainingLan = lanCount
+        }
+
+        func lanAttemptFailed() {
+            guard remainingLan > 0 else { return }
+            remainingLan -= 1
+            if remainingLan == 0 {
+                let pending = waiters
+                waiters.removeAll()
+                for cont in pending {
+                    cont.resume()
+                }
+            }
+        }
+
+        func waitForDelayOrAllLanFailed(_ delayNs: UInt64) async {
+            guard delayNs > 0, remainingLan > 0 else { return }
+            let timer = Task {
+                try? await Task.sleep(nanoseconds: delayNs)
+                self.wakeAll()
+            }
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    if remainingLan == 0 || Task.isCancelled {
+                        cont.resume()
+                    } else {
+                        waiters.append(cont)
+                    }
+                }
+            } onCancel: {
+                timer.cancel()
+                Task { await self.wakeAll() }
+            }
+            timer.cancel()
+        }
+
+        private func wakeAll() {
+            let pending = waiters
+            waiters.removeAll()
+            for cont in pending {
+                cont.resume()
+            }
+        }
     }
 
     private struct EndpointCandidate: Sendable {
@@ -220,15 +276,24 @@ actor AgentClient {
         identity: Curve25519.Signing.PrivateKey,
         expectedPin: String
     ) async throws -> RaceWinner {
+        let lanCount = candidates.filter { !$0.isCenter }.count
+        let lanGate = LanFastFailGate(lanCount: lanCount)
         let outcome: Result<RaceWinner, Error> = await withTaskGroup(of: RaceAttemptOutcome.self) { group in
             for candidate in candidates {
                 group.addTask {
                     if candidate.delayNs > 0 {
-                        do {
-                            try await Task.sleep(nanoseconds: candidate.delayNs)
-                            try Task.checkCancellation()
-                        } catch {
-                            return .failed(isCenter: candidate.isCenter, error: error)
+                        if candidate.isCenter && lanCount > 0 && candidate.delayNs <= 500_000_000 {
+                            await lanGate.waitForDelayOrAllLanFailed(candidate.delayNs)
+                            if Task.isCancelled {
+                                return .failed(isCenter: candidate.isCenter, error: CancellationError())
+                            }
+                        } else {
+                            do {
+                                try await Task.sleep(nanoseconds: candidate.delayNs)
+                                try Task.checkCancellation()
+                            } catch {
+                                return .failed(isCenter: candidate.isCenter, error: error)
+                            }
                         }
                     }
                     do {
@@ -240,6 +305,9 @@ actor AgentClient {
                         )
                         return .won(RaceWinner(stream: ws, cipher: state, route: candidate.route))
                     } catch {
+                        if !candidate.isCenter {
+                            await lanGate.lanAttemptFailed()
+                        }
                         return .failed(isCenter: candidate.isCenter, error: error)
                     }
                 }
@@ -331,6 +399,7 @@ actor AgentClient {
         stream?.close()
         stream = nil
         cipher = nil
+        currentRoute = nil
         for (_, t) in pendingTimeouts { t.cancel() }
         pendingTimeouts.removeAll()
         let waiters = pending
@@ -379,38 +448,93 @@ actor AgentClient {
         }
     }
 
-    private func handleIncoming(_ data: Data) {
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let kind = obj["kind"] as? String
-        else {
-            return
-        }
+    private struct WireEnvelopeHeader: Decodable {
+        let kind: String
+        let id: String?
+    }
 
-        if kind == "response", let id = obj["id"] as? String {
+    private struct WireResponseEnvelope<T: Decodable>: Decodable {
+        let ok: Bool
+        let result: T?
+        let error: String?
+    }
+
+    private struct WireEventEnvelope: Decodable {
+        let event: String
+        let payload: SessionStreamEvent?
+    }
+
+    private struct EmptyRPCResult: Decodable {}
+
+    /// Extracts `"kind"` and `"id"` in O(1) from the leading envelope header without parsing
+    /// multi-megabyte `"result"` payloads, falling back to JSONDecoder if keys are reordered.
+    private nonisolated static func peekEnvelopeHeader(_ data: Data) -> (kind: String, id: String?)? {
+        let prefixLen = min(data.count, 512)
+        if let prefix = String(data: data.prefix(prefixLen), encoding: .utf8) {
+            let headerEnd = prefix.range(of: "\"result\"")?.lowerBound
+                ?? prefix.range(of: "\"payload\"")?.lowerBound
+                ?? prefix.endIndex
+            let headerSlice = String(prefix[..<headerEnd])
+            if let kind = extractSimpleJSONStringField("kind", from: headerSlice) {
+                if kind == "response" {
+                    if let id = extractSimpleJSONStringField("id", from: headerSlice) {
+                        return (kind, id)
+                    }
+                } else {
+                    return (kind, nil)
+                }
+            }
+        }
+        guard let header = try? JSONDecoder().decode(WireEnvelopeHeader.self, from: data) else {
+            return nil
+        }
+        return (header.kind, header.id)
+    }
+
+    private nonisolated static func extractSimpleJSONStringField(_ key: String, from text: String) -> String? {
+        let needle = "\"\(key)\""
+        guard let keyRange = text.range(of: needle) else { return nil }
+        var idx = keyRange.upperBound
+        while idx < text.endIndex && (text[idx] == " " || text[idx] == "\t" || text[idx] == "\n" || text[idx] == "\r") {
+            idx = text.index(after: idx)
+        }
+        guard idx < text.endIndex, text[idx] == ":" else { return nil }
+        idx = text.index(after: idx)
+        while idx < text.endIndex && (text[idx] == " " || text[idx] == "\t" || text[idx] == "\n" || text[idx] == "\r") {
+            idx = text.index(after: idx)
+        }
+        guard idx < text.endIndex, text[idx] == "\"" else { return nil }
+        let start = text.index(after: idx)
+        var cur = start
+        while cur < text.endIndex {
+            let ch = text[cur]
+            if ch == "\\" {
+                return nil
+            }
+            if ch == "\"" {
+                return String(text[start..<cur])
+            }
+            cur = text.index(after: cur)
+        }
+        return nil
+    }
+
+    private func handleIncoming(_ data: Data) {
+        guard let header = Self.peekEnvelopeHeader(data) else { return }
+
+        if header.kind == "response", let id = header.id {
             pendingTimeouts.removeValue(forKey: id)?.cancel()
             guard let cont = pending.removeValue(forKey: id) else { return }
-            let ok = obj["ok"] as? Bool ?? false
-            if ok {
-                if let resultObj = obj["result"],
-                   let resultData = try? JSONSerialization.data(withJSONObject: resultObj)
-                {
-                    cont.resume(returning: resultData)
-                } else {
-                    cont.resume(returning: Data("{}".utf8))
-                }
-            } else {
-                let msg = obj["error"] as? String ?? "Unknown RPC error"
-                cont.resume(throwing: AgentClientError.rpcError(msg))
-            }
+            // Pass the raw decrypted envelope directly to the awaiting caller so decoding
+            // runs single-pass off the receive loop without JSONSerialization round-trips.
+            cont.resume(returning: data)
             return
         }
 
-        if kind == "event",
-           let eventName = obj["event"] as? String,
-           eventName == "session.event",
-           let payloadObj = obj["payload"],
-           let payloadData = try? JSONSerialization.data(withJSONObject: payloadObj),
-           let streamEvent = try? JSONDecoder().decode(SessionStreamEvent.self, from: payloadData)
+        if header.kind == "event",
+           let env = try? JSONDecoder().decode(WireEventEnvelope.self, from: data),
+           env.event == "session.event",
+           let streamEvent = env.payload
         {
             eventHandler?(streamEvent)
         }
@@ -426,6 +550,7 @@ actor AgentClient {
         stream?.close()
         stream = nil
         cipher = nil
+        currentRoute = nil
         for (_, t) in pendingTimeouts { t.cancel() }
         pendingTimeouts.removeAll()
         let waiters = pending
@@ -436,7 +561,7 @@ actor AgentClient {
         disconnectHandler?(error.localizedDescription)
     }
 
-    func callRaw(
+    private func sendEnvelope(
         method: String,
         params: [String: Any] = [:],
         timeoutSeconds: TimeInterval = 20.0
@@ -467,6 +592,59 @@ actor AgentClient {
         }
     }
 
+    /// Single-pass off-actor RPC decode: avoids locking `AgentClient` and avoids double JSON parse/serialize.
+    private nonisolated func callDecoded<T: Decodable>(
+        method: String,
+        params: [String: Any] = [:],
+        timeoutSeconds: TimeInterval = 20.0
+    ) async throws -> T {
+        let rawEnvelope = try await sendEnvelope(
+            method: method,
+            params: params,
+            timeoutSeconds: timeoutSeconds
+        )
+        let decoded = try JSONDecoder().decode(WireResponseEnvelope<T>.self, from: rawEnvelope)
+        if decoded.ok {
+            if let result = decoded.result {
+                return result
+            }
+            if T.self == EmptyRPCResult.self, let empty = EmptyRPCResult() as? T {
+                return empty
+            }
+            throw AgentClientError.rpcError("Missing result in RPC response.")
+        }
+        throw AgentClientError.rpcError(decoded.error ?? "Unknown RPC error")
+    }
+
+    private nonisolated func callVoid(
+        method: String,
+        params: [String: Any] = [:],
+        timeoutSeconds: TimeInterval = 20.0
+    ) async throws {
+        let rawEnvelope = try await sendEnvelope(
+            method: method,
+            params: params,
+            timeoutSeconds: timeoutSeconds
+        )
+        let decoded = try JSONDecoder().decode(WireResponseEnvelope<EmptyRPCResult>.self, from: rawEnvelope)
+        if !decoded.ok {
+            throw AgentClientError.rpcError(decoded.error ?? "Unknown RPC error")
+        }
+    }
+
+    private var negotiatedCaps: [String] {
+        // High-speed LAN skips RFC 1951 DEFLATE to avoid ~70ms/chunk CPU overhead.
+        (currentRoute?.isLAN == true) ? [] : ["deflate"]
+    }
+
+    private func setCompressionEnabled(_ enabled: Bool) {
+        cipher?.compressionEnabled = enabled
+    }
+
+    private func isOnLANRoute() -> Bool {
+        currentRoute?.isLAN == true
+    }
+
     private func failPending(id: String, error: Error) {
         pendingTimeouts.removeValue(forKey: id)?.cancel()
         if let cont = pending.removeValue(forKey: id) {
@@ -477,34 +655,31 @@ actor AgentClient {
     // MARK: - Typed RPC Helpers
 
     func pingLatencyMs(timeoutSeconds: TimeInterval = 4.0) async throws -> Int {
+        struct PingResp: Decodable { let caps: [String]? }
         let start = Date()
-        let data = try await callRaw(
+        let wantsDeflate = !isOnLANRoute()
+        let resp: PingResp = try await callDecoded(
             method: "ping",
-            params: ["caps": ["deflate"]],
+            params: ["caps": negotiatedCaps],
             timeoutSeconds: timeoutSeconds
         )
-        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let caps = obj["caps"] as? [String],
-           caps.contains("deflate")
-        {
-            cipher?.compressionEnabled = true
-        }
+        let serverSupportsDeflate = resp.caps?.contains("deflate") == true
+        setCompressionEnabled(wantsDeflate && serverSupportsDeflate)
         return max(1, Int(Date().timeIntervalSince(start) * 1000))
     }
 
     func hostInfo(refresh: Bool = false) async throws -> HostOverview {
-        var params: [String: Any] = ["caps": ["deflate"]]
+        var params: [String: Any] = ["caps": negotiatedCaps]
         if refresh {
             params["refresh"] = true
         }
-        let data = try await callRaw(method: "host.info", params: params)
-        return try JSONDecoder().decode(HostOverview.self, from: data)
+        return try await callDecoded(method: "host.info", params: params)
     }
 
     func listWorkspaces() async throws -> [String] {
-        let data = try await callRaw(method: "workspaces.list")
         struct Resp: Decodable { let workspaces: [String] }
-        return try JSONDecoder().decode(Resp.self, from: data).workspaces
+        let resp: Resp = try await callDecoded(method: "workspaces.list")
+        return resp.workspaces
     }
 
     func listSessions(
@@ -521,13 +696,14 @@ actor AgentClient {
         if let agent {
             params["agent"] = agent.rawValue
         }
-        let data = try await callRaw(method: "sessions.list", params: params)
         struct Resp: Decodable { let sessions: [AgentSession] }
-        return try JSONDecoder().decode(Resp.self, from: data).sessions
+        let resp: Resp = try await callDecoded(method: "sessions.list", params: params)
+        return resp.sessions
     }
 
     func setSessionArchived(agent: AgentKind, sessionId: String, archived: Bool) async throws -> Bool {
-        let data = try await callRaw(
+        struct Resp: Decodable { let archived: Bool }
+        let resp: Resp = try await callDecoded(
             method: "session.set_archived",
             params: [
                 "agent": agent.rawValue,
@@ -535,11 +711,10 @@ actor AgentClient {
                 "archived": archived,
             ]
         )
-        struct Resp: Decodable { let archived: Bool }
-        return try JSONDecoder().decode(Resp.self, from: data).archived
+        return resp.archived
     }
 
-    func readFile(
+    nonisolated func readFile(
         path: String,
         startLine: Int? = nil,
         endLine: Int? = nil,
@@ -553,16 +728,15 @@ actor AgentClient {
         if let startLine { params["start_line"] = startLine }
         if let endLine { params["end_line"] = endLine }
         if let thumbnailMaxPx { params["thumbnail_max_px"] = thumbnailMaxPx }
-        let data = try await callRaw(method: "file.read", params: params, timeoutSeconds: 30.0)
-        return try JSONDecoder().decode(FileReadResult.self, from: data)
+        return try await callDecoded(method: "file.read", params: params, timeoutSeconds: 30.0)
     }
 
-    func readFileChunk(
+    nonisolated func readFileChunk(
         path: String,
         offset: UInt64,
         length: Int = 2 * 1024 * 1024
     ) async throws -> FileChunkResult {
-        let data = try await callRaw(
+        try await callDecoded(
             method: "file.read_chunk",
             params: [
                 "path": path,
@@ -571,16 +745,14 @@ actor AgentClient {
             ],
             timeoutSeconds: 35.0
         )
-        return try JSONDecoder().decode(FileChunkResult.self, from: data)
     }
 
     func gitStatus(cwd: String) async throws -> GitStatusResult {
-        let data = try await callRaw(
+        try await callDecoded(
             method: "git.status",
             params: ["cwd": cwd],
             timeoutSeconds: 15.0
         )
-        return try JSONDecoder().decode(GitStatusResult.self, from: data)
     }
 
     func gitDiff(
@@ -595,35 +767,39 @@ actor AgentClient {
         ]
         if let path, !path.isEmpty { params["path"] = path }
         if let commit, !commit.isEmpty { params["commit"] = commit }
-        let data = try await callRaw(
+        return try await callDecoded(
             method: "git.diff",
             params: params,
             timeoutSeconds: 20.0
         )
-        return try JSONDecoder().decode(GitDiffResult.self, from: data)
     }
 
-    func getSession(agent: AgentKind, sessionId: String, limit: Int = 150) async throws -> SessionDetail {
-        let data = try await callRaw(
-            method: "session.get",
-            params: [
-                "agent": agent.rawValue,
-                "session_id": sessionId,
-                "limit": limit,
-            ]
-        )
-        return try JSONDecoder().decode(SessionDetail.self, from: data)
+    nonisolated func getSession(
+        agent: AgentKind,
+        sessionId: String,
+        limit: Int = 150,
+        subscribe: Bool = false
+    ) async throws -> SessionDetail {
+        var params: [String: Any] = [
+            "agent": agent.rawValue,
+            "session_id": sessionId,
+            "limit": limit,
+        ]
+        if subscribe {
+            params["subscribe"] = true
+        }
+        return try await callDecoded(method: "session.get", params: params)
     }
 
     func subscribe(agent: AgentKind, sessionId: String) async throws {
-        _ = try await callRaw(
+        try await callVoid(
             method: "session.subscribe",
             params: ["agent": agent.rawValue, "session_id": sessionId]
         )
     }
 
     func unsubscribe(agent: AgentKind, sessionId: String) async throws {
-        _ = try await callRaw(
+        try await callVoid(
             method: "session.unsubscribe",
             params: ["agent": agent.rawValue, "session_id": sessionId]
         )
@@ -647,8 +823,7 @@ actor AgentClient {
         if !attachments.isEmpty {
             params["attachments"] = attachments.map(\.dictionary)
         }
-        let data = try await callRaw(method: "session.create", params: params)
-        return try JSONDecoder().decode(SessionRunResult.self, from: data)
+        return try await callDecoded(method: "session.create", params: params)
     }
 
     func sendMessage(
@@ -671,12 +846,12 @@ actor AgentClient {
         if !attachments.isEmpty {
             params["attachments"] = attachments.map(\.dictionary)
         }
-        let data = try await callRaw(method: "session.send", params: params)
-        return try JSONDecoder().decode(SessionRunResult.self, from: data)
+        return try await callDecoded(method: "session.send", params: params)
     }
 
     func removeQueuedPrompt(agent: AgentKind, sessionId: String, queueId: String) async throws -> [QueuedPrompt] {
-        let data = try await callRaw(
+        struct Resp: Decodable { let queued_prompts: [QueuedPrompt] }
+        let resp: Resp = try await callDecoded(
             method: "session.queue.remove",
             params: [
                 "agent": agent.rawValue,
@@ -684,19 +859,18 @@ actor AgentClient {
                 "queue_id": queueId,
             ]
         )
-        struct Resp: Decodable { let queued_prompts: [QueuedPrompt] }
-        return try JSONDecoder().decode(Resp.self, from: data).queued_prompts
+        return resp.queued_prompts
     }
 
     func clearQueue(agent: AgentKind, sessionId: String) async throws {
-        _ = try await callRaw(
+        try await callVoid(
             method: "session.queue.clear",
             params: ["agent": agent.rawValue, "session_id": sessionId]
         )
     }
 
     func sendQueuedNow(agent: AgentKind, sessionId: String, queueId: String) async throws -> SessionRunResult {
-        let data = try await callRaw(
+        try await callDecoded(
             method: "session.queue.send_now",
             params: [
                 "agent": agent.rawValue,
@@ -704,11 +878,10 @@ actor AgentClient {
                 "queue_id": queueId,
             ]
         )
-        return try JSONDecoder().decode(SessionRunResult.self, from: data)
     }
 
     func cancelRun(agent: AgentKind, sessionId: String) async throws {
-        _ = try await callRaw(
+        try await callVoid(
             method: "session.cancel",
             params: ["agent": agent.rawValue, "session_id": sessionId]
         )
