@@ -35,6 +35,7 @@ struct PollState {
     status: SessionStatus,
     used_tokens: u64,
     change_sig: u64,
+    queued_ids: Vec<String>,
 }
 
 type PollSeenMap = Arc<Mutex<HashMap<(AgentKind, String), PollState>>>;
@@ -106,6 +107,7 @@ where
                     && prev_state.change_sig != 0
                     && change_sig == prev_state.change_sig
                     && prev_state.status != SessionStatus::Running
+                    && prev_state.queued_ids.is_empty()
                 {
                     continue;
                 }
@@ -126,6 +128,8 @@ where
                         .and_then(|e| e.tool_output.as_ref())
                         .map(|s| s.len())
                         .unwrap_or(0);
+                    let cur_queued_ids: Vec<String> =
+                        detail.queued_prompts.iter().map(|q| q.id.clone()).collect();
                     let next_state = PollState {
                         last_entry_id: cur_last_id.clone(),
                         last_entry_len: cur_last_len,
@@ -134,6 +138,7 @@ where
                         status: cur_status,
                         used_tokens: cur_used,
                         change_sig,
+                        queued_ids: cur_queued_ids.clone(),
                     };
                     let prev = {
                         let mut map = seen_poll.lock().await;
@@ -176,6 +181,27 @@ where
 
                         let transitioned_to_idle = prev_state.status == SessionStatus::Running
                             && cur_status == SessionStatus::Idle;
+
+                        if cur_queued_ids != prev_state.queued_ids {
+                            let ev = SessionStreamEvent {
+                                agent,
+                                session_id: sid.clone(),
+                                run_id: None,
+                                event_type: "queue.updated".into(),
+                                entry: None,
+                                delta_text: None,
+                                status: Some(cur_status),
+                                error: None,
+                                context_usage: detail.session.context_usage.clone(),
+                                queued_prompts: Some(detail.queued_prompts.clone()),
+                            };
+                            if let Ok(env) = WireEnvelope::event("session.event", &ev) {
+                                let mut w = writer_poll.lock().await;
+                                if w.write_json(&env).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
 
                         if !to_emit.is_empty() {
                             for entry in to_emit {
@@ -392,6 +418,7 @@ async fn dispatch(
                         status: detail.session.status,
                         used_tokens: used,
                         change_sig: sig,
+                        queued_ids: detail.queued_prompts.iter().map(|q| q.id.clone()).collect(),
                     },
                 );
                 Ok(serde_json::to_value(detail)?)
@@ -438,6 +465,11 @@ async fn dispatch(
                             status: detail.session.status,
                             used_tokens: used,
                             change_sig: sig,
+                            queued_ids: detail
+                                .queued_prompts
+                                .iter()
+                                .map(|q| q.id.clone())
+                                .collect(),
                         },
                     );
                 }
@@ -469,6 +501,7 @@ async fn dispatch(
                         status: SessionStatus::Running,
                         used_tokens: 0,
                         change_sig: 0,
+                        queued_ids: Vec::new(),
                     },
                 );
                 Ok(serde_json::to_value(res)?)

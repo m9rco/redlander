@@ -9,27 +9,27 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use redlander_core::protocol::{
     AgentInteraction, AgentKind, AgentModelOption, AgentQuotaInfo, AgentRuntimeInfo, AgentSession,
-    ContextUsageInfo, EntryKind, InteractionOption, InteractionQuestion, SessionDetail,
-    SessionStatus, SessionStreamEvent, TranscriptEntry,
+    ContextUsageInfo, EntryKind, InteractionOption, InteractionQuestion, QueuedPrompt,
+    SessionDetail, SessionStatus, SessionStreamEvent, TranscriptEntry,
 };
 use rusqlite::{Connection, OpenFlags};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs::{self, File},
     io::{BufRead, BufReader as StdBufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        Mutex as StdMutex, OnceLock,
+        Arc, Mutex as StdMutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Instant, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Child,
-    sync::broadcast,
+    sync::{broadcast, mpsc},
 };
 
 fn codebuddy_home() -> Result<PathBuf> {
@@ -1286,7 +1286,10 @@ fn parse_cb_interaction(name: &str, raw_args: Option<&Value>) -> Option<AgentInt
             a.clone()
         }
     });
-    if lower.contains("askuserquestion") || lower == "ask_user_question" || lower == "ask_question"
+    if lower.contains("askuserquestion")
+        || lower.contains("askuserforstructuredinput")
+        || lower == "ask_user_question"
+        || lower == "ask_question"
     {
         let args = parsed_args.as_ref()?;
         let arr = args.get("questions").and_then(|x| x.as_array())?;
@@ -1375,19 +1378,69 @@ fn parse_cb_interaction(name: &str, raw_args: Option<&Value>) -> Option<AgentInt
     None
 }
 
+/// Handle to pipe follow-up user turns directly into a live `codebuddy --input-format stream-json`
+/// process so CodeBuddy's native session loop queues & executes them sequentially without respawning.
+#[derive(Clone)]
+pub struct LiveCodebuddyInput {
+    tx: mpsc::UnboundedSender<(QueuedPrompt, String)>,
+    pending: Arc<StdMutex<VecDeque<QueuedPrompt>>>,
+}
+
+impl LiveCodebuddyInput {
+    pub fn enqueue(
+        &self,
+        display_prompt: String,
+        effective_prompt: String,
+        model: Option<String>,
+    ) -> Result<QueuedPrompt> {
+        let item = QueuedPrompt {
+            id: uuid::Uuid::new_v4().to_string(),
+            prompt: display_prompt,
+            model,
+            created_at_ms: chrono::Utc::now().timestamp_millis(),
+            attachments: Vec::new(),
+            source: Some("codebuddy".into()),
+            removable: false,
+            can_send_now: false,
+        };
+        if let Ok(mut q) = self.pending.lock() {
+            q.push_back(item.clone());
+        }
+        if self.tx.send((item.clone(), effective_prompt)).is_err() {
+            if let Ok(mut q) = self.pending.lock() {
+                q.retain(|x| x.id != item.id);
+            }
+            bail!("live CodeBuddy stdin channel closed");
+        }
+        Ok(item)
+    }
+
+    pub fn pending_items(&self) -> Vec<QueuedPrompt> {
+        self.pending
+            .lock()
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+pub struct SpawnedCodebuddyRun {
+    pub child: Child,
+    pub live_input: LiveCodebuddyInput,
+    pub live_rx: mpsc::UnboundedReceiver<(QueuedPrompt, String)>,
+}
+
 pub fn spawn_run(
     session_id: Option<&str>,
     cwd: &str,
-    prompt: &str,
     model: Option<&str>,
     extra_dirs: &[PathBuf],
-) -> Result<Child> {
+) -> Result<SpawnedCodebuddyRun> {
     let bin = resolve_binary("codebuddy").context("codebuddy CLI not found in PATH")?;
     let mut cmd = tokio_command(&bin);
     cmd.env("PATH", augmented_path());
     crate::config::apply_proxy_env(&mut cmd);
     cmd.env("CODEBUDDY_SKIP_GIT_BASH_CHECK", "1");
-    cmd.stdin(Stdio::null())
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -1418,8 +1471,17 @@ pub fn spawn_run(
         cmd.env("WORKBUDDY_CONFIG_DIR", &wb);
     }
 
-    // Use `-y` so headless remote tool execution isn't blocked by interactive permission prompts.
-    cmd.args(["-p", "--output-format", "stream-json", "--verbose", "-y"]);
+    // Use native `--input-format stream-json --output-format stream-json` so follow-up messages
+    // pipe directly into CodeBuddy's live session queue without respawning a separate process.
+    cmd.args([
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "-y",
+    ]);
 
     // Grant read access to any staged Redlander upload directories.
     if !extra_dirs.is_empty() {
@@ -1448,25 +1510,62 @@ pub fn spawn_run(
     if let Some(id) = session_id {
         cmd.args(["--resume", id]);
     }
-    cmd.arg(prompt);
 
     if !cwd.trim().is_empty() && Path::new(cwd).is_dir() {
         cmd.current_dir(cwd);
     }
 
-    cmd.spawn().context("failed to spawn codebuddy")
+    let child = cmd.spawn().context("failed to spawn codebuddy")?;
+    let (tx, rx) = mpsc::unbounded_channel();
+    let handle = LiveCodebuddyInput {
+        tx,
+        pending: Arc::new(StdMutex::new(VecDeque::new())),
+    };
+    Ok(SpawnedCodebuddyRun {
+        child,
+        live_input: handle,
+        live_rx: rx,
+    })
+}
+
+async fn write_cb_user_turn(stdin: &mut tokio::process::ChildStdin, prompt: &str) -> Result<()> {
+    let payload = json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": prompt
+        }
+    });
+    stdin.write_all(format!("{payload}\n").as_bytes()).await?;
+    stdin.flush().await?;
+    Ok(())
 }
 
 pub async fn stream_child(
-    mut child: Child,
+    run: SpawnedCodebuddyRun,
+    initial_prompt: String,
     initial_session_id: String,
     run_id: String,
     tx: broadcast::Sender<SessionStreamEvent>,
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<bool> {
+    let SpawnedCodebuddyRun {
+        mut child,
+        live_input,
+        mut live_rx,
+    } = run;
+    let mut child_stdin = child.stdin.take();
     let stdout = child.stdout.take().context("missing codebuddy stdout")?;
     let stderr = child.stderr.take();
     let mut lines = BufReader::new(stdout).lines();
+
+    let mut in_flight_turns: usize = 0;
+    if let Some(ref mut stdin) = child_stdin {
+        write_cb_user_turn(stdin, &initial_prompt)
+            .await
+            .context("failed to write initial prompt to codebuddy stdin")?;
+        in_flight_turns = 1;
+    }
 
     let mut current_session_id = initial_session_id;
     let _ = tx.send(SessionStreamEvent {
@@ -1505,8 +1604,17 @@ pub async fn stream_child(
         tokio::select! {
             _ = &mut cancel_rx => {
                 cancelled = true;
+                drop(child_stdin.take());
                 let _ = child.kill().await;
                 break;
+            }
+            maybe_queued = live_rx.recv(), if child_stdin.is_some() => {
+                if let Some((_item, effective_prompt)) = maybe_queued
+                    && let Some(ref mut stdin) = child_stdin
+                    && write_cb_user_turn(stdin, &effective_prompt).await.is_ok()
+                {
+                    in_flight_turns = in_flight_turns.saturating_add(1);
+                }
             }
             line = lines.next_line() => {
                 match line {
@@ -1550,26 +1658,12 @@ pub async fn stream_child(
                                 });
                             }
 
-                            // Surface structured `result` errors explicitly (e.g. auth required / quota exceeded).
-                            if v.get("type").and_then(|x| x.as_str()) == Some("result")
-                                && v.get("is_error").and_then(|x| x.as_bool()).unwrap_or(false)
+                            let ev_ty = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+
+                            // Surface top-level stream-json `error` events explicitly.
+                            if ev_ty == "error"
+                                && let Some(err_msg) = v.get("error").and_then(|x| x.as_str())
                             {
-                                let err_msg = v
-                                    .get("errors")
-                                    .and_then(|e| e.as_array())
-                                    .map(|arr| {
-                                        arr.iter()
-                                            .filter_map(|x| x.as_str())
-                                            .collect::<Vec<_>>()
-                                            .join("\n")
-                                    })
-                                    .filter(|s| !s.trim().is_empty())
-                                    .or_else(|| {
-                                        v.get("result")
-                                            .and_then(|x| x.as_str())
-                                            .map(str::to_owned)
-                                    })
-                                    .unwrap_or_else(|| "CodeBuddy execution failed".into());
                                 reported_error = true;
                                 let _ = tx.send(SessionStreamEvent {
                                     agent: AgentKind::Codebuddy,
@@ -1579,10 +1673,114 @@ pub async fn stream_child(
                                     entry: None,
                                     delta_text: None,
                                     status: Some(SessionStatus::Error),
-                                    error: Some(err_msg),
+                                    error: Some(err_msg.to_owned()),
                                     context_usage: latest_context.clone(),
                                     queued_prompts: None,
                                 });
+                                child_stdin = None;
+                                continue;
+                            }
+
+                            // Surface structured `result` errors explicitly (e.g. auth required / quota exceeded).
+                            if ev_ty == "result" {
+                                // Drain any buffered live_rx inputs that arrived right before `result`.
+                                while let Ok((_item, eff)) = live_rx.try_recv() {
+                                    if let Some(ref mut stdin) = child_stdin
+                                        && write_cb_user_turn(stdin, &eff).await.is_ok()
+                                    {
+                                        in_flight_turns = in_flight_turns.saturating_add(1);
+                                    }
+                                }
+                                in_flight_turns = in_flight_turns.saturating_sub(1);
+
+                                if v.get("is_error").and_then(|x| x.as_bool()).unwrap_or(false) {
+                                    let err_msg = v
+                                        .get("errors")
+                                        .and_then(|e| e.as_array())
+                                        .map(|arr| {
+                                            arr.iter()
+                                                .filter_map(|x| x.as_str())
+                                                .collect::<Vec<_>>()
+                                                .join("\n")
+                                        })
+                                        .filter(|s| !s.trim().is_empty())
+                                        .or_else(|| {
+                                            v.get("result")
+                                                .and_then(|x| x.as_str())
+                                                .map(str::to_owned)
+                                        })
+                                        .unwrap_or_else(|| "CodeBuddy execution failed".into());
+                                    reported_error = true;
+                                    let _ = tx.send(SessionStreamEvent {
+                                        agent: AgentKind::Codebuddy,
+                                        session_id: current_session_id.clone(),
+                                        run_id: Some(run_id.clone()),
+                                        event_type: "error".into(),
+                                        entry: None,
+                                        delta_text: None,
+                                        status: Some(SessionStatus::Error),
+                                        error: Some(err_msg),
+                                        context_usage: latest_context.clone(),
+                                        queued_prompts: None,
+                                    });
+                                    child_stdin = None;
+                                    continue;
+                                }
+
+                                for entry in parse_cb_stream_events(&v, &mut last_assistant_text) {
+                                    let _ = tx.send(SessionStreamEvent {
+                                        agent: AgentKind::Codebuddy,
+                                        session_id: current_session_id.clone(),
+                                        run_id: Some(run_id.clone()),
+                                        event_type: "entry".into(),
+                                        entry: Some(entry),
+                                        delta_text: None,
+                                        status: Some(SessionStatus::Running),
+                                        error: None,
+                                        context_usage: latest_context.clone(),
+                                        queued_prompts: None,
+                                    });
+                                }
+
+                                if in_flight_turns > 0 {
+                                    // Next natively-queued turn is starting inside CodeBuddy!
+                                    let popped = live_input
+                                        .pending
+                                        .lock()
+                                        .ok()
+                                        .and_then(|mut q| q.pop_front());
+                                    let remaining = live_input.pending_items();
+                                    let _ = tx.send(SessionStreamEvent {
+                                        agent: AgentKind::Codebuddy,
+                                        session_id: current_session_id.clone(),
+                                        run_id: Some(run_id.clone()),
+                                        event_type: "queue.updated".into(),
+                                        entry: None,
+                                        delta_text: None,
+                                        status: Some(SessionStatus::Running),
+                                        error: None,
+                                        context_usage: latest_context.clone(),
+                                        queued_prompts: Some(remaining),
+                                    });
+                                    if let Some(next_item) = popped {
+                                        let _ = tx.send(SessionStreamEvent {
+                                            agent: AgentKind::Codebuddy,
+                                            session_id: current_session_id.clone(),
+                                            run_id: Some(run_id.clone()),
+                                            event_type: "entry".into(),
+                                            entry: Some(crate::adapters::user_entry(&next_item.prompt)),
+                                            delta_text: None,
+                                            status: Some(SessionStatus::Running),
+                                            error: None,
+                                            context_usage: latest_context.clone(),
+                                            queued_prompts: None,
+                                        });
+                                    }
+                                    last_assistant_text.clear();
+                                } else {
+                                    // All turns done -> close stdin cleanly so CodeBuddy exits gracefully.
+                                    child_stdin = None;
+                                }
                                 continue;
                             }
 

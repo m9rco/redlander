@@ -101,6 +101,10 @@ pub struct AttachmentPayload {
     pub data_base64: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct QueuedPrompt {
     pub id: String,
@@ -110,6 +114,15 @@ pub struct QueuedPrompt {
     pub created_at_ms: i64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentPayload>,
+    /// Queue backend origin: `"codex"` | `"agv"` | `"codebuddy"` | `"redlander"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Whether this item can be deleted via `session.queue.remove`.
+    #[serde(default = "default_true")]
+    pub removable: bool,
+    /// Whether this item can be immediately dispatched via `session.queue.send_now`.
+    #[serde(default = "default_true")]
+    pub can_send_now: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

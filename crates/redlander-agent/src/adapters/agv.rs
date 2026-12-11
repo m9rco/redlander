@@ -12,10 +12,11 @@ use crate::{
     config::{augmented_path, config_root, home_dir, resolve_binary},
 };
 use anyhow::{Context, Result, bail};
+use base64::{Engine, engine::general_purpose};
 use redlander_core::protocol::{
     AgentInteraction, AgentKind, AgentModelOption, AgentQuotaInfo, AgentRuntimeInfo, AgentSession,
-    ContextUsageInfo, EntryKind, InteractionOption, InteractionQuestion, SessionDetail,
-    SessionStatus, SessionStreamEvent, TranscriptEntry,
+    ContextUsageInfo, EntryKind, InteractionOption, InteractionQuestion, QueuedPrompt,
+    SessionDetail, SessionStatus, SessionStreamEvent, TranscriptEntry,
 };
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
@@ -672,6 +673,13 @@ pub fn list_sessions(
             } else {
                 read_transcript_telemetry(&id)
             };
+            let queued_count = if !archived
+                && matches!(status, SessionStatus::Running | SessionStatus::WaitingInput)
+            {
+                list_native_queue(&id).len()
+            } else {
+                0
+            };
 
             Ok(AgentSession {
                 id,
@@ -691,7 +699,7 @@ pub fn list_sessions(
                 },
                 context_usage,
                 source: Some("antigravity".into()),
-                queued_count: 0,
+                queued_count,
                 archived,
             })
         })?;
@@ -799,19 +807,200 @@ pub fn transcript_path(session_id: &str) -> Result<PathBuf> {
 }
 
 pub fn change_signature(session_id: &str) -> u64 {
-    let Ok(path) = transcript_path(session_id) else {
-        return 0;
+    let mut sig = 0u64;
+    if let Ok(path) = transcript_path(session_id)
+        && let Ok(meta) = std::fs::metadata(path)
+    {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        sig ^= (meta.len() << 20) ^ mtime;
+    }
+    if let Ok(home) = agv_home() {
+        let msg_dir = home
+            .join("brain")
+            .join(session_id)
+            .join(".system_generated")
+            .join("messages");
+        for p in [
+            msg_dir.clone(),
+            msg_dir.join("read.json"),
+            msg_dir.join("undelivered"),
+        ] {
+            if let Ok(meta) = std::fs::metadata(p) {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                sig ^= (meta.len() << 12) ^ mtime.rotate_left(7);
+            }
+        }
+    }
+    sig
+}
+
+fn extract_prompt_from_agv_step_payload(b64: &str) -> Option<String> {
+    let bytes = general_purpose::STANDARD.decode(b64.trim()).ok()?;
+    // Length-delimited UTF-8 scan for human-readable user prompt strings in protobuf payload.
+    let mut best = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Look for protobuf wire-type 2 (length-delimited) field tags (low 3 bits == 2)
+        let tag = bytes[i];
+        i += 1;
+        if (tag & 0x07) != 2 {
+            continue;
+        }
+        // Read varint length
+        let mut len: usize = 0;
+        let mut shift = 0u32;
+        let mut ok_varint = false;
+        while i < bytes.len() && shift <= 28 {
+            let b = bytes[i];
+            i += 1;
+            len |= ((b & 0x7f) as usize) << shift;
+            if (b & 0x80) == 0 {
+                ok_varint = true;
+                break;
+            }
+            shift += 7;
+        }
+        if !ok_varint || len < 2 || i + len > bytes.len() {
+            continue;
+        }
+        if let Ok(s) = std::str::from_utf8(&bytes[i..i + len]) {
+            let trimmed = s.trim();
+            let printable = trimmed
+                .chars()
+                .all(|c| !c.is_control() || c == '\n' || c == '\t');
+            if printable && trimmed.chars().count() > best.chars().count() {
+                best = trimmed.to_owned();
+            }
+        }
+    }
+    (!best.is_empty()).then_some(best)
+}
+
+fn parse_agv_native_queue_file(path: &Path) -> Option<QueuedPrompt> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let sender = v.get("sender").and_then(|x| x.as_str()).unwrap_or("");
+    if sender != "system" && sender != "user" {
+        return None;
+    }
+    let id = v
+        .get("id")
+        .and_then(|x| x.as_str())
+        .map(str::to_owned)
+        .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))?;
+    let text = v
+        .get("content")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            v.get("stepPayload")
+                .and_then(|x| x.as_str())
+                .and_then(extract_prompt_from_agv_step_payload)
+        })?;
+    if text.starts_with("[Notice]")
+        || text.starts_with("Task id ")
+        || text.starts_with("Background command is still running")
+    {
+        return None;
+    }
+    let created_at_ms = v
+        .get("timestamp")
+        .and_then(|x| x.as_str())
+        .map(parse_sqlite_timestamp_ms)
+        .filter(|&ms| ms > 0)
+        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+    Some(QueuedPrompt {
+        id,
+        prompt: text,
+        model: None,
+        created_at_ms,
+        attachments: Vec::new(),
+        source: Some("agv".into()),
+        removable: false,
+        can_send_now: false,
+    })
+}
+
+/// Read Antigravity's native unread/undelivered incoming user & system message queue from
+/// `~/.gemini/antigravity/brain/<session_id>/.system_generated/messages/`.
+pub fn list_native_queue(session_id: &str) -> Vec<QueuedPrompt> {
+    let Ok(home) = agv_home() else {
+        return Vec::new();
     };
-    let Ok(meta) = std::fs::metadata(path) else {
-        return 0;
-    };
-    let mtime = meta
-        .modified()
+    let msg_dir = home
+        .join("brain")
+        .join(session_id)
+        .join(".system_generated")
+        .join("messages");
+    if !msg_dir.is_dir() {
+        return Vec::new();
+    }
+
+    let read_ids: HashSet<String> = std::fs::read_to_string(msg_dir.join("read.json"))
         .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    (meta.len() << 20) ^ mtime
+        .and_then(|s| serde_json::from_str::<HashMap<String, bool>>(&s).ok())
+        .map(|m| {
+            m.into_iter()
+                .filter_map(|(k, is_read)| is_read.then_some(k))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+
+    // 1. Always inspect messages/undelivered/
+    let undelivered_dir = msg_dir.join("undelivered");
+    if let Ok(entries) = std::fs::read_dir(&undelivered_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Some(qp) = parse_agv_native_queue_file(&p)
+                && seen.insert(qp.id.clone())
+            {
+                out.push(qp);
+            }
+        }
+    }
+
+    // 2. Inspect messages/*.json not yet marked read in read.json
+    if let Ok(entries) = std::fs::read_dir(&msg_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if stem == "read" || read_ids.contains(stem) {
+                continue;
+            }
+            if let Some(qp) = parse_agv_native_queue_file(&p)
+                && !read_ids.contains(&qp.id)
+                && seen.insert(qp.id.clone())
+            {
+                out.push(qp);
+            }
+        }
+    }
+
+    out.sort_by_key(|q| q.created_at_ms);
+    out
 }
 
 fn get_session_meta(
@@ -1100,11 +1289,13 @@ pub fn get_session(
         let start = entries.len() - limit;
         entries = entries.split_off(start);
     }
+    let native_queued = list_native_queue(session_id);
+    session.queued_count = native_queued.len();
     session.message_count = entries.len();
     Ok(SessionDetail {
         session,
         entries,
-        queued_prompts: Vec::new(),
+        queued_prompts: native_queued,
         subscribed: false,
         has_more,
         pending_interaction,

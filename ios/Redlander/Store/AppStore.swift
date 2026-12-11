@@ -1013,7 +1013,10 @@ final class AppStore: ObservableObject {
                             prompt: displayText,
                             model: chosenModel,
                             createdAtMs: nowMs,
-                            attachments: payloads
+                            attachments: payloads,
+                            source: session.agent.rawValue,
+                            removable: session.agent == .codex,
+                            canSendNow: false
                         )
                     )
                 }
@@ -1273,6 +1276,9 @@ final class AppStore: ObservableObject {
         if event.eventType == "queue.updated", let qp = event.queuedPrompts {
             queuedPrompts = qp
             current.queuedCount = qp.count
+            if let st = event.status {
+                current.status = st
+            }
             activeSession = current
             updateSessionInList(current)
             return

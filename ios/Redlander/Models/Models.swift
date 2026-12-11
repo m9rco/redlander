@@ -442,10 +442,30 @@ struct QueuedPrompt: Codable, Identifiable, Hashable {
     let model: String?
     let createdAtMs: Int64
     let attachments: [AttachmentPayload]?
+    /// Queue backend origin: `"codex"` | `"agv"` | `"codebuddy"` | `"redlander"`.
+    let source: String?
+    let removable: Bool
+    let canSendNow: Bool
+
+    var isNative: Bool {
+        guard let src = source?.lowercased() else { return false }
+        return src == "codex" || src == "agv" || src == "codebuddy"
+    }
+
+    var sourceBadgeLabel: String? {
+        switch source?.lowercased() {
+        case "codex": return "Codex Native"
+        case "agv": return "AGV Native"
+        case "codebuddy": return "CodeBuddy Live"
+        case "redlander": return "Fallback"
+        default: return nil
+        }
+    }
 
     enum CodingKeys: String, CodingKey {
-        case id, prompt, model, attachments
+        case id, prompt, model, attachments, source, removable
         case createdAtMs = "created_at_ms"
+        case canSendNow = "can_send_now"
     }
 
     init(
@@ -453,13 +473,31 @@ struct QueuedPrompt: Codable, Identifiable, Hashable {
         prompt: String,
         model: String?,
         createdAtMs: Int64,
-        attachments: [AttachmentPayload]? = nil
+        attachments: [AttachmentPayload]? = nil,
+        source: String? = nil,
+        removable: Bool = true,
+        canSendNow: Bool = true
     ) {
         self.id = id
         self.prompt = prompt
         self.model = model
         self.createdAtMs = createdAtMs
         self.attachments = attachments
+        self.source = source
+        self.removable = removable
+        self.canSendNow = canSendNow
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        prompt = try c.decode(String.self, forKey: .prompt)
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+        createdAtMs = try c.decode(Int64.self, forKey: .createdAtMs)
+        attachments = try c.decodeIfPresent([AttachmentPayload].self, forKey: .attachments)
+        source = try c.decodeIfPresent(String.self, forKey: .source)
+        removable = try c.decodeIfPresent(Bool.self, forKey: .removable) ?? true
+        canSendNow = try c.decodeIfPresent(Bool.self, forKey: .canSendNow) ?? true
     }
 }
 

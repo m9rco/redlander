@@ -1053,21 +1053,50 @@ private struct MessageQueueDrawer: View {
     let onRemove: (QueuedPrompt) -> Void
     let onClearAll: () -> Void
 
+    private var primaryBadge: String? {
+        items.first(where: { $0.sourceBadgeLabel != nil })?.sourceBadgeLabel
+    }
+
+    private var hasNativeItems: Bool {
+        items.contains(where: \.isNative)
+    }
+
+    private var hasRemovableItems: Bool {
+        items.contains(where: \.removable)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Image(systemName: "clock.arrow.circlepath")
+                Image(systemName: hasNativeItems ? "tray.full.fill" : "clock.arrow.circlepath")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.blue)
-                Text("Message Queue (\(items.count))")
+                    .foregroundStyle(hasNativeItems ? tint : .blue)
+                Text("Queue (\(items.count))")
                     .font(.caption.weight(.bold))
-                Text(isAgentRunning ? "· Auto-sends when turn finishes" : "· Ready to send")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if let badge = primaryBadge {
+                    Text(badge)
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(hasNativeItems ? tint : .secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            (hasNativeItems ? tint : Color.secondary).opacity(0.14),
+                            in: Capsule()
+                        )
+                }
+                Text(
+                    hasNativeItems
+                        ? (isAgentRunning ? "· Synced natively" : "· Queued in agent")
+                        : (isAgentRunning ? "· Auto-sends when idle" : "· Ready to send")
+                )
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
                 Spacer()
-                Button("Clear", role: .destructive, action: onClearAll)
-                    .font(.caption2.weight(.semibold))
+                if hasRemovableItems {
+                    Button("Clear", role: .destructive, action: onClearAll)
+                        .font(.caption2.weight(.semibold))
+                }
             }
             .padding(.horizontal, 12)
 
@@ -1080,13 +1109,13 @@ private struct MessageQueueDrawer: View {
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(Color.blue, in: Capsule())
+                                .background(item.isNative ? tint : Color.blue, in: Capsule())
 
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(item.prompt)
                                     .font(.caption.weight(.medium))
                                     .lineLimit(1)
-                                    .frame(maxWidth: 190, alignment: .leading)
+                                    .frame(maxWidth: 195, alignment: .leading)
                                 if let m = item.model, !m.isEmpty {
                                     Text(m)
                                         .font(.system(size: 10, design: .monospaced))
@@ -1094,34 +1123,39 @@ private struct MessageQueueDrawer: View {
                                 }
                             }
 
-                            Button {
-                                Haptics.impact(.medium)
-                                onSendNow(item)
-                            } label: {
-                                Image(systemName: "paperplane.fill")
-                                    .font(.caption2)
-                                    .foregroundStyle(tint)
-                                    .padding(4)
-                                    .background(tint.opacity(0.12), in: Circle())
+                            if item.canSendNow {
+                                Button {
+                                    Haptics.impact(.medium)
+                                    onSendNow(item)
+                                } label: {
+                                    Image(systemName: "paperplane.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(tint)
+                                        .padding(4)
+                                        .background(tint.opacity(0.12), in: Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Send Queued Prompt Now")
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Send Queued Prompt Now")
 
-                            Button {
-                                onRemove(item)
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                            if item.removable {
+                                Button {
+                                    onRemove(item)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Remove Queued Prompt")
                             }
-                            .buttonStyle(.plain)
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 7)
                         .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
                         .overlay(
                             RoundedRectangle(cornerRadius: 12)
-                                .stroke(Color.blue.opacity(0.22), lineWidth: 1)
+                                .stroke((item.isNative ? tint : Color.blue).opacity(0.24), lineWidth: 1)
                         )
                     }
                 }
@@ -1129,7 +1163,7 @@ private struct MessageQueueDrawer: View {
             }
         }
         .padding(.vertical, 8)
-        .background(Color.blue.opacity(0.06))
+        .background((hasNativeItems ? tint : Color.blue).opacity(0.06))
         .overlay(alignment: .top) {
             Divider()
         }

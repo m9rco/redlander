@@ -28,6 +28,7 @@ pub struct AgentManager {
     lan_endpoints: Vec<String>,
     events_tx: broadcast::Sender<SessionStreamEvent>,
     active_runs: Mutex<HashMap<(AgentKind, String), oneshot::Sender<()>>>,
+    live_codebuddy_inputs: Mutex<HashMap<String, codebuddy::LiveCodebuddyInput>>,
     cancelled_runs: Mutex<HashMap<(AgentKind, String), i64>>,
     prompt_queues: Mutex<HashMap<(AgentKind, String), VecDeque<QueuedPrompt>>>,
     queue_drainers: Mutex<HashSet<(AgentKind, String)>>,
@@ -54,6 +55,7 @@ impl AgentManager {
             lan_endpoints,
             events_tx,
             active_runs: Mutex::new(HashMap::new()),
+            live_codebuddy_inputs: Mutex::new(HashMap::new()),
             cancelled_runs: Mutex::new(HashMap::new()),
             prompt_queues: Mutex::new(restored_queues),
             queue_drainers: Mutex::new(HashSet::new()),
@@ -168,6 +170,14 @@ impl AgentManager {
                 .map(|(k, q)| (k.clone(), q.len()))
                 .collect()
         };
+        let live_cb_counts: HashMap<String, usize> = {
+            let inputs = self.live_codebuddy_inputs.lock().await;
+            inputs
+                .iter()
+                .map(|(sid, handle)| (sid.clone(), handle.pending_items().len()))
+                .filter(|(_, n)| *n > 0)
+                .collect()
+        };
 
         let agv_remote_meta = if filter_agent.is_none() || filter_agent == Some(AgentKind::Agv) {
             agv::fetch_conversation_meta_map().await
@@ -223,7 +233,16 @@ impl AgentManager {
             if actively_managed {
                 sess.status = SessionStatus::Running;
             }
-            sess.queued_count = queue_counts.get(&key).copied().unwrap_or(0);
+            let fallback_q = queue_counts.get(&key).copied().unwrap_or(0);
+            let live_cb_q = if sess.agent == AgentKind::Codebuddy {
+                live_cb_counts.get(&sess.id).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            sess.queued_count = sess
+                .queued_count
+                .saturating_add(fallback_q)
+                .saturating_add(live_cb_q);
             if local_archived.contains(&archive_store_key(sess.agent, &sess.id)) {
                 sess.archived = true;
             }
@@ -334,13 +353,23 @@ impl AgentManager {
             .await
             .get(&(agent, sid.clone()))
             .copied();
-        let queued: Vec<QueuedPrompt> = self
+        let fallback_queued: Vec<QueuedPrompt> = self
             .prompt_queues
             .lock()
             .await
             .get(&(agent, sid.clone()))
             .map(|q| q.iter().cloned().collect())
             .unwrap_or_default();
+        let live_cb_queued: Vec<QueuedPrompt> = if agent == AgentKind::Codebuddy {
+            self.live_codebuddy_inputs
+                .lock()
+                .await
+                .get(&sid)
+                .map(|h| h.pending_items())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         let agv_meta = if agent == AgentKind::Agv {
             let mut map = HashMap::new();
@@ -365,7 +394,13 @@ impl AgentManager {
         if is_running {
             detail.session.status = SessionStatus::Running;
         }
-        detail.session.queued_count = queued.len();
+        if !live_cb_queued.is_empty() {
+            detail.queued_prompts.extend(live_cb_queued);
+        }
+        if !fallback_queued.is_empty() {
+            detail.queued_prompts.extend(fallback_queued);
+        }
+        detail.session.queued_count = detail.queued_prompts.len();
         if local_archived.contains(&archive_store_key(agent, session_id)) {
             detail.session.archived = true;
         }
@@ -376,7 +411,6 @@ impl AgentManager {
                 detail.session.status = SessionStatus::Idle;
             }
         }
-        detail.queued_prompts = queued;
         Ok(detail)
     }
 
@@ -392,14 +426,38 @@ impl AgentManager {
         Ok(out)
     }
 
-    async fn broadcast_queue(&self, agent: AgentKind, session_id: &str) {
-        let items: Vec<QueuedPrompt> = self
+    async fn merged_queue(&self, agent: AgentKind, session_id: &str) -> Vec<QueuedPrompt> {
+        let sid = session_id.to_owned();
+        let mut items = match agent {
+            AgentKind::Codex => {
+                tokio::task::spawn_blocking(move || codex::list_native_queue_prompts(&sid))
+                    .await
+                    .unwrap_or_default()
+            }
+            AgentKind::Agv => tokio::task::spawn_blocking(move || agv::list_native_queue(&sid))
+                .await
+                .unwrap_or_default(),
+            AgentKind::Codebuddy => self
+                .live_codebuddy_inputs
+                .lock()
+                .await
+                .get(&sid)
+                .map(|h| h.pending_items())
+                .unwrap_or_default(),
+        };
+        let fallback: Vec<QueuedPrompt> = self
             .prompt_queues
             .lock()
             .await
             .get(&(agent, session_id.to_owned()))
             .map(|q| q.iter().cloned().collect())
             .unwrap_or_default();
+        items.extend(fallback);
+        items
+    }
+
+    async fn broadcast_queue(&self, agent: AgentKind, session_id: &str) {
+        let items = self.merged_queue(agent, session_id).await;
         let _ = self.events_tx.send(SessionStreamEvent {
             agent,
             session_id: session_id.to_owned(),
@@ -447,30 +505,33 @@ impl AgentManager {
         session_id: &str,
         queue_id: &str,
     ) -> Vec<QueuedPrompt> {
-        let items = {
+        if agent == AgentKind::Codex {
+            let _ = codex::delete_native_queue_item(session_id, queue_id).await;
+        }
+        {
             let mut qs = self.prompt_queues.lock().await;
-            let vec = if let Some(q) = qs.get_mut(&(agent, session_id.to_owned())) {
+            if let Some(q) = qs.get_mut(&(agent, session_id.to_owned())) {
                 q.retain(|p| p.id != queue_id);
-                let v: Vec<QueuedPrompt> = q.iter().cloned().collect();
                 if q.is_empty() {
                     qs.remove(&(agent, session_id.to_owned()));
                 }
-                v
-            } else {
-                Vec::new()
-            };
-            save_persisted_queues(&qs);
-            vec
-        };
+                save_persisted_queues(&qs);
+            }
+        }
+        let items = self.merged_queue(agent, session_id).await;
         self.broadcast_queue(agent, session_id).await;
         items
     }
 
     pub async fn clear_queue(&self, agent: AgentKind, session_id: &str) {
+        if agent == AgentKind::Codex {
+            let _ = codex::clear_native_queue(session_id).await;
+        }
         {
             let mut qs = self.prompt_queues.lock().await;
-            qs.remove(&(agent, session_id.to_owned()));
-            save_persisted_queues(&qs);
+            if qs.remove(&(agent, session_id.to_owned())).is_some() {
+                save_persisted_queues(&qs);
+            }
         }
         self.broadcast_queue(agent, session_id).await;
     }
@@ -481,6 +542,40 @@ impl AgentManager {
         session_id: &str,
         queue_id: &str,
     ) -> Result<SessionRunResult> {
+        // 1. Check Codex native queue (`~/.codex/queue_1.sqlite`) first.
+        if agent == AgentKind::Codex {
+            let sid_clone = session_id.to_owned();
+            let native_items =
+                tokio::task::spawn_blocking(move || codex::read_native_queue(&sid_clone))
+                    .await
+                    .unwrap_or_default();
+            if let Some(native_item) = native_items.into_iter().find(|it| it.id == queue_id) {
+                if codex::has_active_writer_lock(session_id) {
+                    bail!(
+                        "Codex Desktop currently owns this thread and will run the native queued message automatically."
+                    );
+                }
+                let deleted = codex::delete_native_queue_item(session_id, queue_id).await?;
+                if !deleted {
+                    bail!("queued message was already dequeued by Codex");
+                }
+                self.broadcast_queue(agent, session_id).await;
+                let imgs =
+                    codex::materialize_queued_images(session_id, &native_item.data_url_images);
+                return self
+                    .dispatch_codex_direct(
+                        session_id,
+                        None,
+                        native_item.prompt.clone(),
+                        native_item.to_queued_prompt(false).prompt,
+                        None,
+                        imgs,
+                    )
+                    .await;
+            }
+        }
+
+        // 2. Fallback local queue (e.g. externally-running WorkBuddy Desktop).
         let popped = {
             let mut qs = self.prompt_queues.lock().await;
             let mut found = None;
@@ -572,6 +667,32 @@ impl AgentManager {
     }
 
     async fn drain_next_after_run(self: &Arc<Self>, agent: AgentKind, session_id: String) {
+        // 1. For Codex sessions owned by Redlander (`codex exec`), drain the head item from
+        // Codex's native `queue_1.sqlite` only if Codex Desktop hasn't taken ownership.
+        if agent == AgentKind::Codex && !codex::has_active_writer_lock(&session_id) {
+            let sid_clone = session_id.clone();
+            let native_items =
+                tokio::task::spawn_blocking(move || codex::read_native_queue(&sid_clone))
+                    .await
+                    .unwrap_or_default();
+            if let Some(head) = native_items.into_iter().next() {
+                // Atomic single-winner delete via `thread/queue/delete` prevents double execution.
+                if codex::delete_native_queue_item(&session_id, &head.id)
+                    .await
+                    .unwrap_or(false)
+                {
+                    self.broadcast_queue(AgentKind::Codex, &session_id).await;
+                    let imgs = codex::materialize_queued_images(&session_id, &head.data_url_images);
+                    let display = head.to_queued_prompt(false).prompt;
+                    let _ = self
+                        .dispatch_codex_direct(&session_id, None, head.prompt, display, None, imgs)
+                        .await;
+                    return;
+                }
+            }
+        }
+
+        // 2. Drain any remaining fallback queue items (e.g. external WorkBuddy Desktop).
         let next = {
             let mut qs = self.prompt_queues.lock().await;
             let item = qs
@@ -717,18 +838,17 @@ impl AgentManager {
 
             AgentKind::Codebuddy => {
                 let pending_id = format!("pending-{run_id}");
-                let child = codebuddy::spawn_run(
-                    None,
-                    &params.cwd,
-                    &effective_prompt,
-                    params.model.as_deref(),
-                    &upload_dirs,
-                )?;
+                let spawned =
+                    codebuddy::spawn_run(None, &params.cwd, params.model.as_deref(), &upload_dirs)?;
                 let (cancel_tx, cancel_rx) = oneshot::channel();
                 self.active_runs
                     .lock()
                     .await
                     .insert((AgentKind::Codebuddy, pending_id.clone()), cancel_tx);
+                self.live_codebuddy_inputs
+                    .lock()
+                    .await
+                    .insert(pending_id.clone(), spawned.live_input.clone());
 
                 let _ = self.events_tx.send(SessionStreamEvent {
                     agent: AgentKind::Codebuddy,
@@ -746,6 +866,7 @@ impl AgentManager {
                 let mgr = self.clone();
                 let pid = pending_id.clone();
                 let rid = run_id.clone();
+                let initial_prompt = effective_prompt.clone();
                 let mut bind_rx = self.events_tx.subscribe();
                 tokio::spawn(async move {
                     let bound_id = Arc::new(Mutex::new(pid.clone()));
@@ -773,7 +894,8 @@ impl AgentManager {
                         }
                     });
                     let cancelled = codebuddy::stream_child(
-                        child,
+                        spawned,
+                        initial_prompt,
                         pid.clone(),
                         rid,
                         mgr.events_tx.clone(),
@@ -785,8 +907,13 @@ impl AgentManager {
                     let final_id = bound_id.lock().await.clone();
                     {
                         let mut runs = mgr.active_runs.lock().await;
-                        runs.remove(&(AgentKind::Codebuddy, pid));
+                        runs.remove(&(AgentKind::Codebuddy, pid.clone()));
                         runs.remove(&(AgentKind::Codebuddy, final_id.clone()));
+                    }
+                    {
+                        let mut inputs = mgr.live_codebuddy_inputs.lock().await;
+                        inputs.remove(&pid);
+                        inputs.remove(&final_id);
                     }
                     if !cancelled {
                         mgr.drain_next_after_run(AgentKind::Codebuddy, final_id)
@@ -834,41 +961,313 @@ impl AgentManager {
             "prompt and attachments cannot both be empty"
         );
 
-        if params.queue_if_busy && self.is_session_busy(params.agent, &params.session_id).await {
-            let queue_id = uuid::Uuid::new_v4().to_string();
-            let item = QueuedPrompt {
-                id: queue_id.clone(),
-                prompt: if prompt.is_empty() {
-                    format!("📎 {} file(s)", params.attachments.len())
-                } else {
-                    prompt.to_owned()
-                },
-                model: params.model.clone(),
-                created_at_ms: chrono::Utc::now().timestamp_millis(),
-                attachments: params.attachments.clone(),
-            };
-            let qlen = {
-                let mut qs = self.prompt_queues.lock().await;
-                let q = qs
-                    .entry((params.agent, params.session_id.clone()))
-                    .or_default();
-                q.push_back(item);
-                let len = q.len();
-                save_persisted_queues(&qs);
-                len
-            };
-            self.broadcast_queue(params.agent, &params.session_id).await;
-            self.spawn_queue_drainer(params.agent, params.session_id.clone());
-            return Ok(SessionRunResult {
-                session_id: params.session_id,
-                run_id: queue_id.clone(),
-                queued: true,
-                queue_id: Some(queue_id),
-                queue_length: qlen,
-            });
-        }
+        match params.agent {
+            // 1. Codex: ALWAYS use Codex's native `queue_1.sqlite` (`thread/queue/add`) whenever
+            // the thread is busy OR owned by Codex Desktop's exclusive writer lock, so Desktop and
+            // Redlander share the exact same native queue (including image attachments!).
+            AgentKind::Codex => {
+                let is_locked = codex::has_active_writer_lock(&params.session_id);
+                let is_busy = is_locked
+                    || (params.queue_if_busy
+                        && self
+                            .is_session_busy(AgentKind::Codex, &params.session_id)
+                            .await);
+                if is_busy && !params.session_id.starts_with("pending-") {
+                    let run_id = uuid::Uuid::new_v4().to_string();
+                    let staged = stage_attachments(&params.session_id, &params.attachments)?;
+                    let effective_prompt = augment_prompt_with_attachments(prompt, &staged);
+                    let display_prompt = display_prompt_with_attachments(prompt, &staged);
+                    let image_paths: Vec<PathBuf> = staged
+                        .iter()
+                        .filter(|a| a.is_image)
+                        .map(|a| a.path.clone())
+                        .collect();
 
-        self.dispatch_send_now(params).await
+                    self.cancelled_runs
+                        .lock()
+                        .await
+                        .remove(&(AgentKind::Codex, params.session_id.clone()));
+
+                    let native_id =
+                        codex::enqueue_native(&params.session_id, &effective_prompt, &image_paths)
+                            .await?;
+                    let items = self
+                        .merged_queue(AgentKind::Codex, &params.session_id)
+                        .await;
+                    self.broadcast_queue(AgentKind::Codex, &params.session_id)
+                        .await;
+
+                    let still_in_queue = native_id
+                        .as_deref()
+                        .is_some_and(|nid| items.iter().any(|it| it.id == nid))
+                        || (!items.is_empty()
+                            && self
+                                .is_session_busy(AgentKind::Codex, &params.session_id)
+                                .await);
+
+                    if still_in_queue {
+                        let qid = native_id.unwrap_or_else(|| run_id.clone());
+                        return Ok(SessionRunResult {
+                            session_id: params.session_id,
+                            run_id: qid.clone(),
+                            queued: true,
+                            queue_id: Some(qid),
+                            queue_length: items.len(),
+                        });
+                    }
+
+                    // Codex Desktop was idle and dequeued the submission instantaneously!
+                    let _ = self.events_tx.send(SessionStreamEvent {
+                        agent: AgentKind::Codex,
+                        session_id: params.session_id.clone(),
+                        run_id: Some(run_id.clone()),
+                        event_type: "entry".into(),
+                        entry: Some(user_entry(&display_prompt)),
+                        delta_text: None,
+                        status: Some(SessionStatus::Running),
+                        error: None,
+                        context_usage: None,
+                        queued_prompts: None,
+                    });
+                    return Ok(SessionRunResult {
+                        session_id: params.session_id,
+                        run_id,
+                        queued: false,
+                        queue_id: None,
+                        queue_length: items.len(),
+                    });
+                }
+                self.dispatch_send_now(params).await
+            }
+
+            // 2. Antigravity (AGV): ALWAYS deliver directly via `agentapi send-message` into
+            // Antigravity's own native message inbox (`.system_generated/messages/`). Never hold
+            // AGV messages in Redlander's private queue!
+            AgentKind::Agv => {
+                let was_busy = self
+                    .is_session_busy(AgentKind::Agv, &params.session_id)
+                    .await;
+                let run_id = uuid::Uuid::new_v4().to_string();
+                let staged = stage_attachments(&params.session_id, &params.attachments)?;
+                let effective_prompt = augment_prompt_with_attachments(prompt, &staged);
+                let display_prompt = display_prompt_with_attachments(prompt, &staged);
+
+                self.cancelled_runs
+                    .lock()
+                    .await
+                    .remove(&(AgentKind::Agv, params.session_id.clone()));
+
+                agv::send_message(
+                    &params.session_id,
+                    &effective_prompt,
+                    params.model.as_deref(),
+                    self.events_tx.clone(),
+                    run_id.clone(),
+                )
+                .await?;
+
+                let items = self.merged_queue(AgentKind::Agv, &params.session_id).await;
+                self.broadcast_queue(AgentKind::Agv, &params.session_id)
+                    .await;
+
+                if was_busy && !items.is_empty() {
+                    let qid = items
+                        .last()
+                        .map(|it| it.id.clone())
+                        .unwrap_or_else(|| run_id.clone());
+                    return Ok(SessionRunResult {
+                        session_id: params.session_id,
+                        run_id: qid.clone(),
+                        queued: true,
+                        queue_id: Some(qid),
+                        queue_length: items.len(),
+                    });
+                }
+
+                let _ = self.events_tx.send(SessionStreamEvent {
+                    agent: AgentKind::Agv,
+                    session_id: params.session_id.clone(),
+                    run_id: Some(run_id.clone()),
+                    event_type: "entry".into(),
+                    entry: Some(user_entry(&display_prompt)),
+                    delta_text: None,
+                    status: Some(SessionStatus::Running),
+                    error: None,
+                    context_usage: None,
+                    queued_prompts: None,
+                });
+                Ok(SessionRunResult {
+                    session_id: params.session_id,
+                    run_id,
+                    queued: false,
+                    queue_id: None,
+                    queue_length: items.len(),
+                })
+            }
+
+            // 3. CodeBuddy / WorkBuddy: Pipe directly into the live `codebuddy --input-format stream-json`
+            // process's native stdin queue when Redlander owns the process; only fall back to local
+            // queue if an external WorkBuddy Desktop run is currently busy.
+            AgentKind::Codebuddy => {
+                let live_handle = self
+                    .live_codebuddy_inputs
+                    .lock()
+                    .await
+                    .get(&params.session_id)
+                    .cloned();
+                if let Some(handle) = live_handle {
+                    let staged = stage_attachments(&params.session_id, &params.attachments)?;
+                    let effective_prompt = augment_prompt_with_attachments(prompt, &staged);
+                    let display_prompt = display_prompt_with_attachments(prompt, &staged);
+                    if let Ok(item) =
+                        handle.enqueue(display_prompt, effective_prompt, params.model.clone())
+                    {
+                        let items = self
+                            .merged_queue(AgentKind::Codebuddy, &params.session_id)
+                            .await;
+                        self.broadcast_queue(AgentKind::Codebuddy, &params.session_id)
+                            .await;
+                        return Ok(SessionRunResult {
+                            session_id: params.session_id,
+                            run_id: item.id.clone(),
+                            queued: true,
+                            queue_id: Some(item.id),
+                            queue_length: items.len(),
+                        });
+                    }
+                }
+
+                if params.queue_if_busy
+                    && self
+                        .is_session_busy(AgentKind::Codebuddy, &params.session_id)
+                        .await
+                {
+                    let queue_id = uuid::Uuid::new_v4().to_string();
+                    let item = QueuedPrompt {
+                        id: queue_id.clone(),
+                        prompt: if prompt.is_empty() {
+                            format!("📎 {} file(s)", params.attachments.len())
+                        } else {
+                            prompt.to_owned()
+                        },
+                        model: params.model.clone(),
+                        created_at_ms: chrono::Utc::now().timestamp_millis(),
+                        attachments: params.attachments.clone(),
+                        source: Some("redlander".into()),
+                        removable: true,
+                        can_send_now: true,
+                    };
+                    let qlen = {
+                        let mut qs = self.prompt_queues.lock().await;
+                        let q = qs
+                            .entry((AgentKind::Codebuddy, params.session_id.clone()))
+                            .or_default();
+                        q.push_back(item);
+                        let len = q.len();
+                        save_persisted_queues(&qs);
+                        len
+                    };
+                    self.broadcast_queue(AgentKind::Codebuddy, &params.session_id)
+                        .await;
+                    self.spawn_queue_drainer(AgentKind::Codebuddy, params.session_id.clone());
+                    return Ok(SessionRunResult {
+                        session_id: params.session_id,
+                        run_id: queue_id.clone(),
+                        queued: true,
+                        queue_id: Some(queue_id),
+                        queue_length: qlen,
+                    });
+                }
+
+                self.dispatch_send_now(params).await
+            }
+        }
+    }
+
+    fn dispatch_codex_direct<'a>(
+        self: &'a Arc<Self>,
+        session_id: &'a str,
+        cwd_opt: Option<String>,
+        effective_prompt: String,
+        display_prompt: String,
+        model: Option<String>,
+        image_paths: Vec<PathBuf>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SessionRunResult>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let run_id = uuid::Uuid::new_v4().to_string();
+            let cwd = match cwd_opt {
+                Some(c) if !c.trim().is_empty() => c,
+                _ => self
+                    .get_session(AgentKind::Codex, session_id, 1)
+                    .await
+                    .map(|d| d.session.cwd)
+                    .unwrap_or_default(),
+            };
+            self.cancelled_runs
+                .lock()
+                .await
+                .remove(&(AgentKind::Codex, session_id.to_owned()));
+
+            let _ = self.events_tx.send(SessionStreamEvent {
+                agent: AgentKind::Codex,
+                session_id: session_id.to_owned(),
+                run_id: Some(run_id.clone()),
+                event_type: "entry".into(),
+                entry: Some(user_entry(&display_prompt)),
+                delta_text: None,
+                status: Some(SessionStatus::Running),
+                error: None,
+                context_usage: None,
+                queued_prompts: None,
+            });
+
+            let child = codex::spawn_run(
+                Some(session_id),
+                &cwd,
+                &effective_prompt,
+                model.as_deref(),
+                &image_paths,
+            )?;
+            let (cancel_tx, cancel_rx) = oneshot::channel();
+            self.active_runs
+                .lock()
+                .await
+                .insert((AgentKind::Codex, session_id.to_owned()), cancel_tx);
+
+            let mgr = self.clone();
+            let sid = session_id.to_owned();
+            let rid = run_id.clone();
+            let fallback_prompt = effective_prompt;
+            tokio::spawn(async move {
+                let cancelled = codex::stream_child(
+                    child,
+                    sid.clone(),
+                    rid,
+                    mgr.events_tx.clone(),
+                    cancel_rx,
+                    Some(fallback_prompt),
+                )
+                .await
+                .unwrap_or(false);
+                mgr.active_runs
+                    .lock()
+                    .await
+                    .remove(&(AgentKind::Codex, sid.clone()));
+                if !cancelled {
+                    mgr.drain_next_after_run(AgentKind::Codex, sid).await;
+                }
+            });
+
+            let qlen = self.merged_queue(AgentKind::Codex, session_id).await.len();
+            Ok(SessionRunResult {
+                session_id: session_id.to_owned(),
+                run_id,
+                queued: false,
+                queue_id: None,
+                queue_length: qlen,
+            })
+        })
     }
 
     fn dispatch_send_now(
@@ -935,17 +1334,21 @@ impl AgentManager {
                     // up and executes the prompt immediately.
                     if codex::has_active_writer_lock(&params.session_id) {
                         eprintln!(
-                            "redlander-agent: codex thread {} is owned by active writer; delivering via 'codex queue'",
+                            "redlander-agent: codex thread {} is owned by active writer; delivering via native thread/queue/add",
                             params.session_id
                         );
-                        codex::enqueue_message(&params.session_id, &effective_prompt).await?;
+                        let _ = codex::enqueue_native(
+                            &params.session_id,
+                            &effective_prompt,
+                            &image_paths,
+                        )
+                        .await?;
                         let qlen = self
-                            .prompt_queues
-                            .lock()
+                            .merged_queue(AgentKind::Codex, &params.session_id)
                             .await
-                            .get(&(AgentKind::Codex, params.session_id.clone()))
-                            .map(|q| q.len())
-                            .unwrap_or(0);
+                            .len();
+                        self.broadcast_queue(AgentKind::Codex, &params.session_id)
+                            .await;
                         return Ok(SessionRunResult {
                             session_id: params.session_id,
                             run_id,
@@ -1009,10 +1412,9 @@ impl AgentManager {
                 }
 
                 AgentKind::Codebuddy => {
-                    let child = codebuddy::spawn_run(
+                    let spawned = codebuddy::spawn_run(
                         Some(&params.session_id),
                         &cwd,
-                        &effective_prompt,
                         params.model.as_deref(),
                         &upload_dirs,
                     )?;
@@ -1021,13 +1423,19 @@ impl AgentManager {
                         .lock()
                         .await
                         .insert((AgentKind::Codebuddy, params.session_id.clone()), cancel_tx);
+                    self.live_codebuddy_inputs
+                        .lock()
+                        .await
+                        .insert(params.session_id.clone(), spawned.live_input.clone());
 
                     let mgr = self.clone();
                     let sid = params.session_id.clone();
                     let rid = run_id.clone();
+                    let initial_prompt = effective_prompt.clone();
                     tokio::spawn(async move {
                         let cancelled = codebuddy::stream_child(
-                            child,
+                            spawned,
+                            initial_prompt,
                             sid.clone(),
                             rid,
                             mgr.events_tx.clone(),
@@ -1039,18 +1447,16 @@ impl AgentManager {
                             .lock()
                             .await
                             .remove(&(AgentKind::Codebuddy, sid.clone()));
+                        mgr.live_codebuddy_inputs.lock().await.remove(&sid);
                         if !cancelled {
                             mgr.drain_next_after_run(AgentKind::Codebuddy, sid).await;
                         }
                     });
 
                     let qlen = self
-                        .prompt_queues
-                        .lock()
+                        .merged_queue(AgentKind::Codebuddy, &params.session_id)
                         .await
-                        .get(&(AgentKind::Codebuddy, params.session_id.clone()))
-                        .map(|q| q.len())
-                        .unwrap_or(0);
+                        .len();
                     Ok(SessionRunResult {
                         session_id: params.session_id,
                         run_id,
@@ -1098,6 +1504,12 @@ impl AgentManager {
                 runs.insert((agent, new_id.to_owned()), tx);
             }
         }
+        if agent == AgentKind::Codebuddy {
+            let mut inputs = self.live_codebuddy_inputs.lock().await;
+            if let Some(handle) = inputs.remove(old_id) {
+                inputs.insert(new_id.to_owned(), handle);
+            }
+        }
         {
             let mut cancelled = self.cancelled_runs.lock().await;
             if let Some(ts) = cancelled.remove(&(agent, old_id.to_owned())) {
@@ -1121,6 +1533,9 @@ impl AgentManager {
             (agent, session_id.to_owned()),
             chrono::Utc::now().timestamp_millis(),
         );
+        if agent == AgentKind::Codebuddy {
+            self.live_codebuddy_inputs.lock().await.remove(session_id);
+        }
         if let Some(cancel_tx) = self
             .active_runs
             .lock()
@@ -1356,7 +1771,7 @@ fn display_prompt_with_attachments(raw_prompt: &str, staged: &[StagedAttachment]
     }
 }
 
-fn user_entry(prompt: &str) -> TranscriptEntry {
+pub(crate) fn user_entry(prompt: &str) -> TranscriptEntry {
     TranscriptEntry {
         id: uuid::Uuid::new_v4().to_string(),
         kind: EntryKind::User,

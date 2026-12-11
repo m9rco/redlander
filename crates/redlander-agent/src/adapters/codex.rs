@@ -4,13 +4,14 @@ use crate::config::{
     augmented_path, cached_binary_version, home_dir, resolve_binary, tokio_command,
 };
 use anyhow::{Context, Result, bail};
+use base64::{Engine, engine::general_purpose};
 use redlander_core::protocol::{
     AgentInteraction, AgentKind, AgentModelOption, AgentQuotaInfo, AgentRuntimeInfo, AgentSession,
-    ContextUsageInfo, EntryKind, InteractionOption, InteractionQuestion, SessionDetail,
-    SessionStatus, SessionStreamEvent, TranscriptEntry,
+    ContextUsageInfo, EntryKind, InteractionOption, InteractionQuestion, QueuedPrompt,
+    SessionDetail, SessionStatus, SessionStreamEvent, TranscriptEntry,
 };
 use rusqlite::{Connection, OpenFlags};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     fs::{self, File},
@@ -18,10 +19,10 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Mutex as StdMutex, OnceLock},
-    time::UNIX_EPOCH,
+    time::{Duration, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Child,
     sync::broadcast,
 };
@@ -438,8 +439,10 @@ pub fn list_sessions(limit: usize, include_archived: bool) -> Result<Vec<AgentSe
         .collect();
     let conn = open_ro(&state_db)?;
 
-    // Check which threads have an in-progress turn in thread_history_1.sqlite if present.
+    // Check which threads have an in-progress turn in thread_history_1.sqlite if present,
+    // and read native queued counts from queue_1.sqlite (<0.1ms).
     let running_threads = load_running_thread_ids(&home.join("thread_history_1.sqlite"));
+    let native_queue_counts = load_native_queue_counts(&home);
 
     let sql = if include_archived {
         "SELECT id, COALESCE(NULLIF(name,''), NULLIF(title,''), NULLIF(preview,''), first_user_message, id) AS display_title,
@@ -487,6 +490,7 @@ pub fn list_sessions(limit: usize, include_archived: bool) -> Result<Vec<AgentSe
         };
         let win_hint = model.as_deref().and_then(|m| model_windows.get(m).copied());
         let context_usage = read_rollout_context(rollout_path.as_deref(), tokens_used, win_hint);
+        let queued_count = native_queue_counts.get(&id).copied().unwrap_or(0);
 
         Ok(AgentSession {
             id,
@@ -506,7 +510,7 @@ pub fn list_sessions(limit: usize, include_archived: bool) -> Result<Vec<AgentSe
             },
             context_usage,
             source: Some("codex".into()),
-            queued_count: 0,
+            queued_count,
             archived,
         })
     })?;
@@ -627,6 +631,8 @@ pub fn change_signature(_session_id: &str) -> u64 {
         "thread_history_1.sqlite",
         "thread_history_1.sqlite-wal",
         "state_5.sqlite-wal",
+        "queue_1.sqlite",
+        "queue_1.sqlite-wal",
     ] {
         if let Ok(meta) = fs::metadata(home.join(name)) {
             let mtime = meta
@@ -639,6 +645,435 @@ pub fn change_signature(_session_id: &str) -> u64 {
         }
     }
     sig
+}
+
+#[derive(Clone, Debug)]
+pub struct NativeCodexQueuedItem {
+    pub id: String,
+    pub prompt: String,
+    pub created_at_ms: i64,
+    pub data_url_images: Vec<String>,
+}
+
+impl NativeCodexQueuedItem {
+    pub fn to_queued_prompt(&self, owned_by_external_writer: bool) -> QueuedPrompt {
+        let display = if self.data_url_images.is_empty() {
+            self.prompt.clone()
+        } else if self.prompt.trim().is_empty() {
+            format!("📎 {} image(s)", self.data_url_images.len())
+        } else {
+            format!(
+                "{}  📎 {} image(s)",
+                self.prompt,
+                self.data_url_images.len()
+            )
+        };
+        QueuedPrompt {
+            id: self.id.clone(),
+            prompt: display,
+            model: None,
+            created_at_ms: self.created_at_ms,
+            attachments: Vec::new(),
+            source: Some("codex".into()),
+            removable: true,
+            can_send_now: !owned_by_external_writer,
+        }
+    }
+}
+
+fn parse_codex_queue_payload(payload_json: &str) -> (String, Vec<String>) {
+    let Ok(v) = serde_json::from_str::<Value>(payload_json) else {
+        return (payload_json.trim().to_owned(), Vec::new());
+    };
+    let items = v
+        .get("UserInput")
+        .and_then(|u| u.get("content"))
+        .or_else(|| v.get("content"))
+        .or_else(|| v.get("input"))
+        .and_then(|x| x.as_array());
+    let mut texts = Vec::new();
+    let mut images = Vec::new();
+    if let Some(arr) = items {
+        for item in arr {
+            match item.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+                "text" => {
+                    if let Some(t) = item.get("text").and_then(|x| x.as_str()) {
+                        let trimmed = t.trim();
+                        if !trimmed.is_empty() {
+                            texts.push(trimmed.to_owned());
+                        }
+                    }
+                }
+                "image" | "localImage" | "local_image" => {
+                    if let Some(u) = item
+                        .get("image_url")
+                        .or_else(|| item.get("url"))
+                        .or_else(|| item.get("path"))
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        images.push(u.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (texts.join("\n"), images)
+}
+
+fn load_native_queue_counts(home: &Path) -> HashMap<String, usize> {
+    let mut map = HashMap::new();
+    let queue_db = home.join("queue_1.sqlite");
+    if !queue_db.is_file() {
+        return map;
+    }
+    let Ok(conn) = open_ro(&queue_db) else {
+        return map;
+    };
+    let Ok(mut stmt) =
+        conn.prepare("SELECT thread_id, COUNT(*) FROM queued_items GROUP BY thread_id")
+    else {
+        return map;
+    };
+    if let Ok(rows) = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    }) {
+        for (tid, count) in rows.flatten() {
+            if count > 0 {
+                map.insert(tid, count as usize);
+            }
+        }
+    }
+    map
+}
+
+/// Read native queued submissions for `session_id` directly from `~/.codex/queue_1.sqlite`.
+pub fn read_native_queue(session_id: &str) -> Vec<NativeCodexQueuedItem> {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() || trimmed.starts_with("pending-") {
+        return Vec::new();
+    }
+    let Ok(home) = codex_home() else {
+        return Vec::new();
+    };
+    let queue_db = home.join("queue_1.sqlite");
+    if !queue_db.is_file() {
+        return Vec::new();
+    }
+    let Ok(conn) = open_ro(&queue_db) else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT id, payload_json, created_at_ms
+         FROM queued_items
+         WHERE thread_id = ?1
+         ORDER BY queue_order ASC, created_at_ms ASC",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([trimmed], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (id, payload_json, created_at_ms) in rows.flatten() {
+        let (prompt, data_url_images) = parse_codex_queue_payload(&payload_json);
+        out.push(NativeCodexQueuedItem {
+            id,
+            prompt,
+            created_at_ms,
+            data_url_images,
+        });
+    }
+    out
+}
+
+pub fn list_native_queue_prompts(session_id: &str) -> Vec<QueuedPrompt> {
+    let external_owner = has_active_writer_lock(session_id);
+    read_native_queue(session_id)
+        .into_iter()
+        .map(|item| item.to_queued_prompt(external_owner))
+        .collect()
+}
+
+/// Decode any data-URL images stored in Codex's `queue_1.sqlite` back into temp files
+/// when Redlander drains a queued submission directly via `codex exec resume`.
+pub fn materialize_queued_images(session_id: &str, data_urls: &[String]) -> Vec<PathBuf> {
+    if data_urls.is_empty() {
+        return Vec::new();
+    }
+    let Ok(root) = crate::config::config_root() else {
+        return Vec::new();
+    };
+    let dir = root.join("uploads").join(format!("codex-q-{session_id}"));
+    let _ = fs::create_dir_all(&dir);
+    let mut paths = Vec::new();
+    for (idx, raw) in data_urls.iter().enumerate() {
+        if let Some(rest) = raw.strip_prefix("data:")
+            && let Some((meta, b64)) = rest.split_once(";base64,")
+            && let Ok(bytes) = general_purpose::STANDARD.decode(b64.trim())
+        {
+            let ext = match meta.to_ascii_lowercase().as_str() {
+                "image/jpeg" | "image/jpg" => "jpg",
+                "image/webp" => "webp",
+                "image/gif" => "gif",
+                _ => "png",
+            };
+            let dest = dir.join(format!(
+                "img-{}-{idx}.{ext}",
+                chrono::Utc::now().timestamp_millis()
+            ));
+            if fs::write(&dest, bytes).is_ok() {
+                paths.push(dest);
+            }
+        } else if Path::new(raw).is_file() {
+            paths.push(PathBuf::from(raw));
+        }
+    }
+    paths
+}
+
+/// Run one or more official `codex app-server --stdio` JSON-RPC calls (with `experimentalApi: true`).
+/// Works seamlessly even while Codex Desktop holds a thread's exclusive writer lock (~125ms).
+async fn call_app_server_batch(calls: Vec<(&str, Value)>) -> Result<Vec<Value>> {
+    let bin = resolve_binary("codex").context("codex CLI not found in PATH")?;
+    let mut cmd = tokio_command(&bin);
+    cmd.env("PATH", augmented_path());
+    crate::config::apply_proxy_env(&mut cmd);
+    cmd.args(["app-server", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .context("failed to spawn 'codex app-server --stdio'")?;
+    let mut stdin = child.stdin.take().context("missing app-server stdin")?;
+    let stdout = child.stdout.take().context("missing app-server stdout")?;
+    let stderr = child.stderr.take();
+
+    let stderr_handle = tokio::spawn(async move {
+        let mut buf = String::new();
+        if let Some(err_stream) = stderr {
+            let mut r = BufReader::new(err_stream).lines();
+            while let Ok(Some(line)) = r.next_line().await {
+                if buf.len() < 2048 {
+                    buf.push_str(&line);
+                    buf.push('\n');
+                }
+            }
+        }
+        buf
+    });
+
+    let mut lines = BufReader::new(stdout).lines();
+
+    let fut = async {
+        // 1. Handshake
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": {
+                    "name": "redlander",
+                    "version": env!("CARGO_PKG_VERSION")
+                },
+                "capabilities": {
+                    "experimentalApi": true
+                }
+            }
+        });
+        stdin
+            .write_all(format!("{init_req}\n").as_bytes())
+            .await
+            .context("failed to write app-server initialize")?;
+        stdin.flush().await?;
+
+        let mut init_ok = false;
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(v) = serde_json::from_str::<Value>(&line)
+                && v.get("id").and_then(|x| x.as_i64()) == Some(1)
+            {
+                if let Some(err) = v.get("error") {
+                    bail!("codex app-server initialize failed: {err}");
+                }
+                init_ok = true;
+                break;
+            }
+        }
+        if !init_ok {
+            bail!("codex app-server closed before initialize response");
+        }
+
+        let notif = json!({
+            "jsonrpc": "2.0",
+            "method": "initialized",
+            "params": {}
+        });
+        stdin.write_all(format!("{notif}\n").as_bytes()).await?;
+        stdin.flush().await?;
+
+        // 2. Execute requested RPC calls sequentially on the same server instance
+        let mut results = Vec::with_capacity(calls.len());
+        for (idx, (method, params)) in calls.into_iter().enumerate() {
+            let req_id = (idx as i64) + 2;
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": method,
+                "params": params
+            });
+            stdin.write_all(format!("{req}\n").as_bytes()).await?;
+            stdin.flush().await?;
+
+            let mut got = None;
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Ok(v) = serde_json::from_str::<Value>(&line)
+                    && v.get("id").and_then(|x| x.as_i64()) == Some(req_id)
+                {
+                    if let Some(err) = v.get("error") {
+                        let msg = err
+                            .get("message")
+                            .and_then(|x| x.as_str())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| err.to_string());
+                        bail!("codex {method} failed: {msg}");
+                    }
+                    got = Some(v.get("result").cloned().unwrap_or(Value::Null));
+                    break;
+                }
+            }
+            let res = got.with_context(|| format!("codex app-server closed during {method}"))?;
+            results.push(res);
+        }
+
+        drop(stdin);
+        Ok::<Vec<Value>, anyhow::Error>(results)
+    };
+
+    let outcome = tokio::time::timeout(Duration::from_secs(12), fut).await;
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    let stderr_text = stderr_handle.await.unwrap_or_default();
+
+    match outcome {
+        Ok(Ok(vals)) => Ok(vals),
+        Ok(Err(err)) => {
+            if stderr_text.trim().is_empty() {
+                Err(err)
+            } else {
+                Err(err.context(truncate_str(stderr_text.trim(), 400)))
+            }
+        }
+        Err(_) => bail!("codex app-server queue call timed out"),
+    }
+}
+
+/// Add a submission directly into Codex's native `queue_1.sqlite` via `thread/queue/add`
+/// (supporting both text and `localImage` attachments, even while Codex Desktop holds the lock).
+/// Falls back to `codex queue --thread=<id> --message=<prompt>` for text-only if needed.
+pub async fn enqueue_native(
+    session_id: &str,
+    prompt: &str,
+    image_paths: &[PathBuf],
+) -> Result<Option<String>> {
+    let mut input = Vec::new();
+    let trimmed = prompt.trim();
+    if !trimmed.is_empty() {
+        input.push(json!({
+            "type": "text",
+            "text": trimmed,
+            "text_elements": []
+        }));
+    }
+    for path in image_paths {
+        input.push(json!({
+            "type": "localImage",
+            "path": path.display().to_string()
+        }));
+    }
+    anyhow::ensure!(
+        !input.is_empty(),
+        "cannot enqueue empty message into Codex native queue"
+    );
+
+    let params = json!({
+        "threadId": session_id,
+        "clientUserMessageId": uuid::Uuid::new_v4().to_string(),
+        "input": input
+    });
+
+    match call_app_server_batch(vec![("thread/queue/add", params)]).await {
+        Ok(mut res) => {
+            let id = res.pop().and_then(|v| {
+                v.get("queuedSubmission")
+                    .and_then(|s| s.get("id"))
+                    .and_then(|x| x.as_str())
+                    .map(str::to_owned)
+            });
+            Ok(id)
+        }
+        Err(rpc_err) => {
+            if image_paths.is_empty() && !trimmed.is_empty() {
+                enqueue_message_cli(session_id, trimmed)
+                    .await
+                    .map_err(|cli_err| {
+                        anyhow::anyhow!("{rpc_err} (codex queue fallback: {cli_err})")
+                    })
+            } else {
+                Err(rpc_err)
+            }
+        }
+    }
+}
+
+/// Delete a single queued submission from Codex's native `queue_1.sqlite` via `thread/queue/delete`.
+/// Returns `true` if the row was actually deleted (atomic single-winner check).
+pub async fn delete_native_queue_item(session_id: &str, queue_id: &str) -> Result<bool> {
+    let params = json!({
+        "threadId": session_id,
+        "queuedSubmissionId": queue_id
+    });
+    let mut res = call_app_server_batch(vec![("thread/queue/delete", params)]).await?;
+    let deleted = res
+        .pop()
+        .and_then(|v| v.get("deleted").and_then(|x| x.as_bool()))
+        .unwrap_or(false);
+    Ok(deleted)
+}
+
+/// Clear all native queued submissions for `session_id` via a single `codex app-server --stdio` batch.
+pub async fn clear_native_queue(session_id: &str) -> Result<usize> {
+    let items = read_native_queue(session_id);
+    if items.is_empty() {
+        return Ok(0);
+    }
+    let calls: Vec<(&str, Value)> = items
+        .iter()
+        .map(|it| {
+            (
+                "thread/queue/delete",
+                json!({
+                    "threadId": session_id,
+                    "queuedSubmissionId": it.id
+                }),
+            )
+        })
+        .collect();
+    let results = call_app_server_batch(calls).await?;
+    let count = results
+        .iter()
+        .filter(|v| v.get("deleted").and_then(|x| x.as_bool()).unwrap_or(false))
+        .count();
+    Ok(count)
 }
 
 fn is_lock_file_held(path: &Path) -> bool {
@@ -671,10 +1106,8 @@ pub fn has_active_writer_lock(session_id: &str) -> bool {
     is_lock_file_held(&lock_path)
 }
 
-/// Deliver a message to a Codex session owned by a live writer (e.g. Codex Desktop `app-server`)
-/// via `codex queue --thread=<id> --message=<prompt>`, which writes to `queue_1.sqlite` and is
-/// automatically picked up and executed by the active Desktop session.
-pub async fn enqueue_message(session_id: &str, prompt: &str) -> Result<()> {
+/// Deliver a text-only message via `codex queue --thread=<id> --message=<prompt>` CLI fallback.
+pub async fn enqueue_message_cli(session_id: &str, prompt: &str) -> Result<Option<String>> {
     let bin = resolve_binary("codex").context("codex CLI not found in PATH")?;
     let mut cmd = tokio_command(&bin);
     cmd.env("PATH", augmented_path());
@@ -690,9 +1123,9 @@ pub async fn enqueue_message(session_id: &str, prompt: &str) -> Result<()> {
         .output()
         .await
         .context("failed to spawn 'codex queue'")?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let stdout = String::from_utf8_lossy(&out.stdout);
         let detail = if !stderr.trim().is_empty() {
             stderr.trim().to_owned()
         } else if !stdout.trim().is_empty() {
@@ -702,6 +1135,18 @@ pub async fn enqueue_message(session_id: &str, prompt: &str) -> Result<()> {
         };
         bail!("{}", truncate_str(&detail, 800));
     }
+    // Parse: "Queued message <uuid> for thread <thread_id>."
+    let parsed_id = stdout
+        .trim()
+        .strip_prefix("Queued message ")
+        .and_then(|rest| rest.split_whitespace().next())
+        .map(str::to_owned);
+    Ok(parsed_id)
+}
+
+/// Deliver a message to a Codex session owned by a live writer (e.g. Codex Desktop `app-server`).
+pub async fn enqueue_message(session_id: &str, prompt: &str) -> Result<()> {
+    let _ = enqueue_native(session_id, prompt, &[]).await?;
     Ok(())
 }
 
@@ -898,11 +1343,13 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
         session.status = SessionStatus::WaitingInput;
     }
 
+    let native_queued = list_native_queue_prompts(session_id);
+    session.queued_count = native_queued.len();
     session.message_count = entries.len();
     Ok(SessionDetail {
         session,
         entries,
-        queued_prompts: Vec::new(),
+        queued_prompts: native_queued,
         subscribed: false,
         has_more,
         pending_interaction,
@@ -1967,5 +2414,27 @@ mod tests {
         assert_eq!(inter.questions[0].options.len(), 2);
         assert!(inter.questions[0].options[0].recommended);
         assert_eq!(inter.questions[0].options[0].label, "Fast");
+    }
+
+    #[test]
+    fn parses_native_queue_payload_text_and_images() {
+        let payload = r#"{"UserInput":{"content":[{"type":"text","text":"follow up fix","text_elements":[]},{"type":"image","image_url":"data:image/png;base64,iVBORw0KGgo="}],"client_id":"abc"}}"#;
+        let (text, imgs) = parse_codex_queue_payload(payload);
+        assert_eq!(text, "follow up fix");
+        assert_eq!(imgs.len(), 1);
+        assert!(imgs[0].starts_with("data:image/png;base64,"));
+
+        let item = NativeCodexQueuedItem {
+            id: "q-1".into(),
+            prompt: text,
+            created_at_ms: 12345,
+            data_url_images: imgs,
+        };
+        let qp = item.to_queued_prompt(true);
+        assert_eq!(qp.source.as_deref(), Some("codex"));
+        assert!(qp.removable);
+        assert!(!qp.can_send_now);
+        assert!(qp.prompt.contains("follow up fix"));
+        assert!(qp.prompt.contains("1 image(s)"));
     }
 }
