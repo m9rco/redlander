@@ -5,6 +5,7 @@ import SafariServices
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+import WebKit
 
 /// In-memory + temp-disk cache for fetched remote host images and streamed videos so
 /// scrolling or reopening screenshots/recordings is instantaneous.
@@ -442,6 +443,7 @@ struct RemoteFileViewerSheet: View {
     @State private var errorMessage: String?
     @State private var wrapLines = true
     @State private var renderMarkdown = true
+    @State private var renderHTML = true
     @State private var copiedPath = false
     @State private var savedPhoto = false
 
@@ -452,6 +454,18 @@ struct RemoteFileViewerSheet: View {
     private var isMarkdownFile: Bool {
         let lower = (result?.filename ?? currentTarget.displayName).lowercased()
         return lower.hasSuffix(".md") || lower.hasSuffix(".markdown")
+    }
+
+    private var isHTMLFile: Bool {
+        let lower = (result?.filename ?? currentTarget.displayName).lowercased()
+        return lower.hasSuffix(".html") || lower.hasSuffix(".htm")
+    }
+
+    private var parentDirectoryPath: String? {
+        let path = result?.path ?? currentTarget.path
+        let norm = path.replacingOccurrences(of: "\\", with: "/")
+        guard let slash = norm.lastIndex(of: "/"), slash != norm.startIndex else { return nil }
+        return String(norm[..<slash])
     }
 
     private var isVideoMime: Bool {
@@ -548,18 +562,60 @@ struct RemoteFileViewerSheet: View {
                             }
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else if res.isBinary {
-                            ContentUnavailableView(
-                                "Binary File",
-                                systemImage: "doc.zipper",
-                                description: Text("\(res.mimeType) · \(ByteCountFormatter.string(fromByteCount: Int64(res.sizeBytes), countStyle: .file))")
-                            )
+                            VStack(spacing: 16) {
+                                Image(systemName: "doc.zipper")
+                                    .font(.system(size: 46))
+                                    .foregroundStyle(.secondary)
+                                Text(res.filename)
+                                    .font(.headline)
+                                Text("\(res.mimeType) · \(ByteCountFormatter.string(fromByteCount: Int64(res.sizeBytes), countStyle: .file))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Button {
+                                    Haptics.impact(.medium)
+                                    Task { await downloadStreamingMediaForShare(res) }
+                                } label: {
+                                    Label("Download & Share", systemImage: "square.and.arrow.down")
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else if let text = res.content {
-                            if isMarkdownFile && renderMarkdown {
+                            if isHTMLFile && renderHTML {
+                                RemoteHTMLPreviewView(
+                                    hostFilePath: res.path,
+                                    htmlContent: text,
+                                    store: store,
+                                    onOpenHostFile: { nextPath in
+                                        stopPlayback()
+                                        targetStack.append(RemoteFileTarget(path: nextPath, startLine: nil, endLine: nil))
+                                        Task { await loadCurrent() }
+                                    }
+                                )
+                                .id(res.path)
+                                .ignoresSafeArea(edges: .bottom)
+                            } else if isMarkdownFile && renderMarkdown {
                                 ScrollView {
                                     RichMessageView(text: text)
                                         .padding(14)
                                 }
                                 .background(Color(.systemBackground))
+                                .environment(\.openURL, OpenURLAction { url in
+                                    if url.scheme?.lowercased() == "file" {
+                                        let next = RemoteFileTarget.parse(fileURL: url)
+                                        stopPlayback()
+                                        targetStack.append(next)
+                                        Task { await loadCurrent() }
+                                        return .handled
+                                    }
+                                    if (url.scheme ?? "").isEmpty && url.path.hasPrefix("/") {
+                                        stopPlayback()
+                                        targetStack.append(RemoteFileTarget(path: url.path, startLine: nil, endLine: nil))
+                                        Task { await loadCurrent() }
+                                        return .handled
+                                    }
+                                    return .systemAction
+                                })
                             } else {
                                 codeViewer(text: text, res: res)
                             }
@@ -621,6 +677,14 @@ struct RemoteFileViewerSheet: View {
                         }
                         .disabled(isDownloadingMedia)
                         .accessibilityLabel("Download Video for Sharing")
+                    } else if isHTMLFile && result?.content != nil {
+                        Button {
+                            Haptics.selection()
+                            renderHTML.toggle()
+                        } label: {
+                            Image(systemName: renderHTML ? "chevron.left.forwardslash.chevron.right" : "globe")
+                        }
+                        .accessibilityLabel(renderHTML ? "Show HTML Source" : "Render HTML Preview")
                     } else if isMarkdownFile && result?.content != nil {
                         Button {
                             Haptics.selection()
@@ -635,6 +699,18 @@ struct RemoteFileViewerSheet: View {
                         } label: {
                             Image(systemName: wrapLines ? "arrow.right.to.line" : "text.alignleft")
                         }
+                    }
+
+                    if result?.isDirectory == false, let dirPath = parentDirectoryPath {
+                        Button {
+                            Haptics.selection()
+                            stopPlayback()
+                            targetStack.append(RemoteFileTarget(path: dirPath, startLine: nil, endLine: nil))
+                            Task { await loadCurrent() }
+                        } label: {
+                            Image(systemName: "folder")
+                        }
+                        .accessibilityLabel("Browse Containing Folder")
                     }
 
                     if let content = result?.content {
@@ -1016,6 +1092,237 @@ struct RemoteFileViewerSheet: View {
             isDownloadingMedia = false
             isLoading = false
             errorMessage = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - Interactive Local HTML Gallery Viewer (streams relative host assets over E2E)
+
+private final class RedlanderHostSchemeHandler: NSObject, WKURLSchemeHandler {
+    static let scheme = "redlander-host"
+
+    private let store: AppStore
+    private let initialPath: String
+    private let initialHTMLData: Data
+    private let lock = NSLock()
+    private var activeTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private let assetCache = NSCache<NSString, CachedAsset>()
+
+    private final class CachedAsset {
+        let data: Data
+        let mime: String
+        init(data: Data, mime: String) {
+            self.data = data
+            self.mime = mime
+        }
+    }
+
+    init(store: AppStore, initialPath: String, htmlContent: String) {
+        self.store = store
+        self.initialPath = Self.normalizePath(initialPath)
+        self.initialHTMLData = Data(htmlContent.utf8)
+        self.assetCache.totalCostLimit = 48 * 1024 * 1024
+        super.init()
+    }
+
+    static func makeURL(for hostPath: String) -> URL {
+        let norm = normalizePath(hostPath)
+        let posix = norm.hasPrefix("/") ? norm : "/\(norm)"
+        var comps = URLComponents()
+        comps.scheme = scheme
+        comps.host = "host"
+        comps.path = posix
+        return comps.url ?? URL(string: "\(scheme)://host/")!
+    }
+
+    static func hostPath(from url: URL) -> String {
+        var path = url.path
+        let chars = Array(path)
+        if chars.count >= 3, chars[0] == "/", chars[1].isLetter, chars[2] == ":" {
+            path = String(path.dropFirst())
+        }
+        return path
+    }
+
+    private static func normalizePath(_ p: String) -> String {
+        p.replacingOccurrences(of: "\\", with: "/")
+    }
+
+    func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        guard let url = urlSchemeTask.request.url else {
+            urlSchemeTask.didFailWithError(URLError(.badURL))
+            return
+        }
+        let hostPath = Self.hostPath(from: url)
+        let key = ObjectIdentifier(urlSchemeTask)
+
+        // Serve initial HTML immediately at 0ms without an extra round-trip.
+        if Self.normalizePath(hostPath) == initialPath {
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: [
+                    "Content-Type": "text/html; charset=utf-8",
+                    "Content-Length": "\(initialHTMLData.count)",
+                ]
+            )!
+            urlSchemeTask.didReceive(response)
+            urlSchemeTask.didReceive(initialHTMLData)
+            urlSchemeTask.didFinish()
+            return
+        }
+
+        if let cached = assetCache.object(forKey: hostPath as NSString) {
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: [
+                    "Content-Type": cached.mime,
+                    "Content-Length": "\(cached.data.count)",
+                ]
+            )!
+            urlSchemeTask.didReceive(response)
+            urlSchemeTask.didReceive(cached.data)
+            urlSchemeTask.didFinish()
+            return
+        }
+
+        let capturedStore = store
+        let task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let res = try await capturedStore.readRemoteFile(path: hostPath, maxBytes: 8 * 1024 * 1024)
+                let data: Data
+                if let b64 = res.dataBase64, let decoded = Data(base64Encoded: b64) {
+                    data = decoded
+                } else if let text = res.content {
+                    data = Data(text.utf8)
+                } else if res.isBinary && res.sizeBytes > 0 {
+                    let localURL = try await capturedStore.downloadRemoteBinaryFile(
+                        path: hostPath,
+                        preferredFilename: res.filename,
+                        onProgress: { _, _ in }
+                    )
+                    data = try Data(contentsOf: localURL)
+                } else {
+                    data = Data()
+                }
+                let mime = res.mimeType.isEmpty ? "application/octet-stream" : res.mimeType
+                self.assetCache.setObject(CachedAsset(data: data, mime: mime), forKey: hostPath as NSString, cost: max(1, data.count))
+
+                await MainActor.run {
+                    guard self.takeTaskIfActive(key) else { return }
+                    let response = HTTPURLResponse(
+                        url: url,
+                        statusCode: 200,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: [
+                            "Content-Type": mime,
+                            "Content-Length": "\(data.count)",
+                        ]
+                    )!
+                    urlSchemeTask.didReceive(response)
+                    urlSchemeTask.didReceive(data)
+                    urlSchemeTask.didFinish()
+                }
+            } catch {
+                await MainActor.run {
+                    guard self.takeTaskIfActive(key) else { return }
+                    urlSchemeTask.didFailWithError(error)
+                }
+            }
+        }
+        lock.lock()
+        activeTasks[key] = task
+        lock.unlock()
+    }
+
+    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
+        let key = ObjectIdentifier(urlSchemeTask)
+        lock.lock()
+        let task = activeTasks.removeValue(forKey: key)
+        lock.unlock()
+        task?.cancel()
+    }
+
+    private func takeTaskIfActive(_ key: ObjectIdentifier) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeTasks.removeValue(forKey: key) != nil
+    }
+}
+
+private struct RemoteHTMLPreviewView: UIViewRepresentable {
+    let hostFilePath: String
+    let htmlContent: String
+    let store: AppStore
+    let onOpenHostFile: (String) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            hostFilePath: hostFilePath,
+            schemeHandler: RedlanderHostSchemeHandler(
+                store: store,
+                initialPath: hostFilePath,
+                htmlContent: htmlContent
+            ),
+            onOpenHostFile: onOpenHostFile
+        )
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.setURLSchemeHandler(context.coordinator.schemeHandler, forURLScheme: RedlanderHostSchemeHandler.scheme)
+        config.allowsInlineMediaPlayback = true
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
+        webView.backgroundColor = .systemBackground
+        webView.scrollView.contentInsetAdjustmentBehavior = .automatic
+        let url = RedlanderHostSchemeHandler.makeURL(for: hostFilePath)
+        webView.load(URLRequest(url: url))
+        return webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        let hostFilePath: String
+        let schemeHandler: RedlanderHostSchemeHandler
+        let onOpenHostFile: (String) -> Void
+
+        init(
+            hostFilePath: String,
+            schemeHandler: RedlanderHostSchemeHandler,
+            onOpenHostFile: @escaping (String) -> Void
+        ) {
+            self.hostFilePath = hostFilePath.replacingOccurrences(of: "\\", with: "/")
+            self.schemeHandler = schemeHandler
+            self.onOpenHostFile = onOpenHostFile
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            guard navigationAction.navigationType == .linkActivated,
+                  let url = navigationAction.request.url
+            else {
+                decisionHandler(.allow)
+                return
+            }
+            if url.scheme == RedlanderHostSchemeHandler.scheme {
+                let targetPath = RedlanderHostSchemeHandler.hostPath(from: url)
+                // Let same-file #hash anchors stay inside the WebView; open other files natively!
+                if targetPath.replacingOccurrences(of: "\\", with: "/") != hostFilePath {
+                    decisionHandler(.cancel)
+                    onOpenHostFile(targetPath)
+                    return
+                }
+            }
+            decisionHandler(.allow)
         }
     }
 }

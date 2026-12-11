@@ -983,7 +983,8 @@ pub fn get_session(
         }
     }
 
-    if entries.len() > limit {
+    let has_more = entries.len() > limit;
+    if has_more {
         let start = entries.len() - limit;
         entries = entries.split_off(start);
     }
@@ -993,6 +994,7 @@ pub fn get_session(
         entries,
         queued_prompts: Vec::new(),
         subscribed: false,
+        has_more,
     })
 }
 

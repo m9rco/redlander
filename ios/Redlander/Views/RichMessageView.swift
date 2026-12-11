@@ -285,8 +285,9 @@ struct RichMessageView: View {
         options: []
     )
 
-    /// Ensures unencoded spaces, Windows backslashes, or non-ASCII paths inside `[label](url)`
-    /// are percent-encoded before `AttributedString(markdown:)` parses them.
+    /// Ensures unencoded spaces, Windows backslashes, bare host paths (`/Users/...`, `C:/...`),
+    /// or non-ASCII paths inside `[label](url)` become valid `file://` / `http(s)://` URLs
+    /// before `AttributedString(markdown:)` parses them.
     private static func sanitizeMarkdownLinks(_ raw: String) -> String {
         guard let regex = markdownLinkRegex else { return raw }
         let ns = raw as NSString
@@ -299,20 +300,38 @@ struct RichMessageView: View {
             let targetRange = match.range(at: 2)
             guard let swiftRange = Range(targetRange, in: result) else { continue }
             let rawTarget = String(result[swiftRange])
-            if rawTarget.hasPrefix("file://") || rawTarget.hasPrefix("http://") || rawTarget.hasPrefix("https://") || rawTarget.hasPrefix("conversation://") {
-                var normalized = rawTarget
-                if normalized.hasPrefix("file://") {
-                    normalized = normalized.replacingOccurrences(of: "\\", with: "/")
+            var normalized = rawTarget
+
+            let lower = rawTarget.lowercased()
+            let chars = Array(rawTarget)
+            let isBareWindowsPath = chars.count >= 3
+                && chars[0].isLetter
+                && chars[1] == ":"
+                && (chars[2] == "/" || chars[2] == "\\")
+            let isBareUnixPath = rawTarget.hasPrefix("/")
+                && !rawTarget.hasPrefix("//")
+                && rawTarget.count > 1
+
+            if lower.hasPrefix("file://") {
+                normalized = normalized.replacingOccurrences(of: "\\", with: "/")
+            } else if isBareUnixPath {
+                normalized = "file://\(rawTarget)"
+            } else if isBareWindowsPath {
+                normalized = "file:///\(rawTarget.replacingOccurrences(of: "\\", with: "/"))"
+            } else if rawTarget.hasPrefix("~/") {
+                normalized = "file://\(rawTarget)"
+            } else if !(lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("conversation://")) {
+                continue
+            }
+
+            if URL(string: normalized) == nil {
+                var allowed = CharacterSet.urlQueryAllowed
+                allowed.insert(charactersIn: ":/#?&=%@+.-_~")
+                if let encoded = normalized.addingPercentEncoding(withAllowedCharacters: allowed) {
+                    result.replaceSubrange(swiftRange, with: encoded)
                 }
-                if URL(string: normalized) == nil {
-                    var allowed = CharacterSet.urlQueryAllowed
-                    allowed.insert(charactersIn: ":/#?&=%@+.-_~")
-                    if let encoded = normalized.addingPercentEncoding(withAllowedCharacters: allowed) {
-                        result.replaceSubrange(swiftRange, with: encoded)
-                    }
-                } else if normalized != rawTarget {
-                    result.replaceSubrange(swiftRange, with: normalized)
-                }
+            } else if normalized != rawTarget {
+                result.replaceSubrange(swiftRange, with: normalized)
             }
         }
         return result
@@ -574,7 +593,7 @@ struct RichMessageView: View {
     )
 
     private static let bareMediaPathRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"(?:file://[^\s"'`<>()\[\]]+|(?:[A-Za-z]:[/\\]|/(?:Users|tmp|var|home|opt|mnt)/)[^\s"'`<>()\[\]]+?)\.(?:png|jpe?g|gif|webp|heic|mp4|mov|m4v|webm)(?=#|\?|\s|$|[)\].,;，。])"#,
+        pattern: #"(?:file://[^\s"'`<>()\[\]]+|(?:[A-Za-z]:[/\\]|~/|/(?:Users|tmp|var|home|opt|mnt|Volumes)/)[^\s"'`<>()\[\]]+?)\.(?:png|jpe?g|gif|webp|heic|mp4|mov|m4v|webm)(?=#|\?|\s|$|[)\].,;，。])"#,
         options: [.caseInsensitive]
     )
 
@@ -591,9 +610,18 @@ struct RichMessageView: View {
         return InlineMediaRef.from(rawTarget: target, caption: alt, forceImage: true)
     }
 
+    /// Public helper used by tool step groups to surface viewed/generated images inline.
+    static func extractAllMediaRefs(from text: String, maxCount: Int = 24) -> [InlineMediaRef] {
+        extractMediaRefs(from: text, excluding: [], maxCount: maxCount)
+    }
+
     /// Extracts deduplicated image & video references (from Markdown links, inline images, and host paths)
     /// so every screenshot or recording referenced in a message renders as a tappable inline preview card.
-    private static func extractMediaRefs(from text: String, excluding: Set<String>) -> [InlineMediaRef] {
+    private static func extractMediaRefs(
+        from text: String,
+        excluding: Set<String>,
+        maxCount: Int = 24
+    ) -> [InlineMediaRef] {
         var out: [InlineMediaRef] = []
         var seenKeys = Set<String>()
 
@@ -605,7 +633,7 @@ struct RichMessageView: View {
         }
 
         func appendIfNew(_ item: InlineMediaRef) {
-            guard out.count < 12 else { return }
+            guard out.count < maxCount else { return }
             guard !excluding.contains(item.rawTarget) else { return }
             let key = normalizeKey(item)
             if seenKeys.insert(key).inserted {
@@ -1246,7 +1274,7 @@ struct TypingIndicatorView: View {
 
 // MARK: - Inline Media Gallery & Image/Video Cards
 
-private struct InlineMediaGalleryStrip: View {
+struct InlineMediaGalleryStrip: View {
     let items: [InlineMediaRef]
     let isUserBubble: Bool
 
@@ -1289,7 +1317,7 @@ private struct InlineMediaGalleryStrip: View {
     }
 }
 
-private struct InlineMediaCardView: View {
+struct InlineMediaCardView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.openURL) private var openURL
 
@@ -1301,8 +1329,8 @@ private struct InlineMediaCardView: View {
     @State private var isLoading = false
     @State private var loadFailed = false
 
-    private var cardWidth: CGFloat? { isHero ? nil : 196 }
-    private var cardHeight: CGFloat { isHero ? 200 : 132 }
+    private var cardWidth: CGFloat? { isHero ? nil : 210 }
+    private var cardHeight: CGFloat { isHero ? 220 : 126 }
 
     private var openableURL: URL? {
         switch item.source {
@@ -1361,7 +1389,8 @@ private struct InlineMediaCardView: View {
             )
         }
         .buttonStyle(.plain)
-        .task(id: item.rawTarget) {
+        // Re-run whenever connection transitions to `.connected` so cached messages load immediately.
+        .task(id: "\(item.rawTarget)|\(store.connectionState.isConnected)") {
             await loadThumbnailIfNeeded()
         }
     }
@@ -1371,11 +1400,19 @@ private struct InlineMediaCardView: View {
         switch item.source {
         case .hostPath:
             if let img = hostImage {
-                Image(uiImage: img)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color.black.opacity(0.06))
+                if isHero {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color.black.opacity(0.05))
+                } else {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color.black.opacity(0.06))
+                }
             } else if isLoading {
                 ZStack {
                     Color(.secondarySystemBackground)

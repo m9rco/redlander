@@ -804,21 +804,40 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
 
     let history_db = home.join("thread_history_1.sqlite");
     let mut entries = Vec::new();
+    let mut has_more = false;
     if history_db.exists()
         && let Ok(conn) = open_ro(&history_db)
     {
+        // Over-fetch displayable item types so empty reasoning items never shrink the page
+        // below `limit` and falsely hide the "Load Earlier Messages" control.
+        let raw_cap = limit.saturating_mul(2).saturating_add(50);
         let mut stmt = conn.prepare(
             "SELECT item_id, item_type, item_json, created_at_ms
              FROM (
                  SELECT item_id, item_type, item_json, created_at_ms, rollout_ordinal
                  FROM thread_items
                  WHERE thread_id = ?1
+                   AND (
+                       item_type = ''
+                       OR item_type IN (
+                           'userMessage', 'user_message',
+                           'agentMessage', 'agent_message',
+                           'reasoning',
+                           'commandExecution', 'command_execution',
+                           'fileChange', 'file_change',
+                           'mcpToolCall', 'mcp_tool_call',
+                           'webSearch', 'web_search',
+                           'collabAgentToolCall',
+                           'imageGeneration', 'image_generation',
+                           'imageView', 'image_view'
+                       )
+                   )
                  ORDER BY rollout_ordinal DESC
                  LIMIT ?2
              )
              ORDER BY rollout_ordinal ASC",
         )?;
-        let rows = stmt.query_map(rusqlite::params![session_id, limit as i64], |row| {
+        let rows = stmt.query_map(rusqlite::params![session_id, raw_cap as i64], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -827,11 +846,22 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
             ))
         })?;
 
+        let mut raw_count = 0usize;
         for row in rows {
+            raw_count += 1;
             let (item_id, item_type, item_json, created_at_ms) = row?;
-            if let Some(entry) = parse_codex_item(&item_id, &item_type, &item_json, created_at_ms) {
+            if let Some(entry) =
+                parse_codex_item(session_id, &item_id, &item_type, &item_json, created_at_ms)
+            {
                 entries.push(entry);
             }
+        }
+        if entries.len() > limit {
+            has_more = true;
+            let start = entries.len() - limit;
+            entries = entries.split_off(start);
+        } else if raw_count >= raw_cap {
+            has_more = true;
         }
     }
 
@@ -841,10 +871,28 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
         entries,
         queued_prompts: Vec::new(),
         subscribed: false,
+        has_more,
     })
 }
 
+fn host_path_to_file_uri(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.starts_with("file://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+    {
+        return trimmed.to_owned();
+    }
+    let norm = trimmed.replace('\\', "/");
+    if norm.starts_with('/') {
+        format!("file://{norm}")
+    } else {
+        format!("file:///{norm}")
+    }
+}
+
 fn parse_codex_item(
+    session_id: &str,
     item_id: &str,
     item_type: &str,
     item_json: &str,
@@ -1046,6 +1094,80 @@ fn parse_codex_item(
                 model: None,
             })
         }
+        "imageGeneration" | "image_generation" => {
+            let saved_path = v
+                .get("savedPath")
+                .or_else(|| v.get("saved_path"))
+                .or_else(|| v.get("path"))
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    let home = codex_home().ok()?;
+                    let candidate = home
+                        .join("generated_images")
+                        .join(session_id)
+                        .join(format!("{item_id}.png"));
+                    candidate.is_file().then(|| candidate.display().to_string())
+                })?;
+            let uri = host_path_to_file_uri(&saved_path);
+            let name = saved_path
+                .replace('\\', "/")
+                .rsplit('/')
+                .next()
+                .unwrap_or("generated.png")
+                .to_owned();
+            let prompt_note = v
+                .get("revisedPrompt")
+                .or_else(|| v.get("revised_prompt"))
+                .or_else(|| v.get("prompt"))
+                .and_then(|x| x.as_str())
+                .map(|s| compact_title(s, 140))
+                .filter(|s| !s.is_empty());
+            let text = match prompt_note {
+                Some(note) => format!("![{name}]({uri})\n\n> {note}"),
+                None => format!("![{name}]({uri})"),
+            };
+            Some(TranscriptEntry {
+                id: item_id.to_owned(),
+                kind: EntryKind::Assistant,
+                text,
+                tool_name: Some("ImageGen".into()),
+                tool_args: None,
+                tool_output: None,
+                status: v.get("status").and_then(|x| x.as_str()).map(str::to_owned),
+                timestamp_ms: Some(created_at_ms),
+                model: Some("imagegen".into()),
+            })
+        }
+        "imageView" | "image_view" => {
+            let path = v
+                .get("path")
+                .or_else(|| v.get("image_path"))
+                .or_else(|| v.get("file_path"))
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let uri = host_path_to_file_uri(path);
+            let name = path
+                .replace('\\', "/")
+                .rsplit('/')
+                .next()
+                .unwrap_or("image")
+                .to_owned();
+            Some(TranscriptEntry {
+                id: item_id.to_owned(),
+                kind: EntryKind::ToolCall,
+                text: format!("![{name}]({uri})"),
+                tool_name: Some("ImageView".into()),
+                tool_args: Some(path.to_owned()),
+                tool_output: None,
+                status: Some("viewed".into()),
+                timestamp_ms: Some(created_at_ms),
+                model: None,
+            })
+        }
         _ => None,
     }
 }
@@ -1232,7 +1354,13 @@ pub async fn stream_child(
                                     .and_then(|x| x.as_str())
                                     .unwrap_or("");
                                 let now_ms = chrono::Utc::now().timestamp_millis();
-                                if let Some(entry) = parse_codex_item(&item_id, item_ty, &item.to_string(), now_ms) {
+                                if let Some(entry) = parse_codex_item(
+                                    &current_session_id,
+                                    &item_id,
+                                    item_ty,
+                                    &item.to_string(),
+                                    now_ms,
+                                ) {
                                     let _ = tx.send(SessionStreamEvent {
                                         agent: AgentKind::Codex,
                                         session_id: current_session_id.clone(),
@@ -1441,5 +1569,26 @@ mod tests {
         assert!(!is_lock_file_held(&lock_path));
         drop(holder);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_image_generation_and_image_view_items() {
+        let gen_json = r#"{"type":"imageGeneration","id":"exec-1","status":"completed","savedPath":"/tmp/gen-1.png","revisedPrompt":"Eggy Party honeycomb panel"}"#;
+        let gen_entry = parse_codex_item("thread-1", "exec-1", "imageGeneration", gen_json, 1234)
+            .expect("imageGeneration should parse");
+        assert_eq!(gen_entry.kind, EntryKind::Assistant);
+        assert!(
+            gen_entry
+                .text
+                .contains("![gen-1.png](file:///tmp/gen-1.png)")
+        );
+        assert!(gen_entry.text.contains("Eggy Party honeycomb panel"));
+
+        let view_json = r#"{"type":"imageView","id":"exec-2","path":"/tmp/aov/check.jpg"}"#;
+        let view_entry = parse_codex_item("thread-1", "exec-2", "imageView", view_json, 1235)
+            .expect("imageView should parse");
+        assert_eq!(view_entry.kind, EntryKind::ToolCall);
+        assert_eq!(view_entry.tool_name.as_deref(), Some("ImageView"));
+        assert_eq!(view_entry.text, "![check.jpg](file:///tmp/aov/check.jpg)");
     }
 }

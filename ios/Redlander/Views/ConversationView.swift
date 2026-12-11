@@ -410,6 +410,15 @@ struct ConversationView: View {
         case "file":
             openedFileLink = RemoteFileTarget.parse(fileURL: url)
             return .handled
+        case "":
+            let rawPath = url.path
+            let chars = Array(rawPath)
+            let isWin = chars.count >= 3 && chars[0].isLetter && chars[1] == ":" && (chars[2] == "/" || chars[2] == "\\")
+            if rawPath.hasPrefix("/") || isWin {
+                openedFileLink = RemoteFileTarget(path: rawPath, startLine: nil, endLine: nil)
+                return .handled
+            }
+            return .discarded
         case "conversation":
             let rawId = (url.host ?? "").isEmpty
                 ? url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -1076,6 +1085,21 @@ private struct ToolStepGroupView: View {
         return preview.isEmpty ? "\(entries.count) steps" : "\(entries.count) steps · \(preview)\(suffix)"
     }
 
+    private var groupImages: [InlineMediaRef] {
+        var out: [InlineMediaRef] = []
+        var seen = Set<String>()
+        for entry in entries {
+            guard entry.toolName == "ImageView" || entry.text.contains("![") else { continue }
+            for ref in RichMessageView.extractAllMediaRefs(from: entry.text, maxCount: 16) {
+                guard out.count < 16 else { break }
+                if seen.insert(ref.rawTarget).inserted {
+                    out.append(ref)
+                }
+            }
+        }
+        return out
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Button {
@@ -1102,6 +1126,11 @@ private struct ToolStepGroupView: View {
                 .background(Color(.tertiarySystemFill).opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
             }
             .buttonStyle(.plain)
+
+            if !expanded && !groupImages.isEmpty {
+                InlineMediaGalleryStrip(items: groupImages, isUserBubble: false)
+                    .padding(.horizontal, 2)
+            }
 
             if expanded {
                 VStack(alignment: .leading, spacing: 8) {
@@ -1258,8 +1287,14 @@ private struct EntryBubbleView: View {
             )
 
         case .toolCall, .toolResult, .fileChange:
+            let toolMedia = (entry.toolName == "ImageView" || entry.text.contains("!["))
+                ? RichMessageView.extractAllMediaRefs(from: entry.text, maxCount: 4)
+                : []
             DisclosureGroup(isExpanded: $expanded) {
                 VStack(alignment: .leading, spacing: 8) {
+                    if !toolMedia.isEmpty {
+                        InlineMediaGalleryStrip(items: toolMedia, isUserBubble: false)
+                    }
                     if let args = entry.toolArgs, !args.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("INPUT")
@@ -1304,7 +1339,7 @@ private struct EntryBubbleView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(entry.toolName ?? "Tool")
                             .font(.caption.weight(.semibold))
-                        Text(entry.text)
+                        Text(toolMedia.first?.filename ?? entry.text)
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
@@ -1351,6 +1386,9 @@ private struct EntryBubbleView: View {
         if name.contains("shell") || name.contains("command") || name.contains("bash") {
             return "terminal.fill"
         }
+        if name.contains("image") || name.contains("photo") {
+            return "photo.fill"
+        }
         if name.contains("read") || name.contains("view") || name.contains("grep") || name.contains("find") {
             return "doc.text.magnifyingglass"
         }
@@ -1367,6 +1405,9 @@ private struct EntryBubbleView: View {
     }
 
     private var toolColor: Color {
+        if (entry.toolName ?? "").lowercased().contains("image") {
+            return .green
+        }
         switch entry.kind {
         case .fileChange: return .purple
         case .toolResult: return .teal

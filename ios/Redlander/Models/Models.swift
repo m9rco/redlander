@@ -658,11 +658,13 @@ struct SessionDetail: Codable, Hashable {
     var entries: [TranscriptEntry]
     var queuedPrompts: [QueuedPrompt]
     var subscribed: Bool
+    var hasMore: Bool?
 
     enum CodingKeys: String, CodingKey {
         case session, entries
         case queuedPrompts = "queued_prompts"
         case subscribed
+        case hasMore = "has_more"
     }
 
     init(from decoder: Decoder) throws {
@@ -671,6 +673,7 @@ struct SessionDetail: Codable, Hashable {
         entries = try c.decode([TranscriptEntry].self, forKey: .entries)
         queuedPrompts = try c.decodeIfPresent([QueuedPrompt].self, forKey: .queuedPrompts) ?? []
         subscribed = try c.decodeIfPresent(Bool.self, forKey: .subscribed) ?? false
+        hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore)
     }
 }
 

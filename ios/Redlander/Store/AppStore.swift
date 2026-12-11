@@ -387,7 +387,8 @@ final class AppStore: ObservableObject {
                         ) {
                             self.activeSession = detail.session
                             self.entries = detail.entries
-                            self.hasReachedHistoryStart = detail.entries.count < self.loadedEntryLimit || self.loadedEntryLimit >= 2000
+                            let more = detail.hasMore ?? (detail.entries.count >= self.loadedEntryLimit)
+                            self.hasReachedHistoryStart = !more || self.loadedEntryLimit >= 2000
                             self.cachedEntriesBySession[self.modelKey(for: current)] = detail.entries
                             self.queuedPrompts = detail.queuedPrompts
                             self.conversationError = nil
@@ -625,12 +626,14 @@ final class AppStore: ObservableObject {
         path: String,
         startLine: Int? = nil,
         endLine: Int? = nil,
+        maxBytes: Int = 512 * 1024,
         thumbnailMaxPx: Int? = nil
     ) async throws -> FileReadResult {
         try await client.readFile(
             path: path,
             startLine: startLine,
             endLine: endLine,
+            maxBytes: maxBytes,
             thumbnailMaxPx: thumbnailMaxPx
         )
     }
@@ -873,7 +876,8 @@ final class AppStore: ObservableObject {
             )
             activeSession = detail.session
             entries = detail.entries
-            hasReachedHistoryStart = detail.entries.count < loadedEntryLimit
+            let more = detail.hasMore ?? (detail.entries.count >= loadedEntryLimit)
+            hasReachedHistoryStart = !more
             cachedEntriesBySession[cacheKey] = detail.entries
             queuedPrompts = detail.queuedPrompts
             if !detail.subscribed {
@@ -912,7 +916,8 @@ final class AppStore: ObservableObject {
             entries = detail.entries
             cachedEntriesBySession[modelKey(for: session)] = detail.entries
             queuedPrompts = detail.queuedPrompts
-            if detail.entries.count <= oldCount || detail.entries.count < nextLimit || nextLimit >= 2000 {
+            let more = detail.hasMore ?? (detail.entries.count >= nextLimit)
+            if !more || detail.entries.count <= oldCount || nextLimit >= 2000 {
                 hasReachedHistoryStart = true
             }
             Haptics.selection()

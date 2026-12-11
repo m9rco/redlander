@@ -17,8 +17,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: dev.redlander.mobile
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_IDENTITY: Apple Development
-        MARKETING_VERSION: "0.3.8"
-        CURRENT_PROJECT_VERSION: 18
+        MARKETING_VERSION: "0.3.9"
+        CURRENT_PROJECT_VERSION: 19
         INFOPLIST_FILE: Info.plist
         GENERATE_INFOPLIST_FILE: NO
         SWIFT_VERSION: "5.0"

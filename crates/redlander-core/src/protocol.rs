@@ -210,6 +210,8 @@ pub struct SessionDetail {
     pub queued_prompts: Vec<QueuedPrompt>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub subscribed: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_more: bool,
 }
 
 /// Top-level message transmitted inside an E2E encrypted frame.

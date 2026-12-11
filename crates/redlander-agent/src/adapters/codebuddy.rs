@@ -1053,6 +1053,7 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
                 entries: Vec::new(),
                 queued_prompts: Vec::new(),
                 subscribed: false,
+                has_more: false,
             });
         }
         bail!("CodeBuddy session '{session_id}' not found");
@@ -1070,7 +1071,8 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
         }
     }
 
-    if all_entries.len() > limit {
+    let has_more = all_entries.len() > limit;
+    if has_more {
         let start = all_entries.len() - limit;
         all_entries = all_entries.split_off(start);
     }
@@ -1080,6 +1082,7 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
         entries: all_entries,
         queued_prompts: Vec::new(),
         subscribed: false,
+        has_more,
     })
 }
 
