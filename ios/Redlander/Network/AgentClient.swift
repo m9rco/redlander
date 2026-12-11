@@ -110,9 +110,10 @@ actor AgentClient {
     }
 
     /// Connects using Happy Eyeballs (RFC 8305):
-    /// 1. Starts direct LAN E2E immediately (wins in ~3-15ms on same Wi-Fi with zero relay traffic).
-    /// 2. If LAN hasn't won within 180ms (e.g., on 5G/outside), starts the public center WSS handshake
-    ///    in parallel and uses whichever completes first, cutting off-LAN reconnect wait by ~600ms!
+    /// 1. On Wi-Fi with cached LAN endpoints, probes direct LAN E2E first (0ms delay, 0.9s timeout).
+    /// 2. Races public Center WSS (180ms stagger on Wi-Fi, 0ms off Wi-Fi, 7s timeout).
+    /// 3. For HTTPS Center on port 443, automatically staggers an alternate port 8443 fallback (+1.2s)
+    ///    so carrier/corporate networks that block or stall port 443 still connect seamlessly.
     func connect(to host: HostProfile, preferLAN: Bool = true) async throws -> ActiveRoute {
         disconnect(notify: false)
 
@@ -121,110 +122,164 @@ actor AgentClient {
             throw AgentClientError.invalidURL
         }
 
-        if preferLAN, case let .center(centerHost, _, _, _) = host.mode, !host.cachedLanURLs.isEmpty {
-            let lanCandidates: [(String, URL)] = host.cachedLanURLs.compactMap { base in
-                let clean = base.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                guard let u = URL(string: "\(clean)/redlander/direct") else { return nil }
-                return (clean, u)
-            }
-
-            if !lanCandidates.isEmpty {
-                let winner = try await raceLANAndCenter(
-                    lanCandidates: lanCandidates,
-                    centerHost: centerHost,
-                    centerURL: primaryURL,
-                    identity: identity,
-                    expectedPin: host.pin
-                )
-                self.stream = winner.stream
-                self.cipher = winner.cipher
-                startIO(stream: winner.stream, cipher: winner.cipher)
-                return winner.route
-            }
-        }
-
-        // Direct single-endpoint connect (explicit LAN host or center host off-Wi-Fi / without cached LAN endpoints).
-        let (ws, state) = try await performHandshakeWithTimeout(
-            url: primaryURL,
-            identity: identity,
-            expectedPin: host.pin,
-            timeoutSeconds: 12.0
-        )
-        self.stream = ws
-        self.cipher = state
-        startIO(stream: ws, cipher: state)
+        var candidates: [EndpointCandidate] = []
 
         switch host.mode {
-        case let .center(centerHost, _, _, _):
-            return .center(centerHost)
+        case let .center(centerHost, port, hostId, insecureWS):
+            let lanURLs: [(String, URL)] = preferLAN
+                ? host.cachedLanURLs.compactMap { base in
+                    let clean = base.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    guard let u = URL(string: "\(clean)/redlander/direct") else { return nil }
+                    return (clean, u)
+                }
+                : []
+
+            for (clean, lanURL) in lanURLs {
+                candidates.append(
+                    EndpointCandidate(
+                        route: .lan(clean),
+                        url: lanURL,
+                        delayNs: 0,
+                        timeoutSeconds: 0.9,
+                        isCenter: false
+                    )
+                )
+            }
+
+            let centerStaggerNs: UInt64 = lanURLs.isEmpty ? 0 : 180_000_000
+            candidates.append(
+                EndpointCandidate(
+                    route: .center(centerHost),
+                    url: primaryURL,
+                    delayNs: centerStaggerNs,
+                    timeoutSeconds: 7.0,
+                    isCenter: true
+                )
+            )
+
+            // Alternate HTTPS port 8443 fallback when primary Center is 443 (avoids carrier/firewall 443 stalls).
+            if !insecureWS, port == 443,
+               let altURL = URL(string: "wss://\(centerHost):8443/redlander/host/\(hostId)")
+            {
+                candidates.append(
+                    EndpointCandidate(
+                        route: .center("\(centerHost):8443"),
+                        url: altURL,
+                        delayNs: centerStaggerNs + 1_200_000_000,
+                        timeoutSeconds: 7.0,
+                        isCenter: true
+                    )
+                )
+            }
+
         case let .lan(wsBaseURL):
-            return .lan(wsBaseURL)
+            candidates.append(
+                EndpointCandidate(
+                    route: .lan(wsBaseURL),
+                    url: primaryURL,
+                    delayNs: 0,
+                    timeoutSeconds: 6.0,
+                    isCenter: false
+                )
+            )
         }
+
+        let winner = try await raceEndpoints(
+            candidates: candidates,
+            identity: identity,
+            expectedPin: host.pin
+        )
+        winner.stream.startKeepalive()
+        self.stream = winner.stream
+        self.cipher = winner.cipher
+        startIO(stream: winner.stream, cipher: winner.cipher)
+        return winner.route
     }
 
-    private struct RaceWinner {
+    private struct EndpointCandidate: Sendable {
+        let route: ActiveRoute
+        let url: URL
+        let delayNs: UInt64
+        let timeoutSeconds: TimeInterval
+        let isCenter: Bool
+    }
+
+    private struct RaceWinner: @unchecked Sendable {
         let stream: WebSocketByteStream
         let cipher: E2ECipherState
         let route: ActiveRoute
     }
 
-    private func raceLANAndCenter(
-        lanCandidates: [(String, URL)],
-        centerHost: String,
-        centerURL: URL,
+    private enum RaceAttemptOutcome: @unchecked Sendable {
+        case won(RaceWinner)
+        case failed(isCenter: Bool, error: Error)
+    }
+
+    private nonisolated func raceEndpoints(
+        candidates: [EndpointCandidate],
         identity: Curve25519.Signing.PrivateKey,
         expectedPin: String
     ) async throws -> RaceWinner {
-        try await withThrowingTaskGroup(of: RaceWinner.self) { group in
-            // Task A: Immediate LAN E2E probe(s)
-            for (clean, lanURL) in lanCandidates {
+        let outcome: Result<RaceWinner, Error> = await withTaskGroup(of: RaceAttemptOutcome.self) { group in
+            for candidate in candidates {
                 group.addTask {
-                    let (ws, state) = try await self.performHandshakeWithTimeout(
-                        url: lanURL,
-                        identity: identity,
-                        expectedPin: expectedPin,
-                        timeoutSeconds: 0.9
-                    )
-                    return RaceWinner(stream: ws, cipher: state, route: .lan(clean))
-                }
-            }
-
-            // Task B: Staggered 180ms Center WSS fallback (only opens socket if LAN hasn't already won!)
-            group.addTask {
-                try await Task.sleep(nanoseconds: 180_000_000)
-                try Task.checkCancellation()
-                let (ws, state) = try await self.performHandshakeWithTimeout(
-                    url: centerURL,
-                    identity: identity,
-                    expectedPin: expectedPin,
-                    timeoutSeconds: 12.0
-                )
-                return RaceWinner(stream: ws, cipher: state, route: .center(centerHost))
-            }
-
-            var lastError: Error?
-            while true {
-                do {
-                    guard let winner = try await group.next() else {
-                        throw lastError ?? AgentClientError.notConnected
+                    if candidate.delayNs > 0 {
+                        do {
+                            try await Task.sleep(nanoseconds: candidate.delayNs)
+                            try Task.checkCancellation()
+                        } catch {
+                            return .failed(isCenter: candidate.isCenter, error: error)
+                        }
                     }
-                    group.cancelAll()
-                    return winner
-                } catch {
-                    lastError = error
+                    do {
+                        let (ws, state) = try await Self.performHandshakeWithTimeout(
+                            url: candidate.url,
+                            identity: identity,
+                            expectedPin: expectedPin,
+                            timeoutSeconds: candidate.timeoutSeconds
+                        )
+                        return .won(RaceWinner(stream: ws, cipher: state, route: candidate.route))
+                    } catch {
+                        return .failed(isCenter: candidate.isCenter, error: error)
+                    }
                 }
             }
+
+            var lastCenterError: Error?
+            var lastOtherError: Error?
+            while let result = await group.next() {
+                switch result {
+                case let .won(winner):
+                    group.cancelAll()
+                    return .success(winner)
+                case let .failed(isCenter, error):
+                    if isCenter {
+                        if !(error is CancellationError) {
+                            lastCenterError = error
+                        }
+                    } else if !(error is CancellationError) {
+                        lastOtherError = error
+                    }
+                }
+            }
+            // Always surface the Center error instead of letting a 0.9s LAN probe timeout mask it.
+            return .failure(lastCenterError ?? lastOtherError ?? AgentClientError.notConnected)
         }
+        return try outcome.get()
     }
 
-    private func performHandshakeWithTimeout(
+    private nonisolated static func performHandshakeWithTimeout(
         url: URL,
         identity: Curve25519.Signing.PrivateKey,
         expectedPin: String,
         timeoutSeconds: TimeInterval
     ) async throws -> (WebSocketByteStream, E2ECipherState) {
         let ephemeral = Curve25519.KeyAgreement.PrivateKey()
-        let ws = WebSocketByteStream(url: url, timeoutInterval: max(2.0, timeoutSeconds))
+        let ws = WebSocketByteStream(
+            url: url,
+            timeoutInterval: max(2.0, timeoutSeconds),
+            autoStartKeepalive: false
+        )
 
         let timeoutTask = Task {
             try await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
@@ -250,6 +305,15 @@ actor AgentClient {
                 return (ws, state)
             } catch {
                 ws.close()
+                if Task.isCancelled {
+                    throw CancellationError()
+                }
+                if timeoutTask.isCancelled {
+                    throw error
+                }
+                if (error as NSError).domain == NSURLErrorDomain && (error as NSError).code == NSURLErrorCancelled {
+                    throw TransportStreamError.timedOut
+                }
                 throw error
             }
         } onCancel: {

@@ -28,6 +28,7 @@ final class AppStore: ObservableObject {
     @Published var hosts: [HostProfile] = []
     @Published var activeHost: HostProfile?
     @Published var connectionState: ConnectionState = .disconnected
+    @Published var connectionStatusDetail: String?
     @Published var hostOverview: HostOverview?
     @Published var workspaces: [String] = []
     @Published var sessions: [AgentSession] = []
@@ -71,6 +72,7 @@ final class AppStore: ObservableObject {
     private var activeSubscribedKey: (AgentKind, String)?
     private var connectGeneration: Int = 0
     private var isConnecting = false
+    private var activeConnectTask: Task<Void, Never>?
     /// Stale-while-revalidate memory caches so switching hosts or reopening chats renders at 0ms.
     private var cachedOverviewByHost: [UUID: HostOverview] = [:]
     private var cachedSessionsByHost: [UUID: [AgentSession]] = [:]
@@ -92,12 +94,19 @@ final class AppStore: ObservableObject {
                 onDisconnect: { [weak self] reason in
                     Task { @MainActor in
                         guard let self else { return }
+                        let wasConnected = self.connectionState.isConnected
                         if let reason {
                             self.connectionState = .failed(reason)
-                            // If we lost a LAN socket while off Wi-Fi, automatically fall over to public Center!
-                            if let host = self.activeHost, !self.isOnWiFi, self.isNetworkAvailable, !self.isConnecting {
+                            // Automatically recover when an active connection drops (Wi-Fi -> 5G or Wi-Fi -> Wi-Fi),
+                            // without spinning in a loop if a fresh connect() already failed.
+                            if wasConnected, let host = self.activeHost, self.isNetworkAvailable, !self.isConnecting {
                                 Task { @MainActor [weak self] in
-                                    await self?.connect(to: host, preferLAN: false, preserveSessionState: true)
+                                    await self?.connect(
+                                        to: host,
+                                        preferLAN: self?.isOnWiFi ?? false,
+                                        preserveSessionState: true,
+                                        force: true
+                                    )
                                 }
                             }
                         } else {
@@ -126,14 +135,12 @@ final class AppStore: ObservableObject {
         isNetworkAvailable = available
         isOnWiFi = onWiFi
 
-        guard hasReceivedInitialPath else {
-            hasReceivedInitialPath = true
-            return
-        }
+        let isInitial = !hasReceivedInitialPath
+        hasReceivedInitialPath = true
         guard let host = activeHost else { return }
 
-        // Left Wi-Fi while connected over LAN -> immediately tear down dead LAN socket & dial Center!
-        if wasWiFi && !onWiFi, available {
+        // Left Wi-Fi (or cold-launched off Wi-Fi) while connected over LAN -> immediately switch to Center!
+        if (!onWiFi && (wasWiFi || isInitial)), available {
             if case let .connected(_, route) = connectionState, route.isLAN {
                 Task { @MainActor [weak self] in
                     await self?.connect(to: host, preferLAN: false, preserveSessionState: true, force: true)
@@ -143,7 +150,7 @@ final class AppStore: ObservableObject {
         }
 
         // Network recovered (e.g. cellular came up or switched Wi-Fi) while disconnected/failed -> auto-reconnect!
-        if available && (!wasAvailable || wasWiFi != onWiFi) {
+        if !isInitial, available && (!wasAvailable || wasWiFi != onWiFi) {
             if case .failed = connectionState {
                 Task { @MainActor [weak self] in
                     await self?.connect(to: host, preferLAN: onWiFi, preserveSessionState: true, force: true)
@@ -282,114 +289,134 @@ final class AppStore: ObservableObject {
         if isConnecting && activeHost?.id == host.id && !force {
             return
         }
+        // Cancel any superseded in-flight handshake immediately so its sockets close right away.
+        activeConnectTask?.cancel()
+        activeConnectTask = nil
+
         connectGeneration += 1
         let myGen = connectGeneration
         isConnecting = true
-        defer {
-            if connectGeneration == myGen {
-                isConnecting = false
-            }
-        }
 
-        // Always read the latest saved version (so newly cached LAN URLs are picked up).
-        let latestHost = hosts.first(where: { $0.id == host.id }) ?? host
-        let switchingHost = activeHost?.id != latestHost.id
-        activeHost = latestHost
-        connectionState = .connecting
-        if switchingHost || !preserveSessionState {
-            hostOverview = cachedOverviewByHost[latestHost.id]
-            sessions = cachedSessionsByHost[latestHost.id] ?? []
-            archivedSessions = []
-            recentlyArchivedSession = nil
-            workspaces = []
-            activeSession = nil
-            entries = []
-            queuedPrompts = []
-            streamingBuffer = ""
-            activeSubscribedKey = nil
-        }
-        isLoadingSessions = sessions.isEmpty
-
-        let useLAN = preferLAN ?? isOnWiFi
-        let retryDelaysNs: [UInt64] = [0, 350_000_000, 800_000_000]
-        var lastError: Error?
-
-        for (attempt, delayNs) in retryDelaysNs.enumerated() {
-            guard connectGeneration == myGen else { return }
-            if delayNs > 0 {
-                try? await Task.sleep(nanoseconds: delayNs)
-                guard connectGeneration == myGen else { return }
-            }
-            do {
-                let route = try await client.connect(to: latestHost, preferLAN: useLAN)
-                guard connectGeneration == myGen else { return }
-
-                // Pipeline ping + info + sessions + workspaces concurrently (FIFO AEAD write queue guarantees nonce order).
-                async let pingTask = client.pingLatencyMs(timeoutSeconds: 6.0)
-                async let infoTask = client.hostInfo()
-                async let sessionsTask = client.listSessions(limit: 80, maxAgeDays: effectiveMaxAgeDays)
-                async let workspacesTask = client.listWorkspaces()
-
-                let latency = try await pingTask
-                guard connectGeneration == myGen else { return }
-                connectionState = .connected(latencyMs: latency, route: route)
-
-                let overview = try? await infoTask
-                if let overview {
-                    hostOverview = overview
-                    cachedOverviewByHost[latestHost.id] = overview
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.connectGeneration == myGen {
+                    self.isConnecting = false
+                    self.activeConnectTask = nil
                 }
+            }
 
-                var updatedHost = latestHost
-                updatedHost.lastConnectedAt = Date()
-                if let discoveredLan = overview?.lanEndpoints, !discoveredLan.isEmpty {
-                    updatedHost.cachedLanURLs = discoveredLan
+            // Always read the latest saved version (so newly cached LAN URLs are picked up).
+            let latestHost = self.hosts.first(where: { $0.id == host.id }) ?? host
+            let switchingHost = self.activeHost?.id != latestHost.id
+            self.activeHost = latestHost
+            self.connectionState = .connecting
+            if switchingHost || !preserveSessionState {
+                self.hostOverview = self.cachedOverviewByHost[latestHost.id]
+                self.sessions = self.cachedSessionsByHost[latestHost.id] ?? []
+                self.archivedSessions = []
+                self.recentlyArchivedSession = nil
+                self.workspaces = []
+                self.activeSession = nil
+                self.entries = []
+                self.queuedPrompts = []
+                self.streamingBuffer = ""
+                self.activeSubscribedKey = nil
+            }
+            self.isLoadingSessions = self.sessions.isEmpty
+
+            let useLAN = preferLAN ?? self.isOnWiFi
+            let retryDelaysNs: [UInt64] = [0, 450_000_000]
+            var lastError: Error?
+
+            for (attempt, delayNs) in retryDelaysNs.enumerated() {
+                guard self.connectGeneration == myGen, !Task.isCancelled else { return }
+                if delayNs > 0 {
+                    self.connectionStatusDetail = "Retrying via \(latestHost.mode.subtitle) (\(attempt + 1)/\(retryDelaysNs.count))…"
+                    try? await Task.sleep(nanoseconds: delayNs)
+                    guard self.connectGeneration == myGen, !Task.isCancelled else { return }
+                } else {
+                    self.connectionStatusDetail = useLAN && !latestHost.cachedLanURLs.isEmpty
+                        ? "Probing LAN & \(latestHost.mode.subtitle)…"
+                        : "Dialing \(latestHost.mode.subtitle)…"
                 }
-                addOrUpdateHost(updatedHost)
-                activeHost = updatedHost
+                do {
+                    let route = try await self.client.connect(to: latestHost, preferLAN: useLAN && attempt == 0)
+                    guard self.connectGeneration == myGen, !Task.isCancelled else { return }
 
-                let loadedSessions = try await sessionsTask
-                guard connectGeneration == myGen else { return }
-                sessions = loadedSessions
-                cachedSessionsByHost[latestHost.id] = loadedSessions
-                workspaces = (try? await workspacesTask) ?? []
-                isLoadingSessions = false
+                    self.connectionStatusDetail = "Syncing \(route.label) session…"
+                    // Pipeline ping + info + sessions + workspaces concurrently (FIFO AEAD write queue guarantees nonce order).
+                    async let pingTask = self.client.pingLatencyMs(timeoutSeconds: 6.0)
+                    async let infoTask = self.client.hostInfo()
+                    async let sessionsTask = self.client.listSessions(limit: 80, maxAgeDays: self.effectiveMaxAgeDays)
+                    async let workspacesTask = self.client.listWorkspaces()
 
-                // If we reconnected while viewing a conversation, seamlessly refresh & resubscribe.
-                if let current = activeSession {
-                    if let detail = try? await client.getSession(
-                        agent: current.agent,
-                        sessionId: current.id,
-                        limit: loadedEntryLimit
-                    ) {
-                        activeSession = detail.session
-                        entries = detail.entries
-                        hasReachedHistoryStart = detail.entries.count < loadedEntryLimit || loadedEntryLimit >= 2000
-                        cachedEntriesBySession[modelKey(for: current)] = detail.entries
-                        queuedPrompts = detail.queuedPrompts
-                        conversationError = nil
+                    let latency = try await pingTask
+                    guard self.connectGeneration == myGen, !Task.isCancelled else { return }
+                    self.connectionState = .connected(latencyMs: latency, route: route)
+                    self.connectionStatusDetail = nil
+
+                    let overview = try? await infoTask
+                    if let overview {
+                        self.hostOverview = overview
+                        self.cachedOverviewByHost[latestHost.id] = overview
                     }
-                    try? await client.subscribe(agent: current.agent, sessionId: current.id)
-                    activeSubscribedKey = (current.agent, current.id)
-                }
-                return
-            } catch {
-                lastError = error
-                if let cryptoErr = error as? RedlanderCryptoError {
-                    switch cryptoErr {
-                    case .fingerprintMismatch, .invalidServerSignature:
+
+                    var updatedHost = latestHost
+                    updatedHost.lastConnectedAt = Date()
+                    if let discoveredLan = overview?.lanEndpoints, !discoveredLan.isEmpty {
+                        updatedHost.cachedLanURLs = discoveredLan
+                    }
+                    self.addOrUpdateHost(updatedHost)
+                    self.activeHost = updatedHost
+
+                    let loadedSessions = try await sessionsTask
+                    guard self.connectGeneration == myGen, !Task.isCancelled else { return }
+                    self.sessions = loadedSessions
+                    self.cachedSessionsByHost[latestHost.id] = loadedSessions
+                    self.workspaces = (try? await workspacesTask) ?? []
+                    self.isLoadingSessions = false
+
+                    // If we reconnected while viewing a conversation, seamlessly refresh & resubscribe.
+                    if let current = self.activeSession {
+                        if let detail = try? await self.client.getSession(
+                            agent: current.agent,
+                            sessionId: current.id,
+                            limit: self.loadedEntryLimit
+                        ) {
+                            self.activeSession = detail.session
+                            self.entries = detail.entries
+                            self.hasReachedHistoryStart = detail.entries.count < self.loadedEntryLimit || self.loadedEntryLimit >= 2000
+                            self.cachedEntriesBySession[self.modelKey(for: current)] = detail.entries
+                            self.queuedPrompts = detail.queuedPrompts
+                            self.conversationError = nil
+                        }
+                        try? await self.client.subscribe(agent: current.agent, sessionId: current.id)
+                        self.activeSubscribedKey = (current.agent, current.id)
+                    }
+                    return
+                } catch {
+                    if Task.isCancelled { return }
+                    lastError = error
+                    if let cryptoErr = error as? RedlanderCryptoError {
+                        switch cryptoErr {
+                        case .fingerprintMismatch, .invalidServerSignature:
+                            break
+                        default:
+                            if attempt < retryDelaysNs.count - 1 { continue }
+                        }
                         break
-                    default:
-                        if attempt < retryDelaysNs.count - 1 { continue }
                     }
-                    break
                 }
             }
-        }
 
-        guard connectGeneration == myGen else { return }
-        isLoadingSessions = false
-        connectionState = .failed(friendlyConnectionError(lastError, host: latestHost))
+            guard self.connectGeneration == myGen, !Task.isCancelled else { return }
+            self.isLoadingSessions = false
+            self.connectionStatusDetail = nil
+            self.connectionState = .failed(self.friendlyConnectionError(lastError, host: latestHost))
+        }
+        activeConnectTask = task
+        await task.value
     }
 
     private func friendlyConnectionError(_ error: Error?, host: HostProfile) -> String {
@@ -425,7 +452,11 @@ final class AppStore: ObservableObject {
     }
 
     func disconnect() {
+        activeConnectTask?.cancel()
+        activeConnectTask = nil
+        connectGeneration += 1
         isConnecting = false
+        connectionStatusDetail = nil
         activeSubscribedKey = nil
         activeSession = nil
         entries = []

@@ -429,13 +429,32 @@ struct ConversationView: View {
         HStack(spacing: 8) {
             if case .connecting = store.connectionState {
                 ProgressView().scaleEffect(0.75)
-                Text("Reconnecting E2E tunnel…")
+                Text(store.connectionStatusDetail ?? "Reconnecting E2E tunnel…")
                     .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                Spacer()
+                if let host = store.activeHost, case .center = host.mode {
+                    Button("Center") {
+                        Haptics.impact(.medium)
+                        Task { await store.connect(to: host, preferLAN: false, preserveSessionState: true, force: true) }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
             } else {
                 Image(systemName: "wifi.exclamationmark")
                     .foregroundStyle(.orange)
-                Text("Connection dropped")
-                    .font(.caption.weight(.medium))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Connection dropped")
+                        .font(.caption.weight(.semibold))
+                    if case let .failed(reason) = store.connectionState, !reason.isEmpty {
+                        Text(reason)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                }
                 Spacer()
                 Button("Reconnect") {
                     Haptics.impact(.medium)

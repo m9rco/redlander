@@ -242,6 +242,22 @@ struct SessionListView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+                } else if case .connecting = store.connectionState, case .center = host.mode {
+                    Button {
+                        Haptics.impact(.medium)
+                        Task { await store.connect(to: host, preferLAN: false, preserveSessionState: true, force: true) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "cloud.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("Center")
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 } else if case let .connected(_, route) = store.connectionState,
                           !route.isLAN,
                           store.isOnWiFi,
@@ -321,6 +337,9 @@ struct SessionListView: View {
     }
 
     private var activeSubtitle: String {
+        if case .connecting = store.connectionState, let detail = store.connectionStatusDetail {
+            return detail
+        }
         if case let .connected(_, route) = store.connectionState {
             return route.detail
         }

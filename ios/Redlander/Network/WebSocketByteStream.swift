@@ -30,13 +30,15 @@ final class WebSocketByteStream: NSObject, URLSessionDelegate, URLSessionTaskDel
     private let closeLock = NSLock()
     private var isClosed = false
 
-    init(url: URL, timeoutInterval: TimeInterval = 20) {
+    init(url: URL, timeoutInterval: TimeInterval = 20, autoStartKeepalive: Bool = true) {
         self.targetHost = url.host ?? ""
         super.init()
         let config = URLSessionConfiguration.ephemeral
         config.waitsForConnectivity = false
         config.timeoutIntervalForRequest = timeoutInterval
-        config.timeoutIntervalForResource = max(60, timeoutInterval * 4)
+        // Never cap timeoutIntervalForResource to 60s on a long-lived WebSocket:
+        // URLSession treats timeoutIntervalForResource as the total lifetime of the task!
+        config.timeoutIntervalForResource = 60 * 60 * 24 * 7
         config.allowsCellularAccess = true
         config.allowsExpensiveNetworkAccess = true
         config.allowsConstrainedNetworkAccess = true
@@ -44,15 +46,21 @@ final class WebSocketByteStream: NSObject, URLSessionDelegate, URLSessionTaskDel
         self.task = session.webSocketTask(with: url)
         self.task.maximumMessageSize = 16 * 1024 * 1024
         self.task.resume()
-        startKeepalive()
+        if autoStartKeepalive {
+            startKeepalive()
+        }
     }
 
-    private func startKeepalive() {
+    func startKeepalive() {
+        closeLock.lock()
+        let closed = isClosed
+        closeLock.unlock()
+        guard !closed, pingTask == nil else { return }
         pingTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
                 guard let self, !Task.isCancelled else { break }
-                let alive = await self.sendPingWithTimeout(seconds: 5.0)
+                let alive = await self.sendPingWithTimeout(seconds: 10.0)
                 if !alive {
                     self.close()
                     break
