@@ -52,9 +52,7 @@ where
         ..
     } = session;
 
-    eprintln!(
-        "redlander-agent: E2E client authenticated ({peer_fingerprint}, via {route_label})"
-    );
+    eprintln!("redlander-agent: E2E client authenticated ({peer_fingerprint}, via {route_label})");
 
     let writer = Arc::new(Mutex::new(writer));
     let subscriptions: Arc<Mutex<HashSet<(AgentKind, String)>>> =
@@ -287,9 +285,7 @@ where
 
     forward_task.abort();
     watch_task.abort();
-    eprintln!(
-        "redlander-agent: E2E client disconnected ({peer_fingerprint}, via {route_label})"
-    );
+    eprintln!("redlander-agent: E2E client disconnected ({peer_fingerprint}, via {route_label})");
     Ok(())
 }
 

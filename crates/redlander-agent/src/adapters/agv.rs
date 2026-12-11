@@ -162,7 +162,8 @@ fn read_tail_str(path: &Path, max_bytes: u64) -> Option<String> {
 
 fn read_transcript_telemetry(session_id: &str) -> (Option<String>, Option<ContextUsageInfo>) {
     type TelemetryCacheVal = (u64, u128, Option<String>, Option<ContextUsageInfo>);
-    static TELEMETRY_CACHE: OnceLock<StdMutex<HashMap<String, TelemetryCacheVal>>> = OnceLock::new();
+    static TELEMETRY_CACHE: OnceLock<StdMutex<HashMap<String, TelemetryCacheVal>>> =
+        OnceLock::new();
 
     let Ok(logs_dir) = agv_home().map(|h| {
         h.join("brain")
