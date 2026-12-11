@@ -828,6 +828,7 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
                            'mcpToolCall', 'mcp_tool_call',
                            'webSearch', 'web_search',
                            'collabAgentToolCall',
+                           'subAgentActivity', 'sub_agent_activity',
                            'imageGeneration', 'image_generation',
                            'imageView', 'image_view'
                        )
@@ -856,6 +857,25 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
                 entries.push(entry);
             }
         }
+        // Enrich recent Subagent entries with the subagent's latest live action from thread_items.
+        let mut subagent_preview_cache: HashMap<String, Option<String>> = HashMap::new();
+        for entry in entries.iter_mut().rev().take(20) {
+            if entry.tool_name.as_deref() == Some("Subagent")
+                && let Some(ref child_tid) = entry.tool_args
+                && !child_tid.trim().is_empty()
+                && !child_tid.starts_with('{')
+            {
+                let latest = subagent_preview_cache
+                    .entry(child_tid.clone())
+                    .or_insert_with(|| fetch_latest_thread_action(&conn, child_tid))
+                    .clone();
+                if let Some(action) = latest
+                    && !entry.text.contains("→")
+                {
+                    entry.text = format!("{} → {}", entry.text, action);
+                }
+            }
+        }
         if entries.len() > limit {
             has_more = true;
             let start = entries.len() - limit;
@@ -873,6 +893,85 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
         subscribed: false,
         has_more,
     })
+}
+
+fn fetch_latest_thread_action(conn: &Connection, thread_id: &str) -> Option<String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT item_id, item_type, item_json, created_at_ms
+             FROM thread_items
+             WHERE thread_id = ?1
+               AND item_type IN (
+                   'mcpToolCall', 'mcp_tool_call',
+                   'commandExecution', 'command_execution',
+                   'fileChange', 'file_change',
+                   'webSearch', 'web_search',
+                   'imageGeneration', 'image_generation',
+                   'imageView', 'image_view',
+                   'agentMessage', 'agent_message',
+                   'reasoning'
+               )
+             ORDER BY rollout_ordinal DESC
+             LIMIT 6",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map([thread_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .ok()?;
+    for (iid, itype, ijson, ts) in rows.flatten() {
+        if let Some(entry) = parse_codex_item(thread_id, &iid, &itype, &ijson, ts) {
+            let label = match entry.tool_name.as_deref() {
+                Some(t) if !t.is_empty() => format!("{t}: {}", compact_title(&entry.text, 64)),
+                _ => compact_title(&entry.text, 72),
+            };
+            if !label.trim().is_empty() {
+                return Some(label);
+            }
+        }
+    }
+    None
+}
+
+fn summarize_mcp_args(val: &Value) -> String {
+    if let Some(map) = val.as_object() {
+        let mut parts = Vec::new();
+        for (k, v) in map.iter().take(3) {
+            let rendered = match v {
+                Value::String(s) => compact_title(s, 36),
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                _ => continue,
+            };
+            if !rendered.is_empty() {
+                parts.push(format!("{k}={rendered}"));
+            }
+        }
+        return parts.join(", ");
+    }
+    if let Some(s) = val.as_str() {
+        return compact_title(s, 80);
+    }
+    String::new()
+}
+
+fn extract_mcp_output_text(val: &Value) -> String {
+    if let Some(arr) = val.get("content").and_then(|c| c.as_array()) {
+        let texts: Vec<&str> = arr
+            .iter()
+            .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+            .collect();
+        if !texts.is_empty() {
+            return truncate_str(&texts.join("\n"), 2500);
+        }
+    }
+    truncate_str(&val.to_string(), 2500)
 }
 
 fn host_path_to_file_uri(path: &str) -> String {
@@ -1067,13 +1166,59 @@ fn parse_codex_item(
                 model: None,
             })
         }
-        "mcpToolCall" | "mcp_tool_call" | "webSearch" | "web_search" | "collabAgentToolCall" => {
-            let name = v
+        "mcpToolCall" | "mcp_tool_call" => {
+            let server = v
+                .get("server")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let tool = v
                 .get("tool")
                 .or_else(|| v.get("name"))
                 .and_then(|x| x.as_str())
-                .unwrap_or(ty)
+                .unwrap_or("mcp")
                 .to_owned();
+            let tool_name = match server {
+                Some(srv) => format!("MCP · {srv}"),
+                None => format!("MCP · {tool}"),
+            };
+            let arg_summary = v
+                .get("arguments")
+                .or_else(|| v.get("query"))
+                .map(summarize_mcp_args)
+                .unwrap_or_default();
+            let text = if arg_summary.is_empty() {
+                tool.clone()
+            } else {
+                format!("{tool} ({arg_summary})")
+            };
+            let args = v
+                .get("arguments")
+                .or_else(|| v.get("query"))
+                .map(|x| truncate_str(&x.to_string(), 1500));
+            let output = v
+                .get("result")
+                .or_else(|| v.get("output"))
+                .map(extract_mcp_output_text);
+            Some(TranscriptEntry {
+                id: item_id.to_owned(),
+                kind: EntryKind::ToolCall,
+                text,
+                tool_name: Some(tool_name),
+                tool_args: args,
+                tool_output: output,
+                status: v.get("status").and_then(|x| x.as_str()).map(str::to_owned),
+                timestamp_ms: Some(created_at_ms),
+                model: None,
+            })
+        }
+        "webSearch" | "web_search" => {
+            let query = v
+                .get("query")
+                .or_else(|| v.get("arguments"))
+                .map(summarize_mcp_args)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Web Search".into());
             let args = v
                 .get("arguments")
                 .or_else(|| v.get("query"))
@@ -1085,13 +1230,76 @@ fn parse_codex_item(
             Some(TranscriptEntry {
                 id: item_id.to_owned(),
                 kind: EntryKind::ToolCall,
-                text: name.clone(),
-                tool_name: Some(name),
+                text: query,
+                tool_name: Some("WebSearch".into()),
                 tool_args: args,
                 tool_output: output,
                 status: v.get("status").and_then(|x| x.as_str()).map(str::to_owned),
                 timestamp_ms: Some(created_at_ms),
                 model: None,
+            })
+        }
+        "collabAgentToolCall" => {
+            let tool = v
+                .get("tool")
+                .or_else(|| v.get("name"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("collab")
+                .to_owned();
+            let prompt_preview = v
+                .get("prompt")
+                .and_then(|x| x.as_str())
+                .map(|s| compact_title(s, 100))
+                .filter(|s| !s.is_empty());
+            let text = match prompt_preview {
+                Some(p) => format!("{tool} · {p}"),
+                None => format!("{tool} · coordinating subagents"),
+            };
+            Some(TranscriptEntry {
+                id: item_id.to_owned(),
+                kind: EntryKind::ToolCall,
+                text,
+                tool_name: Some("Subagent".into()),
+                tool_args: v.get("prompt").and_then(|x| x.as_str()).map(str::to_owned),
+                tool_output: v
+                    .get("result")
+                    .or_else(|| v.get("output"))
+                    .map(|x| truncate_str(&x.to_string(), 1500)),
+                status: v.get("status").and_then(|x| x.as_str()).map(str::to_owned),
+                timestamp_ms: Some(created_at_ms),
+                model: None,
+            })
+        }
+        "subAgentActivity" | "sub_agent_activity" => {
+            let kind_str = v.get("kind").and_then(|x| x.as_str()).unwrap_or("active");
+            let raw_path = v
+                .get("agentPath")
+                .or_else(|| v.get("agent_path"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("subagent");
+            let short_agent = raw_path
+                .trim_start_matches("/root/")
+                .trim_start_matches('/');
+            let display_agent = if short_agent.is_empty() {
+                raw_path
+            } else {
+                short_agent
+            };
+            let child_tid = v
+                .get("agentThreadId")
+                .or_else(|| v.get("agent_thread_id"))
+                .and_then(|x| x.as_str())
+                .map(str::to_owned);
+            Some(TranscriptEntry {
+                id: item_id.to_owned(),
+                kind: EntryKind::ToolCall,
+                text: format!("{display_agent} · {kind_str}"),
+                tool_name: Some("Subagent".into()),
+                tool_args: child_tid,
+                tool_output: None,
+                status: Some(kind_str.to_owned()),
+                timestamp_ms: Some(created_at_ms),
+                model: v.get("model").and_then(|x| x.as_str()).map(str::to_owned),
             })
         }
         "imageGeneration" | "image_generation" => {
@@ -1590,5 +1798,21 @@ mod tests {
         assert_eq!(view_entry.kind, EntryKind::ToolCall);
         assert_eq!(view_entry.tool_name.as_deref(), Some("ImageView"));
         assert_eq!(view_entry.text, "![check.jpg](file:///tmp/aov/check.jpg)");
+
+        let mcp_json = r#"{"type":"mcpToolCall","id":"exec-3","server":"codebase-memory-mcp","tool":"search_code","status":"completed","arguments":{"project":"aov","pattern":"hud_"}}"#;
+        let mcp_entry = parse_codex_item("thread-1", "exec-3", "mcpToolCall", mcp_json, 1236)
+            .expect("mcpToolCall should parse");
+        assert_eq!(
+            mcp_entry.tool_name.as_deref(),
+            Some("MCP · codebase-memory-mcp")
+        );
+        assert!(mcp_entry.text.contains("search_code"));
+        assert!(mcp_entry.text.contains("pattern=hud_"));
+
+        let sub_json = r#"{"type":"subAgentActivity","id":"call-4","kind":"interacted","agentThreadId":"child-1","agentPath":"/root/pig_lifetime"}"#;
+        let sub_entry = parse_codex_item("thread-1", "call-4", "subAgentActivity", sub_json, 1237)
+            .expect("subAgentActivity should parse");
+        assert_eq!(sub_entry.tool_name.as_deref(), Some("Subagent"));
+        assert_eq!(sub_entry.text, "pig_lifetime · interacted");
     }
 }

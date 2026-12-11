@@ -30,6 +30,8 @@ use tokio::{
 struct PollState {
     last_entry_id: Option<String>,
     last_entry_len: usize,
+    last_entry_status: Option<String>,
+    last_entry_output_len: usize,
     status: SessionStatus,
     used_tokens: u64,
     change_sig: u64,
@@ -90,7 +92,7 @@ where
     let seen_poll = poll_seen.clone();
     let mgr_poll = manager.clone();
     let watch_task = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(2));
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
         loop {
             ticker.tick().await;
             let targets: Vec<(AgentKind, String)> =
@@ -117,9 +119,18 @@ where
                         .unwrap_or(0);
                     let cur_last_id = detail.entries.last().map(|e| e.id.clone());
                     let cur_last_len = detail.entries.last().map(|e| e.text.len()).unwrap_or(0);
+                    let cur_last_status = detail.entries.last().and_then(|e| e.status.clone());
+                    let cur_last_output_len = detail
+                        .entries
+                        .last()
+                        .and_then(|e| e.tool_output.as_ref())
+                        .map(|s| s.len())
+                        .unwrap_or(0);
                     let next_state = PollState {
                         last_entry_id: cur_last_id.clone(),
                         last_entry_len: cur_last_len,
+                        last_entry_status: cur_last_status,
+                        last_entry_output_len: cur_last_output_len,
                         status: cur_status,
                         used_tokens: cur_used,
                         change_sig,
@@ -137,8 +148,14 @@ where
                         if let Some(ref prev_id) = prev_state.last_entry_id {
                             if let Some(pos) = detail.entries.iter().rposition(|e| &e.id == prev_id)
                             {
-                                if detail.entries[pos].text.len() != prev_state.last_entry_len {
-                                    to_emit.push(&detail.entries[pos]);
+                                let last_e = &detail.entries[pos];
+                                let last_out_len =
+                                    last_e.tool_output.as_ref().map(|s| s.len()).unwrap_or(0);
+                                if last_e.text.len() != prev_state.last_entry_len
+                                    || last_e.status != prev_state.last_entry_status
+                                    || last_out_len != prev_state.last_entry_output_len
+                                {
+                                    to_emit.push(last_e);
                                 }
                                 for entry in &detail.entries[(pos + 1)..] {
                                     to_emit.push(entry);
@@ -365,6 +382,13 @@ async fn dispatch(
                     PollState {
                         last_entry_id: detail.entries.last().map(|e| e.id.clone()),
                         last_entry_len: detail.entries.last().map(|e| e.text.len()).unwrap_or(0),
+                        last_entry_status: detail.entries.last().and_then(|e| e.status.clone()),
+                        last_entry_output_len: detail
+                            .entries
+                            .last()
+                            .and_then(|e| e.tool_output.as_ref())
+                            .map(|s| s.len())
+                            .unwrap_or(0),
                         status: detail.session.status,
                         used_tokens: used,
                         change_sig: sig,
@@ -404,6 +428,13 @@ async fn dispatch(
                                 .last()
                                 .map(|e| e.text.len())
                                 .unwrap_or(0),
+                            last_entry_status: detail.entries.last().and_then(|e| e.status.clone()),
+                            last_entry_output_len: detail
+                                .entries
+                                .last()
+                                .and_then(|e| e.tool_output.as_ref())
+                                .map(|s| s.len())
+                                .unwrap_or(0),
                             status: detail.session.status,
                             used_tokens: used,
                             change_sig: sig,
@@ -433,6 +464,8 @@ async fn dispatch(
                     PollState {
                         last_entry_id: None,
                         last_entry_len: 0,
+                        last_entry_status: None,
+                        last_entry_output_len: 0,
                         status: SessionStatus::Running,
                         used_tokens: 0,
                         change_sig: 0,

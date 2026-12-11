@@ -482,6 +482,23 @@ struct ConversationView: View {
 
     // MARK: - Transcript Scroll Area
 
+    private var liveWorkingLabel: String {
+        if let last = store.entries.last,
+           last.kind == .toolCall || last.kind == .toolResult || last.kind == .fileChange || last.kind == .thinking
+        {
+            let tool = last.toolName ?? (last.kind == .thinking ? "Thinking" : "Working")
+            let detail = last.text
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if detail.isEmpty || detail.hasPrefix("![") {
+                return "\(session.agent.displayName) · \(tool)…"
+            }
+            let short = detail.count > 44 ? String(detail.prefix(44)) + "…" : detail
+            return "\(tool): \(short)"
+        }
+        return "\(session.agent.displayName) is working… (type below to queue)"
+    }
+
     private var transcriptScrollArea: some View {
         ZStack(alignment: .bottomTrailing) {
             ScrollViewReader { proxy in
@@ -537,6 +554,7 @@ struct ConversationView: View {
                                 .padding(.bottom, 4)
                             }
 
+                            let lastGroupId = (session.status == .running && !showAllToolDetails) ? displayItems.last?.id : nil
                             ForEach(displayItems) { item in
                                 switch item {
                                 case let .single(entry):
@@ -550,6 +568,7 @@ struct ConversationView: View {
                                     ToolStepGroupView(
                                         entries: items,
                                         agent: session.agent,
+                                        isActiveTail: gid == lastGroupId,
                                         onSelectText: { text in selectableText = text }
                                     )
                                         .id(gid)
@@ -576,7 +595,7 @@ struct ConversationView: View {
                         } else if session.status == .running {
                             TypingIndicatorView(
                                 tint: session.agent.tint,
-                                label: "\(session.agent.displayName) is working… (type below to queue)"
+                                label: liveWorkingLabel
                             )
                             .id("typing-tail")
                         }
@@ -618,8 +637,14 @@ struct ConversationView: View {
                     }
                 }
                 .onChange(of: store.entries.last?.id) { oldLast, newLast in
-                    guard didInitialScroll, newLast != nil, newLast != oldLast, !store.isLoadingEarlierEntries else { return }
+                    guard didInitialScroll, newLast != nil, newLast != oldLast, !store.isLoadingEarlierEntries, !showJumpToBottom else { return }
                     withAnimation(.easeOut(duration: 0.22)) {
+                        proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                    }
+                }
+                .onChange(of: store.entries.last?.text) { _, _ in
+                    guard didInitialScroll, session.status == .running, !showJumpToBottom else { return }
+                    withAnimation(.easeOut(duration: 0.2)) {
                         proxy.scrollTo("bottom-anchor", anchor: .bottom)
                     }
                 }
@@ -1062,10 +1087,12 @@ private struct MessageQueueDrawer: View {
     }
 }
 
-/// Collapses consecutive intermediate reasoning / tool steps into a crisp expandable summary pill.
+/// Collapses consecutive intermediate reasoning / tool steps into a crisp expandable summary pill,
+/// and streams a live activity timeline inline whenever the agent is actively executing tools.
 private struct ToolStepGroupView: View {
     let entries: [TranscriptEntry]
     let agent: AgentKind
+    var isActiveTail: Bool = false
     var onSelectText: ((String) -> Void)? = nil
 
     @State private var expanded = false
@@ -1076,13 +1103,19 @@ private struct ToolStepGroupView: View {
             if e.kind == .fileChange { return "FileChange" }
             return e.toolName
         }
+        // Prioritize recent & high-signal tools (MCP servers, Subagents, ImageView, FileChange)
+        // so active MCP calls like `MCP · codebase-memory-mcp` are immediately visible.
         var unique: [String] = []
-        for n in toolNames where !unique.contains(n) {
+        for n in toolNames.reversed() where !unique.contains(n) {
             unique.append(n)
         }
         let preview = unique.prefix(3).joined(separator: ", ")
         let suffix = unique.count > 3 ? " +\(unique.count - 3)" : ""
         return preview.isEmpty ? "\(entries.count) steps" : "\(entries.count) steps · \(preview)\(suffix)"
+    }
+
+    private var recentLiveSteps: [TranscriptEntry] {
+        Array(entries.suffix(5))
     }
 
     private var groupImages: [InlineMediaRef] {
@@ -1109,13 +1142,27 @@ private struct ToolStepGroupView: View {
                 }
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: "gearshape.2.fill")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text(summaryTitle)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    if isActiveTail {
+                        ProgressView()
+                            .scaleEffect(0.68)
+                            .tint(agent.tint)
+                    } else {
+                        Image(systemName: "gearshape.2.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(isActiveTail ? "Live · \(summaryTitle)" : summaryTitle)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(isActiveTail ? .primary : .secondary)
+                            .lineLimit(1)
+                        if !isActiveTail, !expanded, let latest = entries.last {
+                            Text(stepSubtitle(for: latest))
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
+                    }
                     Spacer()
                     Image(systemName: expanded ? "chevron.up" : "chevron.down")
                         .font(.caption2.weight(.semibold))
@@ -1123,9 +1170,78 @@ private struct ToolStepGroupView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(Color(.tertiarySystemFill).opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
+                .background(
+                    (isActiveTail ? agent.tint.opacity(0.10) : Color(.tertiarySystemFill).opacity(0.65)),
+                    in: RoundedRectangle(cornerRadius: 12)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(isActiveTail ? agent.tint.opacity(0.28) : Color.clear, lineWidth: 1)
+                )
             }
             .buttonStyle(.plain)
+
+            // Live real-time progress feed for active runs (MCP calls, subagents, shell, reasoning)
+            if isActiveTail && !expanded {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(recentLiveSteps.enumerated()), id: \.element.id) { idx, step in
+                        let isNewest = idx == recentLiveSteps.count - 1
+                        HStack(alignment: .center, spacing: 8) {
+                            Image(systemName: stepIcon(for: step))
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(stepColor(for: step))
+                                .frame(width: 20, height: 20)
+                                .background(stepColor(for: step).opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                HStack(spacing: 5) {
+                                    Text(step.toolName ?? (step.kind == .thinking ? "Reasoning" : "Step"))
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(isNewest ? .primary : .secondary)
+                                        .lineLimit(1)
+                                    if let st = step.status, !st.isEmpty, st != "completed" {
+                                        Text(st)
+                                            .font(.system(size: 9, weight: .semibold))
+                                            .foregroundStyle(stepColor(for: step))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(stepColor(for: step).opacity(0.12), in: Capsule())
+                                    }
+                                }
+                                Text(stepSubtitle(for: step))
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(isNewest ? .secondary : .tertiary)
+                                    .lineLimit(1)
+                            }
+
+                            Spacer(minLength: 4)
+
+                            if let ms = step.timestampMs, ms > 0 {
+                                Text(Date(timeIntervalSince1970: Double(ms) / 1000.0).formatted(date: .omitted, time: .shortened))
+                                    .font(.system(size: 9).monospacedDigit())
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            isNewest ? Color(.secondarySystemBackground) : Color(.secondarySystemBackground).opacity(0.55),
+                            in: RoundedRectangle(cornerRadius: 10)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .stroke(isNewest ? stepColor(for: step).opacity(0.28) : Color.primary.opacity(0.04), lineWidth: 1)
+                        )
+                    }
+                }
+                .padding(.leading, 4)
+                .onTapGesture {
+                    Haptics.selection()
+                    withAnimation(.spring(duration: 0.22)) {
+                        expanded = true
+                    }
+                }
+            }
 
             if !expanded && !groupImages.isEmpty {
                 InlineMediaGalleryStrip(items: groupImages, isUserBubble: false)
@@ -1142,6 +1258,35 @@ private struct ToolStepGroupView: View {
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
+    }
+
+    private func stepSubtitle(for step: TranscriptEntry) -> String {
+        if step.toolName == "ImageView" || step.text.hasPrefix("![") {
+            return RichMessageView.extractAllMediaRefs(from: step.text, maxCount: 1).first?.filename ?? step.text
+        }
+        return step.text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func stepIcon(for step: TranscriptEntry) -> String {
+        if step.kind == .thinking { return "brain.head.profile" }
+        if step.kind == .fileChange { return "doc.badge.gearshape.fill" }
+        let name = (step.toolName ?? "").lowercased()
+        if name.contains("mcp") { return "puzzlepiece.extension.fill" }
+        if name.contains("subagent") { return "person.2.fill" }
+        if name.contains("image") || name.contains("photo") { return "photo.fill" }
+        if name.contains("shell") || name.contains("command") || name.contains("bash") { return "terminal.fill" }
+        if name.contains("web") || name.contains("search") { return "globe" }
+        return "wrench.and.screwdriver.fill"
+    }
+
+    private func stepColor(for step: TranscriptEntry) -> Color {
+        if step.kind == .thinking { return .purple }
+        if step.kind == .fileChange { return .blue }
+        let name = (step.toolName ?? "").lowercased()
+        if name.contains("mcp") { return .cyan }
+        if name.contains("subagent") { return .orange }
+        if name.contains("image") { return .green }
+        return .indigo
     }
 }
 
@@ -1386,6 +1531,12 @@ private struct EntryBubbleView: View {
         if name.contains("shell") || name.contains("command") || name.contains("bash") {
             return "terminal.fill"
         }
+        if name.contains("mcp") {
+            return "puzzlepiece.extension.fill"
+        }
+        if name.contains("subagent") {
+            return "person.2.fill"
+        }
         if name.contains("image") || name.contains("photo") {
             return "photo.fill"
         }
@@ -1405,7 +1556,14 @@ private struct EntryBubbleView: View {
     }
 
     private var toolColor: Color {
-        if (entry.toolName ?? "").lowercased().contains("image") {
+        let name = (entry.toolName ?? "").lowercased()
+        if name.contains("mcp") {
+            return .cyan
+        }
+        if name.contains("subagent") {
+            return .orange
+        }
+        if name.contains("image") {
             return .green
         }
         switch entry.kind {
