@@ -9,10 +9,11 @@ use anyhow::Result;
 use redlander_core::{
     crypto::EncryptedSession,
     protocol::{
-        AgentKind, FileChunkParams, FileReadParams, GitDiffParams, GitStatusParams,
-        SessionArchiveParams, SessionCreateParams, SessionGetParams, SessionListParams,
-        SessionQueueRemoveParams, SessionSendParams, SessionStatus, SessionStreamEvent,
-        SessionTargetParams, WireEnvelope,
+        AgentInteraction, AgentKind, FileChunkParams, FileReadParams, GitDiffParams,
+        GitStatusParams, SessionArchiveParams, SessionCreateParams, SessionDetail,
+        SessionGetParams, SessionListParams, SessionQueueRemoveParams, SessionSendParams,
+        SessionStatus, SessionStreamEvent, SessionTargetParams, TaskStep, TranscriptEntry,
+        WireEnvelope,
     },
 };
 use serde_json::{Value, json};
@@ -26,16 +27,63 @@ use tokio::{
     sync::Mutex,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EntryFingerprint {
+    id: String,
+    text_len: usize,
+    status: Option<String>,
+    output_len: usize,
+    has_interaction: bool,
+}
+
+impl EntryFingerprint {
+    fn from_entry(e: &TranscriptEntry) -> Self {
+        Self {
+            id: e.id.clone(),
+            text_len: e.text.len(),
+            status: e.status.clone(),
+            output_len: e.tool_output.as_ref().map(|s| s.len()).unwrap_or(0),
+            has_interaction: e.interaction.is_some(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PollState {
-    last_entry_id: Option<String>,
-    last_entry_len: usize,
-    last_entry_status: Option<String>,
-    last_entry_output_len: usize,
+    tail_fps: Vec<EntryFingerprint>,
     status: SessionStatus,
     used_tokens: u64,
     change_sig: u64,
     queued_ids: Vec<String>,
+    pending_interaction: Option<AgentInteraction>,
+    live_focus: Option<String>,
+    task_steps: Vec<TaskStep>,
+}
+
+impl PollState {
+    fn from_detail(detail: &SessionDetail, change_sig: u64) -> Self {
+        let tail_start = detail.entries.len().saturating_sub(16);
+        let tail_fps = detail.entries[tail_start..]
+            .iter()
+            .map(EntryFingerprint::from_entry)
+            .collect();
+        let used_tokens = detail
+            .session
+            .context_usage
+            .as_ref()
+            .map(|c| c.used_tokens)
+            .unwrap_or(0);
+        Self {
+            tail_fps,
+            status: detail.session.status,
+            used_tokens,
+            change_sig,
+            queued_ids: detail.queued_prompts.iter().map(|q| q.id.clone()).collect(),
+            pending_interaction: detail.pending_interaction.clone(),
+            live_focus: detail.live_focus.clone(),
+            task_steps: detail.task_steps.clone(),
+        }
+    }
 }
 
 type PollSeenMap = Arc<Mutex<HashMap<(AgentKind, String), PollState>>>;
@@ -86,16 +134,25 @@ where
         }
     });
 
-    // Task 2: Lightweight transcript watcher for subscribed sessions running externally (e.g. desktop AGV/Codex).
-    // Uses a fast metadata fingerprint (`mtime + file_len`) so idle sessions incur near-zero CPU/disk I/O.
+    // Task 2: Adaptive 500ms live transcript, diff, interaction, progress & queue watcher.
+    // Polls at 500ms while active/running/queued for desktop-like responsiveness, and 1.2s when idle
+    // (with fast metadata `change_signature` pre-check so idle sessions use near-zero CPU/I/O).
     let writer_poll = writer.clone();
     let subs_poll = subscriptions.clone();
     let seen_poll = poll_seen.clone();
     let mgr_poll = manager.clone();
     let watch_task = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(1));
         loop {
-            ticker.tick().await;
+            let any_active = {
+                let map = seen_poll.lock().await;
+                map.values().any(|st| {
+                    st.status == SessionStatus::Running
+                        || st.status == SessionStatus::WaitingInput
+                        || !st.queued_ids.is_empty()
+                })
+            };
+            tokio::time::sleep(Duration::from_millis(if any_active { 500 } else { 1200 })).await;
+
             let targets: Vec<(AgentKind, String)> =
                 subs_poll.lock().await.iter().cloned().collect();
             for (agent, sid) in targets {
@@ -107,72 +164,54 @@ where
                     && prev_state.change_sig != 0
                     && change_sig == prev_state.change_sig
                     && prev_state.status != SessionStatus::Running
+                    && prev_state.status != SessionStatus::WaitingInput
                     && prev_state.queued_ids.is_empty()
                 {
                     continue;
                 }
                 if let Ok(detail) = mgr_poll.get_session(agent, &sid, 200).await {
                     let cur_status = detail.session.status;
-                    let cur_used = detail
-                        .session
-                        .context_usage
-                        .as_ref()
-                        .map(|c| c.used_tokens)
-                        .unwrap_or(0);
-                    let cur_last_id = detail.entries.last().map(|e| e.id.clone());
-                    let cur_last_len = detail.entries.last().map(|e| e.text.len()).unwrap_or(0);
-                    let cur_last_status = detail.entries.last().and_then(|e| e.status.clone());
-                    let cur_last_output_len = detail
-                        .entries
-                        .last()
-                        .and_then(|e| e.tool_output.as_ref())
-                        .map(|s| s.len())
-                        .unwrap_or(0);
-                    let cur_queued_ids: Vec<String> =
-                        detail.queued_prompts.iter().map(|q| q.id.clone()).collect();
-                    let next_state = PollState {
-                        last_entry_id: cur_last_id.clone(),
-                        last_entry_len: cur_last_len,
-                        last_entry_status: cur_last_status,
-                        last_entry_output_len: cur_last_output_len,
-                        status: cur_status,
-                        used_tokens: cur_used,
-                        change_sig,
-                        queued_ids: cur_queued_ids.clone(),
-                    };
+                    let next_state = PollState::from_detail(&detail, change_sig);
                     let prev = {
                         let mut map = seen_poll.lock().await;
                         let p = map.get(&(agent, sid.clone())).cloned();
-                        map.insert((agent, sid.clone()), next_state);
+                        map.insert((agent, sid.clone()), next_state.clone());
                         p
                     };
                     if let Some(prev_state) = prev {
-                        // Diff by last seen entry ID (works reliably even when total history > 200 entries!).
-                        let mut to_emit: Vec<&redlander_core::protocol::TranscriptEntry> =
-                            Vec::new();
-                        if let Some(ref prev_id) = prev_state.last_entry_id {
-                            if let Some(pos) = detail.entries.iter().rposition(|e| &e.id == prev_id)
+                        // Diff the last 16 entries (catches parallel tool completions, outputs, and new entries!)
+                        let mut to_emit: Vec<&TranscriptEntry> = Vec::new();
+                        let prev_by_id: HashMap<&str, &EntryFingerprint> = prev_state
+                            .tail_fps
+                            .iter()
+                            .map(|fp| (fp.id.as_str(), fp))
+                            .collect();
+
+                        if let Some(last_prev_id) =
+                            prev_state.tail_fps.last().map(|f| f.id.as_str())
+                        {
+                            if let Some(anchor_pos) =
+                                detail.entries.iter().rposition(|e| e.id == last_prev_id)
                             {
-                                let last_e = &detail.entries[pos];
-                                let last_out_len =
-                                    last_e.tool_output.as_ref().map(|s| s.len()).unwrap_or(0);
-                                if last_e.text.len() != prev_state.last_entry_len
-                                    || last_e.status != prev_state.last_entry_status
-                                    || last_out_len != prev_state.last_entry_output_len
-                                {
-                                    to_emit.push(last_e);
+                                let scan_start = anchor_pos.saturating_sub(15);
+                                for entry in &detail.entries[scan_start..=anchor_pos] {
+                                    let cur_fp = EntryFingerprint::from_entry(entry);
+                                    if let Some(old_fp) = prev_by_id.get(entry.id.as_str())
+                                        && *old_fp != &cur_fp
+                                    {
+                                        to_emit.push(entry);
+                                    }
                                 }
-                                for entry in &detail.entries[(pos + 1)..] {
+                                for entry in &detail.entries[(anchor_pos + 1)..] {
                                     to_emit.push(entry);
                                 }
                             } else if !detail.entries.is_empty() {
-                                // More than 200 entries arrived since last poll; emit the latest tail.
                                 let start = detail.entries.len().saturating_sub(12);
                                 for entry in &detail.entries[start..] {
                                     to_emit.push(entry);
                                 }
                             }
-                        } else {
+                        } else if !detail.entries.is_empty() {
                             let start = detail.entries.len().saturating_sub(12);
                             for entry in &detail.entries[start..] {
                                 to_emit.push(entry);
@@ -182,19 +221,42 @@ where
                         let transitioned_to_idle = prev_state.status == SessionStatus::Running
                             && cur_status == SessionStatus::Idle;
 
-                        if cur_queued_ids != prev_state.queued_ids {
-                            let ev = SessionStreamEvent {
-                                agent,
-                                session_id: sid.clone(),
-                                run_id: None,
-                                event_type: "queue.updated".into(),
-                                entry: None,
-                                delta_text: None,
-                                status: Some(cur_status),
-                                error: None,
-                                context_usage: detail.session.context_usage.clone(),
-                                queued_prompts: Some(detail.queued_prompts.clone()),
-                            };
+                        if next_state.queued_ids != prev_state.queued_ids {
+                            let mut ev = SessionStreamEvent::simple(agent, &sid, "queue.updated");
+                            ev.status = Some(cur_status);
+                            ev.context_usage = detail.session.context_usage.clone();
+                            ev.queued_prompts = Some(detail.queued_prompts.clone());
+                            if let Ok(env) = WireEnvelope::event("session.event", &ev) {
+                                let mut w = writer_poll.lock().await;
+                                if w.write_json(&env).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+
+                        if next_state.pending_interaction != prev_state.pending_interaction {
+                            let mut ev =
+                                SessionStreamEvent::simple(agent, &sid, "interaction.updated");
+                            ev.status = Some(cur_status);
+                            ev.context_usage = detail.session.context_usage.clone();
+                            ev.pending_interaction = detail.pending_interaction.clone();
+                            if let Ok(env) = WireEnvelope::event("session.event", &ev) {
+                                let mut w = writer_poll.lock().await;
+                                if w.write_json(&env).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+
+                        if next_state.live_focus != prev_state.live_focus
+                            || next_state.task_steps != prev_state.task_steps
+                        {
+                            let mut ev =
+                                SessionStreamEvent::simple(agent, &sid, "progress.updated");
+                            ev.status = Some(cur_status);
+                            ev.context_usage = detail.session.context_usage.clone();
+                            ev.live_focus = detail.live_focus.clone();
+                            ev.task_steps = Some(detail.task_steps.clone());
                             if let Ok(env) = WireEnvelope::event("session.event", &ev) {
                                 let mut w = writer_poll.lock().await;
                                 if w.write_json(&env).await.is_err() {
@@ -205,18 +267,10 @@ where
 
                         if !to_emit.is_empty() {
                             for entry in to_emit {
-                                let ev = SessionStreamEvent {
-                                    agent,
-                                    session_id: sid.clone(),
-                                    run_id: None,
-                                    event_type: "entry".into(),
-                                    entry: Some(entry.clone()),
-                                    delta_text: None,
-                                    status: Some(cur_status),
-                                    error: None,
-                                    context_usage: detail.session.context_usage.clone(),
-                                    queued_prompts: None,
-                                };
+                                let mut ev = SessionStreamEvent::simple(agent, &sid, "entry");
+                                ev.entry = Some(entry.clone());
+                                ev.status = Some(cur_status);
+                                ev.context_usage = detail.session.context_usage.clone();
                                 if let Ok(env) = WireEnvelope::event("session.event", &ev) {
                                     let mut w = writer_poll.lock().await;
                                     if w.write_json(&env).await.is_err() {
@@ -225,18 +279,9 @@ where
                                 }
                             }
                             if transitioned_to_idle {
-                                let ev = SessionStreamEvent {
-                                    agent,
-                                    session_id: sid.clone(),
-                                    run_id: None,
-                                    event_type: "completed".into(),
-                                    entry: None,
-                                    delta_text: None,
-                                    status: Some(SessionStatus::Idle),
-                                    error: None,
-                                    context_usage: detail.session.context_usage.clone(),
-                                    queued_prompts: None,
-                                };
+                                let mut ev = SessionStreamEvent::simple(agent, &sid, "completed");
+                                ev.status = Some(SessionStatus::Idle);
+                                ev.context_usage = detail.session.context_usage.clone();
                                 if let Ok(env) = WireEnvelope::event("session.event", &ev) {
                                     let mut w = writer_poll.lock().await;
                                     if w.write_json(&env).await.is_err() {
@@ -245,18 +290,9 @@ where
                                 }
                             }
                         } else if transitioned_to_idle {
-                            let ev = SessionStreamEvent {
-                                agent,
-                                session_id: sid.clone(),
-                                run_id: None,
-                                event_type: "completed".into(),
-                                entry: None,
-                                delta_text: None,
-                                status: Some(SessionStatus::Idle),
-                                error: None,
-                                context_usage: detail.session.context_usage.clone(),
-                                queued_prompts: None,
-                            };
+                            let mut ev = SessionStreamEvent::simple(agent, &sid, "completed");
+                            ev.status = Some(SessionStatus::Idle);
+                            ev.context_usage = detail.session.context_usage.clone();
                             if let Ok(env) = WireEnvelope::event("session.event", &ev) {
                                 let mut w = writer_poll.lock().await;
                                 if w.write_json(&env).await.is_err() {
@@ -264,20 +300,11 @@ where
                                 }
                             }
                         } else if cur_status != prev_state.status
-                            || cur_used != prev_state.used_tokens
+                            || next_state.used_tokens != prev_state.used_tokens
                         {
-                            let ev = SessionStreamEvent {
-                                agent,
-                                session_id: sid.clone(),
-                                run_id: None,
-                                event_type: "status".into(),
-                                entry: None,
-                                delta_text: None,
-                                status: Some(cur_status),
-                                error: None,
-                                context_usage: detail.session.context_usage.clone(),
-                                queued_prompts: None,
-                            };
+                            let mut ev = SessionStreamEvent::simple(agent, &sid, "status");
+                            ev.status = Some(cur_status);
+                            ev.context_usage = detail.session.context_usage.clone();
                             if let Ok(env) = WireEnvelope::event("session.event", &ev) {
                                 let mut w = writer_poll.lock().await;
                                 if w.write_json(&env).await.is_err() {
@@ -390,12 +417,6 @@ async fn dispatch(
                     .session_change_signature(p.agent, &p.session_id)
                     .await;
                 let mut detail = manager.get_session(p.agent, &p.session_id, p.limit).await?;
-                let used = detail
-                    .session
-                    .context_usage
-                    .as_ref()
-                    .map(|c| c.used_tokens)
-                    .unwrap_or(0);
                 if p.subscribe {
                     subscriptions
                         .lock()
@@ -405,21 +426,7 @@ async fn dispatch(
                 }
                 poll_seen.lock().await.insert(
                     (p.agent, p.session_id),
-                    PollState {
-                        last_entry_id: detail.entries.last().map(|e| e.id.clone()),
-                        last_entry_len: detail.entries.last().map(|e| e.text.len()).unwrap_or(0),
-                        last_entry_status: detail.entries.last().and_then(|e| e.status.clone()),
-                        last_entry_output_len: detail
-                            .entries
-                            .last()
-                            .and_then(|e| e.tool_output.as_ref())
-                            .map(|s| s.len())
-                            .unwrap_or(0),
-                        status: detail.session.status,
-                        used_tokens: used,
-                        change_sig: sig,
-                        queued_ids: detail.queued_prompts.iter().map(|q| q.id.clone()).collect(),
-                    },
+                    PollState::from_detail(&detail, sig),
                 );
                 Ok(serde_json::to_value(detail)?)
             }
@@ -440,37 +447,9 @@ async fn dispatch(
                     let sig = manager
                         .session_change_signature(p.agent, &p.session_id)
                         .await;
-                    let used = detail
-                        .session
-                        .context_usage
-                        .as_ref()
-                        .map(|c| c.used_tokens)
-                        .unwrap_or(0);
                     poll_seen.lock().await.insert(
                         (p.agent, p.session_id),
-                        PollState {
-                            last_entry_id: detail.entries.last().map(|e| e.id.clone()),
-                            last_entry_len: detail
-                                .entries
-                                .last()
-                                .map(|e| e.text.len())
-                                .unwrap_or(0),
-                            last_entry_status: detail.entries.last().and_then(|e| e.status.clone()),
-                            last_entry_output_len: detail
-                                .entries
-                                .last()
-                                .and_then(|e| e.tool_output.as_ref())
-                                .map(|s| s.len())
-                                .unwrap_or(0),
-                            status: detail.session.status,
-                            used_tokens: used,
-                            change_sig: sig,
-                            queued_ids: detail
-                                .queued_prompts
-                                .iter()
-                                .map(|q| q.id.clone())
-                                .collect(),
-                        },
+                        PollState::from_detail(&detail, sig),
                     );
                 }
                 Ok(json!({ "subscribed": true }))
@@ -494,14 +473,14 @@ async fn dispatch(
                 poll_seen.lock().await.insert(
                     key,
                     PollState {
-                        last_entry_id: None,
-                        last_entry_len: 0,
-                        last_entry_status: None,
-                        last_entry_output_len: 0,
+                        tail_fps: Vec::new(),
                         status: SessionStatus::Running,
                         used_tokens: 0,
                         change_sig: 0,
                         queued_ids: Vec::new(),
+                        pending_interaction: None,
+                        live_focus: None,
+                        task_steps: Vec::new(),
                     },
                 );
                 Ok(serde_json::to_value(res)?)

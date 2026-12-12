@@ -18,6 +18,8 @@ struct ConversationView: View {
     @State private var didInitialScroll = false
     @State private var showInspectorSheet = false
     @State private var showWorkspaceExplorer = false
+    @State private var workspaceInitialTab: WorkspaceExplorerSheet.ExplorerTab = .git
+    @State private var liveGitStatus: GitStatusResult? = nil
     @State private var showNewSessionSheet = false
     @State private var newSessionAgent: AgentKind? = nil
     @State private var newSessionCwd: String? = nil
@@ -34,6 +36,36 @@ struct ConversationView: View {
 
     private var activeModel: String? {
         store.effectiveModel(for: session)
+    }
+
+    private var activeEffort: String? {
+        store.effectiveEffort(for: session)
+    }
+
+    private var activePermissionMode: String? {
+        store.effectivePermissionMode(for: session)
+    }
+
+    private var switchableSessions: [AgentSession] {
+        store.sessions
+            .filter { !($0.id == session.id && $0.agent == session.agent) }
+            .sorted { lhs, rhs in
+                let lp = lhs.status == .waitingInput ? 0 : (lhs.status == .running ? 1 : 2)
+                let rp = rhs.status == .waitingInput ? 0 : (rhs.status == .running ? 1 : 2)
+                if lp != rp { return lp < rp }
+                return lhs.updatedAtMs > rhs.updatedAtMs
+            }
+            .prefix(10)
+            .map { $0 }
+    }
+
+    private var sessionArtifactCount: Int {
+        var count = 0
+        for e in store.entries {
+            if e.kind == .fileChange { count += 1 }
+            else if e.toolName == "ImageGen" || e.toolName == "ImageView" || e.interaction?.artifactPath != nil { count += 1 }
+        }
+        return count
     }
 
     private var availableModels: [AgentModelOption] {
@@ -87,6 +119,15 @@ struct ConversationView: View {
     var body: some View {
         VStack(spacing: 0) {
             agentTelemetryHeader
+
+            if !store.taskSteps.isEmpty || (session.status == .running && !(store.liveFocus ?? "").isEmpty) {
+                TaskChecklistBanner(
+                    steps: store.taskSteps,
+                    liveFocus: store.liveFocus,
+                    isRunning: session.status == .running,
+                    tint: session.agent.tint
+                )
+            }
 
             if !store.connectionState.isConnected {
                 reconnectBanner
@@ -169,48 +210,115 @@ struct ConversationView: View {
             Divider()
             agentComposerDock
         }
-        .navigationTitle(session.title.isEmpty ? session.agent.displayName : session.title)
         .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(item: $pushedNewSession) { created in
-            ConversationView(initialSession: created, skipInitialFetch: true)
+            ConversationView(initialSession: created, skipInitialFetch: false)
         }
         .toolbar {
+            ToolbarItem(placement: .principal) {
+                Menu {
+                    if !switchableSessions.isEmpty {
+                        Section("Switch Active / Recent Session") {
+                            ForEach(switchableSessions) { target in
+                                Button {
+                                    Haptics.selection()
+                                    didInitialScroll = false
+                                    liveGitStatus = nil
+                                    Task {
+                                        await store.openSession(target)
+                                        await refreshGitBadge(cwd: target.cwd)
+                                    }
+                                } label: {
+                                    let statusIcon = target.status == .waitingInput
+                                        ? "hand.raised.fill"
+                                        : (target.status == .running ? "bolt.fill" : target.agent.iconName)
+                                    Label(
+                                        "[\(target.agent.shortBadge)] \(target.title)",
+                                        systemImage: statusIcon
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Section {
+                        Button {
+                            Haptics.impact(.light)
+                            newSessionAgent = session.agent
+                            newSessionCwd = session.cwd
+                            showNewSessionSheet = true
+                        } label: {
+                            Label("New Session in Workspace", systemImage: "plus.bubble")
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(session.title.isEmpty ? session.agent.displayName : session.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: 210)
+                }
+            }
+
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if !session.cwd.isEmpty {
+                Button {
+                    Haptics.impact(.light)
+                    workspaceInitialTab = session.cwd.isEmpty ? .session : (liveGitStatus?.isRepo == true && !(liveGitStatus?.files.isEmpty ?? true) ? .git : .session)
+                    showWorkspaceExplorer = true
+                } label: {
+                    Image(systemName: "doc.text.magnifyingglass")
+                }
+                .accessibilityLabel("Review Diffs, Artifacts & Files")
+
+                Menu {
+                    Button {
+                        Haptics.selection()
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showAllToolDetails.toggle()
+                        }
+                    } label: {
+                        Label(
+                            showAllToolDetails ? "Compact Tool Steps" : "Expand All Tool Steps",
+                            systemImage: showAllToolDetails ? "rectangle.compress.vertical" : "rectangle.expand.vertical"
+                        )
+                    }
                     Button {
                         Haptics.impact(.light)
-                        showWorkspaceExplorer = true
+                        showInspectorSheet = true
                     } label: {
-                        Image(systemName: "folder.badge.gearshape")
+                        Label("Models, Context & Quota", systemImage: "slider.horizontal.3")
                     }
-                    .accessibilityLabel("Workspace Git & Files")
-                }
-
-                Button {
-                    Haptics.selection()
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        showAllToolDetails.toggle()
+                    Button {
+                        Haptics.impact(.light)
+                        Task {
+                            await store.openSession(session)
+                            await refreshGitBadge(cwd: session.cwd)
+                        }
+                    } label: {
+                        Label("Refresh Transcript", systemImage: "arrow.clockwise")
+                    }
+                    if !session.cwd.isEmpty {
+                        Button {
+                            UIPasteboard.general.string = session.cwd
+                            Haptics.notify(.success)
+                        } label: {
+                            Label("Copy Workspace Path", systemImage: "folder")
+                        }
+                    }
+                    Button {
+                        UIPasteboard.general.string = session.id
+                        Haptics.notify(.success)
+                    } label: {
+                        Label("Copy Session ID", systemImage: "number")
                     }
                 } label: {
-                    Image(systemName: showAllToolDetails ? "list.bullet.rectangle.portrait.fill" : "sparkles.rectangle.stack")
+                    Image(systemName: "ellipsis.circle")
                 }
-                .accessibilityLabel(showAllToolDetails ? "Compact Tool Steps" : "Expand All Tool Steps")
-
-                Button {
-                    Haptics.impact(.light)
-                    showInspectorSheet = true
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
-                }
-                .accessibilityLabel("Context, Model & Quota Inspector")
-
-                Button {
-                    Haptics.impact(.light)
-                    Task { await store.openSession(session) }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .accessibilityLabel("Refresh Session")
+                .accessibilityLabel("Session Options")
             }
         }
         .sheet(isPresented: $showInspectorSheet) {
@@ -228,7 +336,11 @@ struct ConversationView: View {
             )
         }
         .sheet(isPresented: $showWorkspaceExplorer) {
-            WorkspaceExplorerSheet(initialCwd: session.cwd)
+            WorkspaceExplorerSheet(
+                initialCwd: session.cwd,
+                sessionEntries: store.entries,
+                initialTab: workspaceInitialTab
+            )
         }
         .sheet(isPresented: $showNewSessionSheet) {
             NewSessionSheet(
@@ -312,86 +424,147 @@ struct ConversationView: View {
             if !skipInitialFetch {
                 await store.openSession(initialSession)
             }
+            await refreshGitBadge(cwd: session.cwd)
+        }
+        .onChange(of: session.status) { oldStatus, newStatus in
+            if oldStatus == .running && newStatus == .idle {
+                Task { await refreshGitBadge(cwd: session.cwd) }
+            }
         }
         .onDisappear {
             Task { await store.closeActiveSession() }
         }
     }
 
-    // MARK: - Top Telemetry Strip (Agent + Workspace + Context Gauge + Route)
+    private func refreshGitBadge(cwd: String) async {
+        guard !cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              store.connectionState.isConnected
+        else { return }
+        if let st = try? await store.fetchGitStatus(cwd: cwd) {
+            liveGitStatus = st
+        }
+    }
+
+    // MARK: - Top Telemetry Strip (Agent + Live Git + Artifacts + Context Gauge + Route)
 
     private var agentTelemetryHeader: some View {
-        HStack(spacing: 8) {
-            Label(session.agent.shortBadge, systemImage: session.agent.iconName)
-                .font(.caption2.weight(.semibold))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(session.agent.tint.opacity(0.15), in: Capsule())
-                .foregroundStyle(session.agent.tint)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 7) {
+                Label(session.agent.shortBadge, systemImage: session.agent.iconName)
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(session.agent.tint.opacity(0.15), in: Capsule())
+                    .foregroundStyle(session.agent.tint)
 
-            if !session.cwd.isEmpty {
-                Button {
-                    Haptics.impact(.light)
-                    showWorkspaceExplorer = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "folder.fill")
-                            .font(.caption2)
-                            .foregroundStyle(.blue)
-                        Text(session.shortCwd)
-                            .font(.caption2.monospaced())
+                if let git = liveGitStatus, git.isRepo {
+                    Button {
+                        Haptics.impact(.light)
+                        workspaceInitialTab = .git
+                        showWorkspaceExplorer = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.triangle.branch")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(git.files.isEmpty ? Color.secondary : Color.purple)
+                            Text(git.branch.isEmpty ? "git" : git.branch)
+                                .font(.caption2.monospaced().weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            if !git.files.isEmpty {
+                                Text("\(git.files.count)")
+                                    .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.purple, in: Capsule())
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            (git.files.isEmpty ? Color(.tertiarySystemFill) : Color.purple.opacity(0.12)),
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                } else if !session.cwd.isEmpty {
+                    Button {
+                        Haptics.impact(.light)
+                        workspaceInitialTab = .files
+                        showWorkspaceExplorer = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "folder.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.blue)
+                            Text(session.shortCwd)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3.5)
+                        .background(Color(.tertiarySystemFill).opacity(0.8), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if sessionArtifactCount > 0 {
+                    Button {
+                        Haptics.impact(.light)
+                        workspaceInitialTab = .session
+                        showWorkspaceExplorer = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "photo.stack.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.teal)
+                            Text("\(sessionArtifactCount)")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.teal)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3.5)
+                        .background(Color.teal.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                // Interactive Context Length Pill
+                if let ctx = session.contextUsage, ctx.usedTokens > 0 {
+                    Button {
+                        Haptics.impact(.light)
+                        showInspectorSheet = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            ContextRingIcon(fraction: ctx.usageFraction ?? 0.1, color: ctx.meterColor)
+                            Text(ctx.percentInt.map { "\(TokenFormatter.compact(ctx.usedTokens)) · \($0)%" } ?? TokenFormatter.compact(ctx.usedTokens))
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(ctx.meterColor)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3.5)
+                        .background(ctx.meterColor.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if case let .connected(ms, route) = store.connectionState {
+                    HStack(spacing: 3) {
+                        Image(systemName: route.isLAN ? "bolt.fill" : "cloud.fill")
+                            .font(.system(size: 9))
+                            .foregroundStyle(route.isLAN ? .green : .blue)
+                        Text("\(ms)ms")
+                            .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 8, weight: .bold))
-                            .foregroundStyle(.tertiary)
                     }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3.5)
-                    .background(Color(.tertiarySystemFill).opacity(0.8), in: Capsule())
-                }
-                .buttonStyle(.plain)
-            } else {
-                Label(session.shortCwd, systemImage: "folder.fill")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 4)
-
-            // Interactive Context Length Pill
-            if let ctx = session.contextUsage, ctx.usedTokens > 0 {
-                Button {
-                    Haptics.impact(.light)
-                    showInspectorSheet = true
-                } label: {
-                    HStack(spacing: 4) {
-                        ContextRingIcon(fraction: ctx.usageFraction ?? 0.1, color: ctx.meterColor)
-                        Text(ctx.percentInt.map { "\(TokenFormatter.compact(ctx.usedTokens)) · \($0)%" } ?? TokenFormatter.compact(ctx.usedTokens))
-                            .font(.caption2.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(ctx.meterColor)
-                    }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3.5)
-                    .background(ctx.meterColor.opacity(0.12), in: Capsule())
-                }
-                .buttonStyle(.plain)
-            }
-
-            if case let .connected(ms, route) = store.connectionState {
-                HStack(spacing: 3) {
-                    Image(systemName: route.isLAN ? "bolt.fill" : "cloud.fill")
-                        .font(.system(size: 9))
-                        .foregroundStyle(route.isLAN ? .green : .blue)
-                    Text("\(ms)ms")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
                 }
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
         .background(.ultraThinMaterial)
         .overlay(alignment: .bottom) {
             Divider()
@@ -514,6 +687,9 @@ struct ConversationView: View {
     // MARK: - Transcript Scroll Area
 
     private var liveWorkingLabel: String {
+        if let focus = store.liveFocus, !focus.isEmpty {
+            return focus
+        }
         if let last = store.entries.last,
            last.kind == .toolCall || last.kind == .toolResult || last.kind == .fileChange || last.kind == .thinking
         {
@@ -610,6 +786,15 @@ struct ConversationView: View {
                                         },
                                         onCancelRun: {
                                             Task { await store.cancelActiveRun() }
+                                        },
+                                        onOpenSubagent: { childId, title in
+                                            Haptics.impact(.light)
+                                            pushedNewSession = store.resolveSubagentSession(
+                                                agent: session.agent,
+                                                threadId: childId,
+                                                title: title,
+                                                cwd: session.cwd
+                                            )
                                         }
                                     )
                                         .id(entry.id)
@@ -618,7 +803,19 @@ struct ConversationView: View {
                                         entries: items,
                                         agent: session.agent,
                                         isActiveTail: gid == lastGroupId,
-                                        onSelectText: { text in selectableText = text }
+                                        onSelectText: { text in selectableText = text },
+                                        onOpenFile: { path in
+                                            openedFileLink = RemoteFileTarget(path: path, startLine: nil, endLine: nil)
+                                        },
+                                        onOpenSubagent: { childId, title in
+                                            Haptics.impact(.light)
+                                            pushedNewSession = store.resolveSubagentSession(
+                                                agent: session.agent,
+                                                threadId: childId,
+                                                title: title,
+                                                cwd: session.cwd
+                                            )
+                                        }
                                     )
                                         .id(gid)
                                 }
@@ -803,7 +1000,85 @@ struct ConversationView: View {
                         .foregroundStyle(session.agent.tint)
                     }
 
-                    // 2. Credits / Quota Pill
+                    // 2. Reasoning Effort Picker (Codex & CodeBuddy)
+                    if session.agent == .codex || session.agent == .codebuddy {
+                        Menu {
+                            Button {
+                                Haptics.selection()
+                                store.setEffortOverride(nil, for: session)
+                            } label: {
+                                if activeEffort == nil {
+                                    Label("Default Effort", systemImage: "checkmark")
+                                } else {
+                                    Text("Default Effort")
+                                }
+                            }
+                            ForEach(["low", "medium", "high", "xhigh"], id: \.self) { level in
+                                Button {
+                                    Haptics.selection()
+                                    store.setEffortOverride(level, for: session)
+                                } label: {
+                                    let label = level == "xhigh" ? "Extra High" : level.capitalized
+                                    if activeEffort == level {
+                                        Label(label, systemImage: "checkmark")
+                                    } else {
+                                        Text(label)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "brain")
+                                    .font(.caption2)
+                                Text(activeEffort?.uppercased() ?? "Effort")
+                                    .font(.caption2.weight(.semibold))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5.5)
+                            .background(
+                                activeEffort != nil ? Color.purple.opacity(0.14) : Color(.tertiarySystemFill),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(activeEffort != nil ? .purple : .primary)
+                        }
+                    }
+
+                    // 2b. Mode Picker (CodeBuddy Auto / Plan)
+                    if session.agent == .codebuddy {
+                        Menu {
+                            ForEach([("auto", "Auto"), ("plan", "Plan Mode"), ("default", "Default")], id: \.0) { val, title in
+                                Button {
+                                    Haptics.selection()
+                                    store.setPermissionModeOverride(val == "default" ? nil : val, for: session)
+                                } label: {
+                                    let selected = (val == "default" && activePermissionMode == nil) || activePermissionMode == val
+                                    if selected {
+                                        Label(title, systemImage: "checkmark")
+                                    } else {
+                                        Text(title)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: activePermissionMode == "plan" ? "list.bullet.clipboard" : "bolt.shield")
+                                    .font(.caption2)
+                                Text(activePermissionMode == "plan" ? "Plan" : "Auto")
+                                    .font(.caption2.weight(.semibold))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5.5)
+                            .background(
+                                activePermissionMode == "plan" ? Color.orange.opacity(0.15) : Color(.tertiarySystemFill),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(activePermissionMode == "plan" ? .orange : .primary)
+                        }
+                    }
+
+                    // 3. Credits / Quota Pill
                     if let quota = runtimeQuota, let badge = quota.compactBadgeText {
                         Button {
                             Haptics.impact(.light)
@@ -1177,6 +1452,8 @@ private struct ToolStepGroupView: View {
     let agent: AgentKind
     var isActiveTail: Bool = false
     var onSelectText: ((String) -> Void)? = nil
+    var onOpenFile: ((String) -> Void)? = nil
+    var onOpenSubagent: ((String, String) -> Void)? = nil
 
     @State private var expanded = false
 
@@ -1334,7 +1611,13 @@ private struct ToolStepGroupView: View {
             if expanded {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(entries) { entry in
-                        EntryBubbleView(entry: entry, agent: agent, onSelectText: onSelectText)
+                        EntryBubbleView(
+                            entry: entry,
+                            agent: agent,
+                            onSelectText: onSelectText,
+                            onOpenArtifact: onOpenFile,
+                            onOpenSubagent: onOpenSubagent
+                        )
                     }
                 }
                 .padding(.leading, 8)
@@ -1381,6 +1664,7 @@ private struct EntryBubbleView: View {
     var onOpenArtifact: ((String) -> Void)? = nil
     var onFocusComposer: (() -> Void)? = nil
     var onCancelRun: (() -> Void)? = nil
+    var onOpenSubagent: ((String, String) -> Void)? = nil
 
     @State private var expanded = false
     @State private var copied = false
@@ -1547,7 +1831,29 @@ private struct EntryBubbleView: View {
                     if !toolMedia.isEmpty {
                         InlineMediaGalleryStrip(items: toolMedia, isUserBubble: false)
                     }
-                    if let args = entry.toolArgs, !args.isEmpty {
+                    if let subThreadId = subagentChildThreadId, let onOpenSubagent {
+                        Button {
+                            onOpenSubagent(subThreadId, entry.text)
+                        } label: {
+                            Label("Open Subagent Thread", systemImage: "arrow.up.right.square.fill")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+                    } else if let openablePath = openableFilePath, let onOpenArtifact {
+                        Button {
+                            Haptics.selection()
+                            onOpenArtifact(openablePath)
+                        } label: {
+                            Label("Open File: \((openablePath as NSString).lastPathComponent)", systemImage: "doc.text.magnifyingglass")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    if let args = entry.toolArgs, !args.isEmpty, subagentChildThreadId == nil {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("INPUT")
                                 .font(.caption2.weight(.bold))
@@ -1597,7 +1903,23 @@ private struct EntryBubbleView: View {
                             .lineLimit(2)
                     }
                     Spacer()
-                    if let status = entry.status, !status.isEmpty {
+                    if let subThreadId = subagentChildThreadId, let onOpenSubagent {
+                        Button {
+                            onOpenSubagent(subThreadId, entry.text)
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text("Inspect")
+                                Image(systemName: "arrow.up.right")
+                                    .font(.system(size: 9, weight: .bold))
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.orange.opacity(0.16), in: Capsule())
+                            .foregroundStyle(.orange)
+                        }
+                        .buttonStyle(.plain)
+                    } else if let status = entry.status, !status.isEmpty {
                         Text(status)
                             .font(.caption2.weight(.medium))
                             .padding(.horizontal, 6)
@@ -1630,6 +1952,31 @@ private struct EntryBubbleView: View {
                 Spacer()
             }
         }
+    }
+
+    private var subagentChildThreadId: String? {
+        guard (entry.toolName ?? "") == "Subagent",
+              let raw = entry.toolArgs?.trimmingCharacters(in: .whitespacesAndNewlines),
+              raw.count >= 16,
+              !raw.hasPrefix("{"),
+              !raw.contains(" ")
+        else { return nil }
+        return raw
+    }
+
+    private var openableFilePath: String? {
+        guard let raw = entry.toolArgs?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              !raw.contains("\n")
+        else { return nil }
+        let chars = Array(raw)
+        let isWin = chars.count >= 3 && chars[0].isLetter && chars[1] == ":" && (chars[2] == "/" || chars[2] == "\\")
+        if (raw.hasPrefix("/") || isWin),
+           (entry.kind == .fileChange || ["Read", "Edit", "Write", "read_file", "edit_file", "write_file"].contains(entry.toolName ?? ""))
+        {
+            return raw
+        }
+        return nil
     }
 
     private var toolIcon: String {
@@ -2008,5 +2355,114 @@ private struct AgentInteractionCardView: View {
             }
         }
         return lines.joined(separator: "\n")
+    }
+}
+
+// MARK: - Live Task Checklist & Focus Banner (Desktop Progress Parity)
+
+private struct TaskChecklistBanner: View {
+    let steps: [TaskStep]
+    let liveFocus: String?
+    let isRunning: Bool
+    let tint: Color
+
+    @State private var expanded = false
+
+    private var doneCount: Int {
+        steps.filter(\.isDone).count
+    }
+
+    private var activeTitle: String {
+        if let f = liveFocus, !f.isEmpty { return f }
+        if let active = steps.first(where: \.isInProgress) { return active.title }
+        if let next = steps.first(where: { !$0.isDone && !$0.isSkipped }) { return next.title }
+        return steps.last?.title ?? "Completed"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                guard !steps.isEmpty else { return }
+                Haptics.selection()
+                withAnimation(.spring(duration: 0.22)) {
+                    expanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    if isRunning {
+                        ProgressView()
+                            .scaleEffect(0.65)
+                            .frame(width: 14, height: 14)
+                    } else {
+                        Image(systemName: doneCount == steps.count && !steps.isEmpty ? "checkmark.circle.fill" : "checklist")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(doneCount == steps.count && !steps.isEmpty ? .green : tint)
+                    }
+
+                    if !steps.isEmpty {
+                        Text("\(doneCount)/\(steps.count)")
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(doneCount == steps.count ? .green : tint)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background((doneCount == steps.count ? Color.green : tint).opacity(0.14), in: Capsule())
+                    }
+
+                    Text(activeTitle)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    if !steps.isEmpty {
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+            }
+            .buttonStyle(.plain)
+
+            if expanded && !steps.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(Array(steps.enumerated()), id: \.offset) { _, step in
+                        HStack(alignment: .top, spacing: 7) {
+                            Image(systemName: icon(for: step))
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(color(for: step))
+                                .padding(.top, 1)
+                            Text(step.title)
+                                .font(.caption)
+                                .foregroundStyle(step.isDone || step.isSkipped ? .secondary : .primary)
+                                .strikethrough(step.isSkipped)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .background(Color(.secondarySystemBackground).opacity(0.75))
+        .overlay(alignment: .bottom) { Divider() }
+    }
+
+    private func icon(for step: TaskStep) -> String {
+        if step.isDone { return "checkmark.circle.fill" }
+        if step.isInProgress { return "circle.inset.filled" }
+        if step.isFailed { return "xmark.circle.fill" }
+        if step.isSkipped { return "minus.circle" }
+        return "circle"
+    }
+
+    private func color(for step: TaskStep) -> Color {
+        if step.isDone { return .green }
+        if step.isInProgress { return .orange }
+        if step.isFailed { return .red }
+        return .secondary
     }
 }

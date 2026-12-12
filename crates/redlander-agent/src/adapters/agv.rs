@@ -16,7 +16,7 @@ use base64::{Engine, engine::general_purpose};
 use redlander_core::protocol::{
     AgentInteraction, AgentKind, AgentModelOption, AgentQuotaInfo, AgentRuntimeInfo, AgentSession,
     ContextUsageInfo, EntryKind, InteractionOption, InteractionQuestion, QueuedPrompt,
-    SessionDetail, SessionStatus, SessionStreamEvent, TranscriptEntry,
+    SessionDetail, SessionStatus, SessionStreamEvent, TaskStep, TranscriptEntry,
 };
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
@@ -673,12 +673,17 @@ pub fn list_sessions(
             } else {
                 read_transcript_telemetry(&id)
             };
-            let queued_count = if !archived
-                && matches!(status, SessionStatus::Running | SessionStatus::WaitingInput)
-            {
+            let is_active = !archived
+                && matches!(status, SessionStatus::Running | SessionStatus::WaitingInput);
+            let queued_count = if is_active {
                 list_native_queue(&id).len()
             } else {
                 0
+            };
+            let live_focus = if is_active {
+                read_latest_focus_fast(&id)
+            } else {
+                None
             };
 
             Ok(AgentSession {
@@ -701,6 +706,7 @@ pub fn list_sessions(
                 source: Some("antigravity".into()),
                 queued_count,
                 archived,
+                live_focus,
             })
         })?;
 
@@ -750,6 +756,11 @@ pub fn list_sessions(
             source: Some("antigravity".into()),
             queued_count: 0,
             archived: m.archived,
+            live_focus: if m.running {
+                read_latest_focus_fast(id)
+            } else {
+                None
+            },
         });
     }
 
@@ -1089,6 +1100,7 @@ fn get_session_meta(
                 source: Some("antigravity".into()),
                 queued_count: 0,
                 archived,
+                live_focus: None,
             })
         })
     {
@@ -1124,6 +1136,7 @@ fn get_session_meta(
             source: Some("antigravity".into()),
             queued_count: 0,
             archived: m.archived,
+            live_focus: None,
         }
     })
 }
@@ -1150,6 +1163,7 @@ pub fn get_session(
         source: Some("antigravity".into()),
         queued_count: 0,
         archived: remote_meta.get(session_id).is_some_and(|m| m.archived),
+        live_focus: None,
     });
 
     if session.model.is_none() || session.context_usage.is_none() {
@@ -1163,11 +1177,14 @@ pub fn get_session(
     }
 
     let path = transcript_path(session_id)?;
-    let mut entries = Vec::new();
+    let mut entries: Vec<TranscriptEntry> = Vec::new();
     let mut last_planner_calls: Vec<(String, Value)> = Vec::new();
+    let mut pending_tool_entry_indices: Vec<Option<usize>> = Vec::new();
     let mut results_after_last_planner: usize = 0;
     let mut user_after_last_planner = false;
     let mut last_step_ts_ms: i64 = 0;
+    let mut live_focus: Option<String> = None;
+    let mut task_steps: Vec<TaskStep> = Vec::new();
 
     let mut process_line = |line: &str| {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
@@ -1181,9 +1198,11 @@ pub fn get_session(
         {
             last_step_ts_ms = last_step_ts_ms.max(ts);
         }
-        match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+        let step_type = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        match step_type {
             "PLANNER_RESPONSE" => {
                 last_planner_calls.clear();
+                pending_tool_entry_indices.clear();
                 results_after_last_planner = 0;
                 user_after_last_planner = false;
                 if let Some(calls) = v.get("tool_calls").and_then(|x| x.as_array()) {
@@ -1198,15 +1217,76 @@ pub fn get_session(
                             .or_else(|| call.get("args"))
                             .cloned()
                             .unwrap_or(Value::Null);
+                        if name == "update_focus"
+                            && let Some(f) = arg_str(&args, "focus")
+                        {
+                            live_focus = Some(f);
+                        } else if name == "update_steps" {
+                            let parsed = parse_agv_task_steps(&args);
+                            if !parsed.is_empty() {
+                                if let Some(active) =
+                                    parsed.iter().find(|s| s.status == "in_progress")
+                                    && live_focus.is_none()
+                                {
+                                    live_focus = Some(active.title.clone());
+                                }
+                                task_steps = parsed;
+                            }
+                        }
                         last_planner_calls.push((name, args));
                     }
                 }
+                let parsed = parse_agv_step(&v, &mut pending_tool_entry_indices, entries.len());
+                entries.extend(parsed);
             }
             "GENERIC" => {
+                let result_idx = results_after_last_planner;
                 results_after_last_planner = results_after_last_planner.saturating_add(1);
+                let cleaned = v
+                    .get("content")
+                    .and_then(|x| x.as_str())
+                    .map(strip_agv_tool_boilerplate)
+                    .unwrap_or_default();
+                let is_err = cleaned.starts_with("Encountered error")
+                    || (cleaned.contains("Command exited with code ")
+                        && !cleaned.contains("Command exited with code 0"));
+
+                if let Some(slot) = pending_tool_entry_indices.get(result_idx).copied() {
+                    if let Some(entry_idx) = slot
+                        && let Some(target_entry) = entries.get_mut(entry_idx)
+                    {
+                        target_entry.status =
+                            Some(if is_err { "error" } else { "completed" }.into());
+                        if !cleaned.is_empty() {
+                            if target_entry.kind == EntryKind::FileChange {
+                                if is_err {
+                                    let prev = target_entry.tool_output.take().unwrap_or_default();
+                                    target_entry.tool_output = Some(truncate_str(
+                                        &format!("{prev}\n\n[error]\n{cleaned}"),
+                                        4000,
+                                    ));
+                                }
+                            } else {
+                                target_entry.tool_output = Some(truncate_str(&cleaned, 3000));
+                            }
+                        }
+                    }
+                    // Paired (or silent meta tool result like update_focus/update_steps): no orphan card.
+                    return;
+                }
+                entries.extend(parse_agv_step(
+                    &v,
+                    &mut pending_tool_entry_indices,
+                    entries.len(),
+                ));
             }
             "USER_INPUT" => {
                 user_after_last_planner = true;
+                entries.extend(parse_agv_step(
+                    &v,
+                    &mut pending_tool_entry_indices,
+                    entries.len(),
+                ));
             }
             "SYSTEM_MESSAGE"
                 if v.get("content")
@@ -1215,10 +1295,20 @@ pub fn get_session(
                     .is_some() =>
             {
                 user_after_last_planner = true;
+                entries.extend(parse_agv_step(
+                    &v,
+                    &mut pending_tool_entry_indices,
+                    entries.len(),
+                ));
             }
-            _ => {}
+            _ => {
+                entries.extend(parse_agv_step(
+                    &v,
+                    &mut pending_tool_entry_indices,
+                    entries.len(),
+                ));
+            }
         }
-        entries.extend(parse_agv_step(&v));
     };
 
     if path.exists() && limit > 0 {
@@ -1292,6 +1382,14 @@ pub fn get_session(
     let native_queued = list_native_queue(session_id);
     session.queued_count = native_queued.len();
     session.message_count = entries.len();
+    let effective_focus = if session.status == SessionStatus::Running
+        || session.status == SessionStatus::WaitingInput
+    {
+        live_focus
+    } else {
+        None
+    };
+    session.live_focus = effective_focus.clone();
     Ok(SessionDetail {
         session,
         entries,
@@ -1299,6 +1397,8 @@ pub fn get_session(
         subscribed: false,
         has_more,
         pending_interaction,
+        live_focus: effective_focus,
+        task_steps,
     })
 }
 
@@ -1594,7 +1694,189 @@ fn has_pending_interaction_fast(session_id: &str) -> bool {
     last_ts_ms > 0 && now_ms.saturating_sub(last_ts_ms) >= agv_stall_threshold_ms(unreturned)
 }
 
-pub fn parse_agv_step(v: &Value) -> Vec<TranscriptEntry> {
+fn parse_agv_task_steps(args: &Value) -> Vec<TaskStep> {
+    let Some(raw) = args.get("steps") else {
+        return Vec::new();
+    };
+    let parsed = unwrap_json_val(raw);
+    let Some(arr) = parsed.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let title = item
+            .get("title")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let status = item
+            .get("status")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .unwrap_or("pending");
+        if let Some(t) = title {
+            out.push(TaskStep {
+                title: t.to_owned(),
+                status: status.to_owned(),
+            });
+        }
+    }
+    out
+}
+
+/// Fast tail scan to extract the latest `update_focus` label for running AGV sessions in `list_sessions`.
+fn read_latest_focus_fast(session_id: &str) -> Option<String> {
+    let path = transcript_path(session_id).ok()?;
+    let tail = read_tail_str(&path, 64 * 1024)?;
+    for line in tail.lines().rev() {
+        if !line.contains("\"update_focus\"") && !line.contains("\"update_steps\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if let Some(calls) = v.get("tool_calls").and_then(|x| x.as_array()) {
+            for call in calls.iter().rev() {
+                let name = call.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                let args = call
+                    .get("arguments")
+                    .or_else(|| call.get("args"))
+                    .unwrap_or(&Value::Null);
+                if name == "update_focus"
+                    && let Some(f) = arg_str(args, "focus")
+                {
+                    return Some(f);
+                }
+                if name == "update_steps" {
+                    let steps = parse_agv_task_steps(args);
+                    if let Some(active) = steps.into_iter().find(|s| s.status == "in_progress") {
+                        return Some(active.title);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Build a unified diff string (`- old` / `+ new`) and `(added, removed)` line counts from AGV `edit_file` / `write_file`.
+fn build_agv_file_change_entry(
+    id: String,
+    name: &str,
+    raw_args: &Value,
+    status: Option<String>,
+    ts_ms: Option<i64>,
+    model: Option<String>,
+) -> Option<TranscriptEntry> {
+    let path = arg_str(raw_args, "Path")?;
+    let short_name = path.replace('\\', "/");
+    let display_path = short_name
+        .rsplit('/')
+        .take(2)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("/");
+
+    if name == "write_file" {
+        let content = arg_str(raw_args, "Content").unwrap_or_default();
+        let line_count = content.lines().count();
+        let mut diff = format!("--- /dev/null\n+++ {path}\n@@ -0,0 +1,{line_count} @@\n");
+        for l in content.lines().take(80) {
+            diff.push('+');
+            diff.push_str(l);
+            diff.push('\n');
+        }
+        if line_count > 80 {
+            diff.push_str(&format!("… (+{} more lines)\n", line_count - 80));
+        }
+        return Some(TranscriptEntry {
+            id,
+            kind: EntryKind::FileChange,
+            text: format!("[write] {display_path} (+{line_count})"),
+            tool_name: Some("Write".into()),
+            tool_args: Some(path),
+            tool_output: Some(truncate_str(&diff, 4000)),
+            status,
+            timestamp_ms: ts_ms,
+            model,
+            interaction: None,
+        });
+    }
+
+    // edit_file: supports either `Edits` array or single `Target` / `Replacement`
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    if let Some(raw_edits) = raw_args.get("Edits") {
+        let parsed = unwrap_json_val(raw_edits);
+        if let Some(arr) = parsed.as_array() {
+            for e in arr {
+                let target = e
+                    .get("Target")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                let repl = e
+                    .get("Replacement")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                if !target.is_empty() || !repl.is_empty() {
+                    pairs.push((target, repl));
+                }
+            }
+        }
+    }
+    if pairs.is_empty() {
+        let target = arg_str(raw_args, "Target").unwrap_or_default();
+        let repl = arg_str(raw_args, "Replacement").unwrap_or_default();
+        if !target.is_empty() || !repl.is_empty() {
+            pairs.push((target, repl));
+        }
+    }
+
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let mut diff = format!("--- {path}\n+++ {path}\n");
+    for (idx, (old, new)) in pairs.iter().enumerate() {
+        diff.push_str(&format!("@@ edit {} @@\n", idx + 1));
+        for l in old.lines() {
+            removed += 1;
+            if diff.len() < 3600 {
+                diff.push('-');
+                diff.push_str(l);
+                diff.push('\n');
+            }
+        }
+        for l in new.lines() {
+            added += 1;
+            if diff.len() < 3800 {
+                diff.push('+');
+                diff.push_str(l);
+                diff.push('\n');
+            }
+        }
+    }
+
+    Some(TranscriptEntry {
+        id,
+        kind: EntryKind::FileChange,
+        text: format!("[edit] {display_path} (+{added} -{removed})"),
+        tool_name: Some("Edit".into()),
+        tool_args: Some(path),
+        tool_output: Some(truncate_str(&diff, 4000)),
+        status,
+        timestamp_ms: ts_ms,
+        model,
+        interaction: None,
+    })
+}
+
+pub fn parse_agv_step(
+    v: &Value,
+    pending_tool_indices: &mut Vec<Option<usize>>,
+    base_entry_len: usize,
+) -> Vec<TranscriptEntry> {
     let mut out = Vec::new();
     let step_idx = v
         .get("step_index")
@@ -1708,6 +1990,11 @@ pub fn parse_agv_step(v: &Value) -> Vec<TranscriptEntry> {
                         .cloned()
                         .unwrap_or(Value::Null);
 
+                    if name == "update_focus" || name == "update_steps" {
+                        pending_tool_indices.push(None);
+                        continue;
+                    }
+
                     if name == "ask_question"
                         && let Some(inter) = build_agv_question_interaction(&raw_args)
                     {
@@ -1730,6 +2017,7 @@ pub fn parse_agv_step(v: &Value) -> Vec<TranscriptEntry> {
                             model: model.clone(),
                             interaction: Some(inter),
                         });
+                        pending_tool_indices.push(None);
                         continue;
                     }
 
@@ -1762,25 +2050,108 @@ pub fn parse_agv_step(v: &Value) -> Vec<TranscriptEntry> {
                             model: model.clone(),
                             interaction: Some(inter),
                         });
+                        pending_tool_indices.push(None);
                         continue;
                     }
 
-                    let args_str =
-                        (!raw_args.is_null()).then(|| truncate_str(&raw_args.to_string(), 1500));
-                    let summary_text = describe_agv_tool_call(&name, &raw_args);
+                    if matches!(name.as_str(), "write_file" | "edit_file")
+                        && let Some(fc_entry) = build_agv_file_change_entry(
+                            format!("agv-step-{step_idx}-tool-{i}"),
+                            &name,
+                            &raw_args,
+                            Some("running".into()),
+                            ts_ms,
+                            model.clone(),
+                        )
+                    {
+                        let idx = base_entry_len + out.len();
+                        out.push(fc_entry);
+                        pending_tool_indices.push(Some(idx));
+                        continue;
+                    }
+
+                    let (friendly_tool, summary_text, clean_args) = match name.as_str() {
+                        "run_command" => {
+                            let cmd_line = arg_str(&raw_args, "CommandLine");
+                            let sum = arg_str(&raw_args, "toolSummary")
+                                .or_else(|| cmd_line.as_deref().map(|c| compact_title(c, 96)))
+                                .unwrap_or_else(|| "run_command".into());
+                            (
+                                "Shell".to_owned(),
+                                sum,
+                                cmd_line.map(|c| truncate_str(&c, 1500)),
+                            )
+                        }
+                        "read_file" => {
+                            let p = arg_str(&raw_args, "Path").unwrap_or_else(|| "file".into());
+                            let short = p.replace('\\', "/");
+                            let fname = short.rsplit('/').next().unwrap_or(&p);
+                            let range = match (
+                                arg_str(&raw_args, "StartLine"),
+                                arg_str(&raw_args, "EndLine"),
+                            ) {
+                                (Some(s), Some(e)) => format!(" (L{s}-L{e})"),
+                                (Some(s), None) => format!(" (L{s}+)"),
+                                _ => String::new(),
+                            };
+                            ("Read".to_owned(), format!("{fname}{range}"), Some(p))
+                        }
+                        "search_web" => (
+                            "WebSearch".to_owned(),
+                            arg_str(&raw_args, "query").unwrap_or_else(|| "Web Search".into()),
+                            arg_str(&raw_args, "query"),
+                        ),
+                        "invoke_subagent" => (
+                            "Subagent".to_owned(),
+                            describe_agv_tool_call(&name, &raw_args),
+                            arg_str(&raw_args, "Prompt").map(|s| truncate_str(&s, 800)),
+                        ),
+                        _ => (
+                            name.clone(),
+                            describe_agv_tool_call(&name, &raw_args),
+                            (!raw_args.is_null())
+                                .then(|| truncate_str(&raw_args.to_string(), 1200)),
+                        ),
+                    };
+
+                    let idx = base_entry_len + out.len();
                     out.push(TranscriptEntry {
                         id: format!("agv-step-{step_idx}-tool-{i}"),
                         kind: EntryKind::ToolCall,
                         text: summary_text,
-                        tool_name: Some(name),
-                        tool_args: args_str,
+                        tool_name: Some(friendly_tool),
+                        tool_args: clean_args,
                         tool_output: None,
-                        status: status.clone(),
+                        status: Some("running".into()),
                         timestamp_ms: ts_ms,
                         model: model.clone(),
                         interaction: None,
                     });
+                    pending_tool_indices.push(Some(idx));
                 }
+            }
+        }
+        "ERROR_MESSAGE" => {
+            let err_text = v
+                .get("error")
+                .or_else(|| v.get("content"))
+                .or_else(|| v.get("message"))
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(err) = err_text {
+                out.push(TranscriptEntry {
+                    id: format!("agv-step-{step_idx}-error"),
+                    kind: EntryKind::Error,
+                    text: truncate_str(err, 600),
+                    tool_name: None,
+                    tool_args: None,
+                    tool_output: None,
+                    status,
+                    timestamp_ms: ts_ms,
+                    model,
+                    interaction: None,
+                });
             }
         }
         "SYSTEM_MESSAGE" => {
@@ -1934,6 +2305,9 @@ pub async fn create_conversation(
             error: None,
             context_usage: None,
             queued_prompts: None,
+            pending_interaction: None,
+            live_focus: None,
+            task_steps: None,
         });
         return Ok(id);
     }
@@ -1964,6 +2338,9 @@ pub async fn create_conversation(
                         error: None,
                         context_usage: None,
                         queued_prompts: None,
+                        pending_interaction: None,
+                        live_focus: None,
+                        task_steps: None,
                     });
                 }
             }
@@ -1979,6 +2356,9 @@ pub async fn create_conversation(
                 error: None,
                 context_usage: None,
                 queued_prompts: None,
+                pending_interaction: None,
+                live_focus: None,
+                task_steps: None,
             });
         });
         return Ok(session_id);
@@ -2051,6 +2431,9 @@ pub async fn send_message(
         error: None,
         context_usage: None,
         queued_prompts: None,
+        pending_interaction: None,
+        live_focus: None,
+        task_steps: None,
     });
     Ok(())
 }

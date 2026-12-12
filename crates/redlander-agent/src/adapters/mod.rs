@@ -469,6 +469,9 @@ impl AgentManager {
             error: None,
             context_usage: None,
             queued_prompts: Some(items),
+            pending_interaction: None,
+            live_focus: None,
+            task_steps: None,
         });
     }
 
@@ -600,6 +603,8 @@ impl AgentManager {
             prompt: item.prompt,
             cwd: None,
             model: item.model,
+            effort: None,
+            permission_mode: None,
             queue_if_busy: false,
             attachments: item.attachments,
         })
@@ -647,6 +652,8 @@ impl AgentManager {
                                 prompt: item.prompt,
                                 cwd: None,
                                 model: item.model,
+                                effort: None,
+                                permission_mode: None,
                                 queue_if_busy: false,
                                 attachments: item.attachments,
                             })
@@ -716,6 +723,8 @@ impl AgentManager {
                     prompt: item.prompt,
                     cwd: None,
                     model: item.model,
+                    effort: None,
+                    permission_mode: None,
                     queue_if_busy: false,
                     attachments: item.attachments,
                 })
@@ -755,6 +764,7 @@ impl AgentManager {
                     &params.cwd,
                     &effective_prompt,
                     params.model.as_deref(),
+                    params.effort.as_deref(),
                     &image_paths,
                 )?;
                 let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -774,6 +784,9 @@ impl AgentManager {
                     error: None,
                     context_usage: None,
                     queued_prompts: None,
+                    pending_interaction: None,
+                    live_focus: None,
+                    task_steps: None,
                 });
 
                 let mgr = self.clone();
@@ -838,8 +851,14 @@ impl AgentManager {
 
             AgentKind::Codebuddy => {
                 let pending_id = format!("pending-{run_id}");
-                let spawned =
-                    codebuddy::spawn_run(None, &params.cwd, params.model.as_deref(), &upload_dirs)?;
+                let spawned = codebuddy::spawn_run(
+                    None,
+                    &params.cwd,
+                    params.model.as_deref(),
+                    params.effort.as_deref(),
+                    params.permission_mode.as_deref(),
+                    &upload_dirs,
+                )?;
                 let (cancel_tx, cancel_rx) = oneshot::channel();
                 self.active_runs
                     .lock()
@@ -861,6 +880,9 @@ impl AgentManager {
                     error: None,
                     context_usage: None,
                     queued_prompts: None,
+                    pending_interaction: None,
+                    live_focus: None,
+                    task_steps: None,
                 });
 
                 let mgr = self.clone();
@@ -1028,6 +1050,9 @@ impl AgentManager {
                         error: None,
                         context_usage: None,
                         queued_prompts: None,
+                        pending_interaction: None,
+                        live_focus: None,
+                        task_steps: None,
                     });
                     return Ok(SessionRunResult {
                         session_id: params.session_id,
@@ -1095,6 +1120,9 @@ impl AgentManager {
                     error: None,
                     context_usage: None,
                     queued_prompts: None,
+                    pending_interaction: None,
+                    live_focus: None,
+                    task_steps: None,
                 });
                 Ok(SessionRunResult {
                     session_id: params.session_id,
@@ -1220,6 +1248,9 @@ impl AgentManager {
                 error: None,
                 context_usage: None,
                 queued_prompts: None,
+                pending_interaction: None,
+                live_focus: None,
+                task_steps: None,
             });
 
             let child = codex::spawn_run(
@@ -1227,6 +1258,7 @@ impl AgentManager {
                 &cwd,
                 &effective_prompt,
                 model.as_deref(),
+                None,
                 &image_paths,
             )?;
             let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -1324,6 +1356,9 @@ impl AgentManager {
                 error: None,
                 context_usage: None,
                 queued_prompts: None,
+                pending_interaction: None,
+                live_focus: None,
+                task_steps: None,
             });
 
             match params.agent {
@@ -1363,6 +1398,7 @@ impl AgentManager {
                         &cwd,
                         &effective_prompt,
                         params.model.as_deref(),
+                        params.effort.as_deref(),
                         &image_paths,
                     )?;
                     let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -1416,6 +1452,8 @@ impl AgentManager {
                         Some(&params.session_id),
                         &cwd,
                         params.model.as_deref(),
+                        params.effort.as_deref(),
+                        params.permission_mode.as_deref(),
                         &upload_dirs,
                     )?;
                     let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -1598,6 +1636,9 @@ impl AgentManager {
             error: None,
             context_usage: None,
             queued_prompts: None,
+            pending_interaction: None,
+            live_focus: None,
+            task_steps: None,
         });
         Ok(stopped)
     }

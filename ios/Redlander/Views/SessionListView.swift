@@ -6,6 +6,8 @@ struct SessionListView: View {
 
     @State private var selectedFilter: AgentKind? = nil
     @State private var showArchivedOnly = false
+    @State private var groupByWorkspace = false
+    @State private var showAgentCockpit = false
     @State private var searchText: String = ""
     @State private var newSessionAgent: AgentKind? = nil
     @State private var showNewSessionSheet = false
@@ -29,12 +31,50 @@ struct SessionListView: View {
                 || session.preview.lowercased().contains(q)
                 || session.cwd.lowercased().contains(q)
                 || (session.model?.lowercased().contains(q) ?? false)
+                || (session.liveFocus?.lowercased().contains(q) ?? false)
                 || session.agent.displayName.lowercased().contains(q)
         }
     }
 
+    /// Pinned at the very top so waiting/running/queued agents are immediately at thumb height.
+    private var activeAttentionSessions: [AgentSession] {
+        guard !showArchivedOnly else { return [] }
+        return filteredSessions
+            .filter { $0.status == .waitingInput || $0.status == .running || $0.queuedCount > 0 }
+            .sorted { lhs, rhs in
+                let lp = lhs.status == .waitingInput ? 0 : (lhs.status == .running ? 1 : 2)
+                let rp = rhs.status == .waitingInput ? 0 : (rhs.status == .running ? 1 : 2)
+                if lp != rp { return lp < rp }
+                return lhs.updatedAtMs > rhs.updatedAtMs
+            }
+    }
+
+    private var inactiveFilteredSessions: [AgentSession] {
+        if showArchivedOnly || activeAttentionSessions.isEmpty {
+            return filteredSessions
+        }
+        let activeIds = Set(activeAttentionSessions.map { "\($0.agent.rawValue):\($0.id)" })
+        return filteredSessions.filter { !activeIds.contains("\($0.agent.rawValue):\($0.id)") }
+    }
+
+    private var workspaceGroups: [(workspace: String, label: String, sessions: [AgentSession])] {
+        var grouped: [String: [AgentSession]] = [:]
+        for s in inactiveFilteredSessions {
+            let key = s.cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "~" : s.cwd
+            grouped[key, default: []].append(s)
+        }
+        return grouped.map { key, list in
+            let sorted = list.sorted { $0.updatedAtMs > $1.updatedAtMs }
+            let norm = key.replacingOccurrences(of: "\\", with: "/")
+            let parts = norm.split(separator: "/")
+            let label = parts.count >= 2 ? parts.suffix(2).joined(separator: "/") : key
+            return (workspace: key, label: label, sessions: sorted)
+        }
+        .sorted { ($0.sessions.first?.updatedAtMs ?? 0) > ($1.sessions.first?.updatedAtMs ?? 0) }
+    }
+
     private var runningCount: Int {
-        store.sessions.filter { $0.status == .running }.count
+        store.sessions.filter { $0.status == .running || $0.status == .waitingInput }.count
     }
 
     private func count(for agent: AgentKind?) -> Int {
@@ -47,11 +87,15 @@ struct SessionListView: View {
             List {
                 connectionDashboardSection
 
-                if let overview = store.hostOverview {
+                if showAgentCockpit, let overview = store.hostOverview {
                     agentCockpitSection(overview: overview)
                 }
 
                 filterSection
+
+                if !activeAttentionSessions.isEmpty {
+                    activeAttentionSection
+                }
 
                 sessionsSection
             }
@@ -130,18 +174,26 @@ struct SessionListView: View {
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
-                    Haptics.impact(.light)
-                    Task {
-                        if showArchivedOnly {
-                            await store.loadArchivedSessions()
-                        } else {
-                            await store.refreshSessions()
-                        }
+                    Haptics.selection()
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showAgentCockpit.toggle()
                     }
                 } label: {
-                    Image(systemName: "arrow.clockwise")
+                    Image(systemName: showAgentCockpit ? "gauge.with.dots.needle.67percent" : "gauge.with.dots.needle.33percent")
+                        .foregroundStyle(showAgentCockpit ? Color.accentColor : Color.primary)
                 }
-                .disabled(!store.connectionState.isConnected)
+                .accessibilityLabel("Toggle Agents & Quota")
+
+                Button {
+                    Haptics.selection()
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        groupByWorkspace.toggle()
+                    }
+                } label: {
+                    Image(systemName: groupByWorkspace ? "folder.fill" : "list.bullet")
+                        .foregroundStyle(groupByWorkspace ? Color.accentColor : Color.primary)
+                }
+                .accessibilityLabel(groupByWorkspace ? "Sort by Recent" : "Group by Workspace")
 
                 Button {
                     Haptics.impact(.light)
@@ -176,12 +228,15 @@ struct SessionListView: View {
                 await store.refreshSessionsSilently()
             }
         }
-        .task(id: "\(runningCount)-\(store.connectionState.isConnected)") {
-            guard runningCount > 0, store.connectionState.isConnected else { return }
-            while !Task.isCancelled && runningCount > 0 && store.connectionState.isConnected {
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
+        .task(id: "\(runningCount > 0)-\(store.connectionState.isConnected)") {
+            guard store.connectionState.isConnected else { return }
+            while !Task.isCancelled && store.connectionState.isConnected {
+                let intervalNs: UInt64 = runningCount > 0 ? 3_500_000_000 : 10_000_000_000
+                try? await Task.sleep(nanoseconds: intervalNs)
                 if Task.isCancelled { break }
-                await store.refreshSessionsSilently()
+                if !showArchivedOnly {
+                    await store.refreshSessionsSilently()
+                }
             }
         }
     }
@@ -440,106 +495,156 @@ struct SessionListView: View {
         }
     }
 
-    // MARK: - Sessions List
+    // MARK: - Pinned Active & Needs-Input Section
 
-    private var sessionsSection: some View {
+    private var activeAttentionSection: some View {
         Section {
-            if (showArchivedOnly ? store.isLoadingArchived : store.isLoadingSessions) && filteredSessions.isEmpty {
-                HStack {
-                    Spacer()
-                    ProgressView(showArchivedOnly ? "Loading archived sessions…" : "Syncing agent sessions…")
-                    Spacer()
-                }
-                .padding(.vertical, 24)
-            } else if filteredSessions.isEmpty {
-                ContentUnavailableView(
-                    showArchivedOnly ? "No Archived Sessions" : "No Active Sessions",
-                    systemImage: showArchivedOnly ? "archivebox" : "tray",
-                    description: Text(
-                        showArchivedOnly
-                            ? "Archived Codex, Antigravity, and CodeBuddy sessions appear here and can be restored with one tap."
-                            : "Showing sessions from the last 30 days. Tap New Session to launch a Codex, Antigravity, or CodeBuddy task."
-                    )
-                )
-                .listRowBackground(Color.clear)
-            } else {
-                ForEach(filteredSessions) { session in
-                    NavigationLink(value: session) {
-                        SessionRowView(
-                            session: session,
-                            onRestore: session.archived ? {
-                                Haptics.impact(.medium)
-                                Task { _ = await store.setSessionArchived(session, archived: false) }
-                            } : nil
-                        )
-                    }
-                    .contextMenu {
-                        if session.status == .running {
-                            Button(role: .destructive) {
-                                Haptics.notify(.warning)
-                                Task { await store.cancelRun(for: session) }
-                            } label: {
-                                Label("Stop Run", systemImage: "stop.circle.fill")
-                            }
-                        }
-                        if session.archived {
-                            Button {
-                                Haptics.impact(.medium)
-                                Task { _ = await store.setSessionArchived(session, archived: false) }
-                            } label: {
-                                Label("Restore Session", systemImage: "arrow.uturn.backward.circle.fill")
-                            }
-                        } else {
-                            Button {
-                                Haptics.impact(.medium)
-                                Task { _ = await store.setSessionArchived(session, archived: true) }
-                            } label: {
-                                Label("Archive Session", systemImage: "archivebox.fill")
-                            }
-                        }
-                    }
-                    .swipeActions(edge: .trailing, allowsFullSwipe: session.archived) {
-                        if session.archived {
-                            Button {
-                                Haptics.impact(.medium)
-                                Task { _ = await store.setSessionArchived(session, archived: false) }
-                            } label: {
-                                Label("Restore", systemImage: "arrow.uturn.backward.circle.fill")
-                            }
-                            .tint(.green)
-                        } else {
-                            Button {
-                                Haptics.impact(.medium)
-                                Task { _ = await store.setSessionArchived(session, archived: true) }
-                            } label: {
-                                Label("Archive", systemImage: "archivebox.fill")
-                            }
-                            .tint(.orange)
-                        }
-                    }
-                }
+            ForEach(activeAttentionSessions) { session in
+                sessionRowLink(for: session)
             }
         } header: {
-            HStack {
-                Text(showArchivedOnly ? "Archived Sessions (\(filteredSessions.count))" : "Sessions (\(filteredSessions.count))")
-                Spacer()
-                if showArchivedOnly ? store.isLoadingArchived : store.isLoadingSessions {
-                    ProgressView().scaleEffect(0.75)
+            HStack(spacing: 6) {
+                Image(systemName: "bolt.circle.fill")
+                    .foregroundStyle(.orange)
+                Text("Active & Needs Input (\(activeAttentionSessions.count))")
+                    .foregroundStyle(.orange)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sessionRowLink(for session: AgentSession) -> some View {
+        NavigationLink(value: session) {
+            SessionRowView(
+                session: session,
+                onRestore: session.archived ? {
+                    Haptics.impact(.medium)
+                    Task { _ = await store.setSessionArchived(session, archived: false) }
+                } : nil
+            )
+        }
+        .contextMenu {
+            if session.status == .running {
+                Button(role: .destructive) {
+                    Haptics.notify(.warning)
+                    Task { await store.cancelRun(for: session) }
+                } label: {
+                    Label("Stop Run", systemImage: "stop.circle.fill")
                 }
             }
-        } footer: {
-            if showArchivedOnly {
-                Text("Swipe left or tap Restore on any archived session to return it to your active list.")
+            if session.archived {
+                Button {
+                    Haptics.impact(.medium)
+                    Task { _ = await store.setSessionArchived(session, archived: false) }
+                } label: {
+                    Label("Restore Session", systemImage: "arrow.uturn.backward.circle.fill")
+                }
             } else {
-                HStack {
-                    Text(store.includeOlderSessions ? "Showing all history" : "Active within last 30 days")
-                    Spacer()
-                    Button(store.includeOlderSessions ? "Recent 30d only" : "Show older") {
-                        Haptics.selection()
-                        store.includeOlderSessions.toggle()
-                        Task { await store.refreshSessions() }
+                Button {
+                    Haptics.impact(.medium)
+                    Task { _ = await store.setSessionArchived(session, archived: true) }
+                } label: {
+                    Label("Archive Session", systemImage: "archivebox.fill")
+                }
+            }
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: session.archived) {
+            if session.archived {
+                Button {
+                    Haptics.impact(.medium)
+                    Task { _ = await store.setSessionArchived(session, archived: false) }
+                } label: {
+                    Label("Restore", systemImage: "arrow.uturn.backward.circle.fill")
+                }
+                .tint(.green)
+            } else {
+                Button {
+                    Haptics.impact(.medium)
+                    Task { _ = await store.setSessionArchived(session, archived: true) }
+                } label: {
+                    Label("Archive", systemImage: "archivebox.fill")
+                }
+                .tint(.orange)
+            }
+        }
+    }
+
+    // MARK: - Sessions List
+
+    @ViewBuilder
+    private var sessionsSection: some View {
+        if groupByWorkspace && !showArchivedOnly && !inactiveFilteredSessions.isEmpty {
+            ForEach(workspaceGroups, id: \.workspace) { group in
+                Section {
+                    ForEach(group.sessions) { session in
+                        sessionRowLink(for: session)
                     }
-                    .font(.caption2.weight(.semibold))
+                } header: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "folder.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.blue)
+                        Text(group.label)
+                            .font(.caption.monospaced().weight(.semibold))
+                            .textCase(nil)
+                        Spacer()
+                        Text("\(group.sessions.count)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        } else {
+            Section {
+                if (showArchivedOnly ? store.isLoadingArchived : store.isLoadingSessions) && filteredSessions.isEmpty {
+                    HStack {
+                        Spacer()
+                        ProgressView(showArchivedOnly ? "Loading archived sessions…" : "Syncing agent sessions…")
+                        Spacer()
+                    }
+                    .padding(.vertical, 24)
+                } else if filteredSessions.isEmpty {
+                    ContentUnavailableView(
+                        showArchivedOnly ? "No Archived Sessions" : "No Active Sessions",
+                        systemImage: showArchivedOnly ? "archivebox" : "tray",
+                        description: Text(
+                            showArchivedOnly
+                                ? "Archived Codex, Antigravity, and CodeBuddy sessions appear here and can be restored with one tap."
+                                : "Showing sessions from the last 30 days. Tap New Session to launch a Codex, Antigravity, or CodeBuddy task."
+                        )
+                    )
+                    .listRowBackground(Color.clear)
+                } else {
+                    ForEach(inactiveFilteredSessions) { session in
+                        sessionRowLink(for: session)
+                    }
+                }
+            } header: {
+                HStack {
+                    Text(
+                        showArchivedOnly
+                            ? "Archived Sessions (\(filteredSessions.count))"
+                            : (activeAttentionSessions.isEmpty ? "Sessions (\(filteredSessions.count))" : "Recent (\(inactiveFilteredSessions.count))")
+                    )
+                    Spacer()
+                    if showArchivedOnly ? store.isLoadingArchived : store.isLoadingSessions {
+                        ProgressView().scaleEffect(0.75)
+                    }
+                }
+            } footer: {
+                if showArchivedOnly {
+                    Text("Swipe left or tap Restore on any archived session to return it to your active list.")
+                } else {
+                    HStack {
+                        Text(store.includeOlderSessions ? "Showing all history" : "Active within last 30 days")
+                        Spacer()
+                        Button(store.includeOlderSessions ? "Recent 30d only" : "Show older") {
+                            Haptics.selection()
+                            store.includeOlderSessions.toggle()
+                            Task { await store.refreshSessions() }
+                        }
+                        .font(.caption2.weight(.semibold))
+                    }
                 }
             }
         }
@@ -839,12 +944,24 @@ private struct SessionRowView: View {
                     }
                 }
 
-                // Title & Preview
+                // Title & Live Focus / Preview
                 Text(session.title.isEmpty ? session.id : session.title)
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(2)
 
-                if !session.preview.isEmpty && session.preview != session.title {
+                if let focus = session.liveFocus, !focus.isEmpty,
+                   session.status == .running || session.status == .waitingInput
+                {
+                    HStack(spacing: 5) {
+                        Image(systemName: "waveform.path.ecg")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.orange)
+                        Text(focus)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.orange)
+                            .lineLimit(1)
+                    }
+                } else if !session.preview.isEmpty && session.preview != session.title {
                     Text(session.preview)
                         .font(.caption)
                         .foregroundStyle(.secondary)

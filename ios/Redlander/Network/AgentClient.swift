@@ -810,6 +810,8 @@ actor AgentClient {
         cwd: String,
         prompt: String,
         model: String? = nil,
+        effort: String? = nil,
+        permissionMode: String? = nil,
         attachments: [AttachmentPayload] = []
     ) async throws -> SessionRunResult {
         var params: [String: Any] = [
@@ -819,6 +821,12 @@ actor AgentClient {
         ]
         if let model, !model.isEmpty {
             params["model"] = model
+        }
+        if let effort, !effort.isEmpty {
+            params["effort"] = effort
+        }
+        if let permissionMode, !permissionMode.isEmpty {
+            params["permission_mode"] = permissionMode
         }
         if !attachments.isEmpty {
             params["attachments"] = attachments.map(\.dictionary)
@@ -832,6 +840,8 @@ actor AgentClient {
         prompt: String,
         cwd: String? = nil,
         model: String? = nil,
+        effort: String? = nil,
+        permissionMode: String? = nil,
         queueIfBusy: Bool = false,
         attachments: [AttachmentPayload] = []
     ) async throws -> SessionRunResult {
@@ -843,6 +853,8 @@ actor AgentClient {
         ]
         if let cwd, !cwd.isEmpty { params["cwd"] = cwd }
         if let model, !model.isEmpty { params["model"] = model }
+        if let effort, !effort.isEmpty { params["effort"] = effort }
+        if let permissionMode, !permissionMode.isEmpty { params["permission_mode"] = permissionMode }
         if !attachments.isEmpty {
             params["attachments"] = attachments.map(\.dictionary)
         }

@@ -1,14 +1,17 @@
 import SwiftUI
 
-/// Interactive Workspace Git Diff & Remote File Tree Explorer accessible directly from any conversation.
+/// Interactive Workspace Git Diff, Session Artifacts/Media & Remote File Tree Explorer.
 struct WorkspaceExplorerSheet: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
 
     let initialCwd: String
+    var sessionEntries: [TranscriptEntry] = []
+    var initialTab: ExplorerTab = .git
 
     enum ExplorerTab: String, CaseIterable, Identifiable {
         case git = "Git"
+        case session = "Artifacts"
         case files = "Files"
         var id: String { rawValue }
     }
@@ -66,9 +69,12 @@ struct WorkspaceExplorerSheet: View {
                 Divider()
 
                 Group {
-                    if selectedTab == .git {
+                    switch selectedTab {
+                    case .git:
                         gitTabBody
-                    } else {
+                    case .session:
+                        sessionArtifactsTabBody
+                    case .files:
                         filesTabBody
                     }
                 }
@@ -111,15 +117,20 @@ struct WorkspaceExplorerSheet: View {
             }
         }
         .task {
+            selectedTab = initialTab
             if dirStack.isEmpty && !initialCwd.isEmpty {
                 dirStack = [initialCwd]
             }
-            async let g: Void = loadGitStatus()
-            async let d: Void = loadDirectory(initialCwd)
-            _ = await (g, d)
-            // If this workspace isn't a git repo, automatically land on Files tab for convenience.
-            if let status = gitStatus, !status.isRepo {
-                selectedTab = .files
+            if !initialCwd.isEmpty {
+                async let g: Void = loadGitStatus()
+                async let d: Void = loadDirectory(initialCwd)
+                _ = await (g, d)
+                // If this workspace isn't a git repo and we landed on Git, switch cleanly.
+                if selectedTab == .git, let status = gitStatus, !status.isRepo {
+                    selectedTab = sessionEntries.isEmpty ? .files : .session
+                }
+            } else if selectedTab != .session {
+                selectedTab = .session
             }
         }
         .onChange(of: selectedTab) { _, tab in
@@ -134,7 +145,168 @@ struct WorkspaceExplorerSheet: View {
 
     private var workspaceTitle: String {
         let norm = initialCwd.replacingOccurrences(of: "\\", with: "/")
-        return norm.split(separator: "/").last.map(String.init) ?? "Workspace"
+        return norm.split(separator: "/").last.map(String.init) ?? "Review & Files"
+    }
+
+    // MARK: - Session Artifacts, Diffs & Media Tab
+
+    private struct SessionArtifactFile: Identifiable, Hashable {
+        var id: String { path }
+        let path: String
+        let label: String
+        let kind: String // "edit" | "artifact" | "read"
+    }
+
+    private var extractedSessionMedia: [InlineMediaRef] {
+        var seen = Set<String>()
+        var out: [InlineMediaRef] = []
+        for entry in sessionEntries.reversed() {
+            for ref in RichMessageView.extractAllMediaRefs(from: entry.text, maxCount: 6) {
+                if seen.insert(ref.rawTarget).inserted {
+                    out.append(ref)
+                }
+            }
+            if out.count >= 40 { break }
+        }
+        return out
+    }
+
+    private var extractedFileChanges: [TranscriptEntry] {
+        sessionEntries.reversed().filter { $0.kind == .fileChange }
+    }
+
+    private var extractedArtifactFiles: [SessionArtifactFile] {
+        var seen = Set<String>()
+        var out: [SessionArtifactFile] = []
+        let pattern = #"file://(/[^)\s"'`]+)|(/[A-Za-z0-9._/\-]+\.(?:md|html|htm|zip|pdf|json|csv|txt|swift|rs|py|ts|tsx|js|lua))"#
+        let regex = try? NSRegularExpression(pattern: pattern)
+
+        for entry in sessionEntries.reversed() {
+            if let p = entry.interaction?.artifactPath, !p.isEmpty, seen.insert(p).inserted {
+                let name = (p as NSString).lastPathComponent
+                out.append(SessionArtifactFile(path: p, label: name, kind: "artifact"))
+            }
+            if let p = entry.toolArgs, p.hasPrefix("/"), entry.kind == .fileChange, seen.insert(p).inserted {
+                let name = (p as NSString).lastPathComponent
+                out.append(SessionArtifactFile(path: p, label: name, kind: "edit"))
+            }
+            if let regex, entry.kind == .assistant {
+                let ns = entry.text as NSString
+                let matches = regex.matches(in: entry.text, range: NSRange(location: 0, length: ns.length))
+                for m in matches {
+                    let r = m.range(at: 1).location != NSNotFound ? m.range(at: 1) : m.range(at: 2)
+                    guard r.location != NSNotFound else { continue }
+                    let raw = ns.substring(with: r).removingPercentEncoding ?? ns.substring(with: r)
+                    if seen.insert(raw).inserted {
+                        let name = (raw as NSString).lastPathComponent
+                        out.append(SessionArtifactFile(path: raw, label: name, kind: "artifact"))
+                    }
+                }
+            }
+            if out.count >= 40 { break }
+        }
+        return out
+    }
+
+    private var sessionArtifactsTabBody: some View {
+        List {
+            if extractedSessionMedia.isEmpty && extractedFileChanges.isEmpty && extractedArtifactFiles.isEmpty {
+                ContentUnavailableView(
+                    "No Session Artifacts Yet",
+                    systemImage: "sparkles.rectangle.stack",
+                    description: Text("Images, videos, modified files, HTML galleries, and Markdown plans from this conversation automatically collect here.")
+                )
+                .listRowBackground(Color.clear)
+            } else {
+                if !extractedSessionMedia.isEmpty {
+                    Section("Media & Screenshots (\(extractedSessionMedia.count))") {
+                        LazyVGrid(
+                            columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
+                            spacing: 10
+                        ) {
+                            ForEach(extractedSessionMedia) { item in
+                                InlineMediaCardView(item: item, isHero: false, isUserBubble: false)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                if !extractedFileChanges.isEmpty {
+                    Section("File Edits in Session (\(extractedFileChanges.count))") {
+                        ForEach(extractedFileChanges) { fc in
+                            Button {
+                                Haptics.selection()
+                                if let p = fc.toolArgs, !p.isEmpty {
+                                    openedFile = RemoteFileTarget(path: p, startLine: nil, endLine: nil)
+                                }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "doc.badge.gearshape.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(.purple)
+                                        Text(fc.text)
+                                            .font(.caption.monospaced().weight(.medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(2)
+                                        Spacer()
+                                        if fc.toolArgs != nil {
+                                            Image(systemName: "chevron.right")
+                                                .font(.caption2)
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                    }
+                                    if let diff = fc.toolOutput, !diff.isEmpty {
+                                        Text(diff.split(separator: "\n").prefix(3).joined(separator: "\n"))
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(3)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                if !extractedArtifactFiles.isEmpty {
+                    Section("Documents & Files (\(extractedArtifactFiles.count))") {
+                        ForEach(extractedArtifactFiles) { file in
+                            Button {
+                                Haptics.selection()
+                                openedFile = RemoteFileTarget(path: file.path, startLine: nil, endLine: nil)
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: file.path.hasSuffix(".html") ? "globe" : (file.path.hasSuffix(".md") ? "doc.richtext" : "doc.text"))
+                                        .font(.subheadline)
+                                        .foregroundStyle(file.kind == "edit" ? .purple : .blue)
+                                        .frame(width: 24)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(file.label)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text(file.path)
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
     }
 
     // MARK: - Git Tab

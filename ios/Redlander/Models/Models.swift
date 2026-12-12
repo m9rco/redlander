@@ -577,6 +577,7 @@ struct AgentSession: Codable, Identifiable, Hashable {
     var source: String?
     var queuedCount: Int
     var archived: Bool
+    var liveFocus: String?
 
     enum CodingKeys: String, CodingKey {
         case id, agent, title, preview, cwd, status, model
@@ -588,6 +589,7 @@ struct AgentSession: Codable, Identifiable, Hashable {
         case source
         case queuedCount = "queued_count"
         case archived
+        case liveFocus = "live_focus"
     }
 
     init(
@@ -605,7 +607,8 @@ struct AgentSession: Codable, Identifiable, Hashable {
         contextUsage: ContextUsageInfo? = nil,
         source: String? = nil,
         queuedCount: Int = 0,
-        archived: Bool = false
+        archived: Bool = false,
+        liveFocus: String? = nil
     ) {
         self.id = id
         self.agent = agent
@@ -622,6 +625,7 @@ struct AgentSession: Codable, Identifiable, Hashable {
         self.source = source
         self.queuedCount = queuedCount
         self.archived = archived
+        self.liveFocus = liveFocus
     }
 
     init(from decoder: Decoder) throws {
@@ -641,6 +645,7 @@ struct AgentSession: Codable, Identifiable, Hashable {
         source = try c.decodeIfPresent(String.self, forKey: .source)
         queuedCount = try c.decodeIfPresent(Int.self, forKey: .queuedCount) ?? 0
         archived = try c.decodeIfPresent(Bool.self, forKey: .archived) ?? false
+        liveFocus = try c.decodeIfPresent(String.self, forKey: .liveFocus)
     }
 
     var shortCwd: String {
@@ -786,6 +791,17 @@ struct TranscriptEntry: Codable, Identifiable, Hashable {
     }
 }
 
+struct TaskStep: Codable, Identifiable, Hashable {
+    var id: String { "\(title)::\(status)" }
+    let title: String
+    let status: String
+
+    var isDone: Bool { status == "done" }
+    var isInProgress: Bool { status == "in_progress" }
+    var isFailed: Bool { status == "failed" }
+    var isSkipped: Bool { status == "skipped" }
+}
+
 struct SessionDetail: Codable, Hashable {
     var session: AgentSession
     var entries: [TranscriptEntry]
@@ -793,6 +809,8 @@ struct SessionDetail: Codable, Hashable {
     var subscribed: Bool
     var hasMore: Bool?
     var pendingInteraction: AgentInteraction?
+    var liveFocus: String?
+    var taskSteps: [TaskStep]
 
     enum CodingKeys: String, CodingKey {
         case session, entries
@@ -800,6 +818,8 @@ struct SessionDetail: Codable, Hashable {
         case subscribed
         case hasMore = "has_more"
         case pendingInteraction = "pending_interaction"
+        case liveFocus = "live_focus"
+        case taskSteps = "task_steps"
     }
 
     init(from decoder: Decoder) throws {
@@ -810,6 +830,8 @@ struct SessionDetail: Codable, Hashable {
         subscribed = try c.decodeIfPresent(Bool.self, forKey: .subscribed) ?? false
         hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore)
         pendingInteraction = try c.decodeIfPresent(AgentInteraction.self, forKey: .pendingInteraction)
+        liveFocus = try c.decodeIfPresent(String.self, forKey: .liveFocus)
+        taskSteps = try c.decodeIfPresent([TaskStep].self, forKey: .taskSteps) ?? []
     }
 }
 
@@ -849,6 +871,9 @@ struct SessionStreamEvent: Codable, Hashable {
     let error: String?
     let contextUsage: ContextUsageInfo?
     let queuedPrompts: [QueuedPrompt]?
+    let pendingInteraction: AgentInteraction?
+    let liveFocus: String?
+    let taskSteps: [TaskStep]?
 
     enum CodingKeys: String, CodingKey {
         case agent
@@ -861,6 +886,9 @@ struct SessionStreamEvent: Codable, Hashable {
         case error
         case contextUsage = "context_usage"
         case queuedPrompts = "queued_prompts"
+        case pendingInteraction = "pending_interaction"
+        case liveFocus = "live_focus"
+        case taskSteps = "task_steps"
     }
 }
 

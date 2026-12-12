@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use redlander_core::protocol::{
     AgentInteraction, AgentKind, AgentModelOption, AgentQuotaInfo, AgentRuntimeInfo, AgentSession,
     ContextUsageInfo, EntryKind, InteractionOption, InteractionQuestion, QueuedPrompt,
-    SessionDetail, SessionStatus, SessionStreamEvent, TranscriptEntry,
+    SessionDetail, SessionStatus, SessionStreamEvent, TaskStep, TranscriptEntry,
 };
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
@@ -893,6 +893,7 @@ fn summarize_session_file(
         }),
         queued_count: 0,
         archived: wb_meta.is_some_and(|m| m.archived),
+        live_focus: None,
     })
 }
 
@@ -978,6 +979,7 @@ pub fn list_sessions(limit: usize, include_archived: bool) -> Result<Vec<AgentSe
                 source: Some("workbuddy".into()),
                 queued_count: 0,
                 archived: meta.archived,
+                live_focus: None,
             },
         );
     }
@@ -1050,12 +1052,15 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
                     source: Some("workbuddy".into()),
                     queued_count: 0,
                     archived: meta.archived,
+                    live_focus: None,
                 },
                 entries: Vec::new(),
                 queued_prompts: Vec::new(),
                 subscribed: false,
                 has_more: false,
                 pending_interaction: None,
+                live_focus: None,
+                task_steps: Vec::new(),
             });
         }
         bail!("CodeBuddy session '{session_id}' not found");
@@ -1067,8 +1072,15 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
     let file = File::open(&file_entry.path)?;
     let reader = StdBufReader::new(file);
     let mut all_entries = Vec::new();
+    let mut task_steps: Vec<TaskStep> = Vec::new();
     for line in reader.lines().map_while(Result::ok) {
         if let Ok(v) = serde_json::from_str::<Value>(&line) {
+            if v.get("type").and_then(|x| x.as_str()) == Some("function_call") {
+                let fname = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                if let Some(steps) = parse_cb_todo_steps(fname, v.get("arguments")) {
+                    task_steps = steps;
+                }
+            }
             all_entries.extend(parse_cb_line(&v));
         }
     }
@@ -1089,6 +1101,15 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
         all_entries = all_entries.split_off(start);
     }
     session.message_count = all_entries.len();
+    let live_focus = if session.status == SessionStatus::Running {
+        task_steps
+            .iter()
+            .find(|s| s.status == "in_progress")
+            .map(|s| s.title.clone())
+    } else {
+        None
+    };
+    session.live_focus = live_focus.clone();
     Ok(SessionDetail {
         session,
         entries: all_entries,
@@ -1096,6 +1117,8 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
         subscribed: false,
         has_more,
         pending_interaction,
+        live_focus,
+        task_steps,
     })
 }
 
@@ -1209,6 +1232,12 @@ fn parse_cb_line(v: &Value) -> Vec<TranscriptEntry> {
                     model,
                     interaction: Some(inter),
                 });
+                return out;
+            }
+            if let Some(fc) =
+                parse_cb_file_change(&id, &name, v.get("arguments"), ts, model.clone())
+            {
+                out.push(fc);
                 return out;
             }
             let args = v
@@ -1429,10 +1458,155 @@ pub struct SpawnedCodebuddyRun {
     pub live_rx: mpsc::UnboundedReceiver<(QueuedPrompt, String)>,
 }
 
+fn parse_cb_todo_steps(name: &str, raw_args: Option<&Value>) -> Option<Vec<TaskStep>> {
+    let lower = name.to_ascii_lowercase();
+    if lower != "todowrite" && lower != "todo_write" {
+        return None;
+    }
+    let parsed = raw_args.map(|a| {
+        if let Some(s) = a.as_str() {
+            serde_json::from_str::<Value>(s).unwrap_or_else(|_| a.clone())
+        } else {
+            a.clone()
+        }
+    })?;
+    let arr = parsed.get("todos").and_then(|x| x.as_array())?;
+    let mut out = Vec::new();
+    for item in arr {
+        let title = item
+            .get("content")
+            .or_else(|| item.get("title"))
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let raw_st = item
+            .get("status")
+            .and_then(|x| x.as_str())
+            .unwrap_or("pending");
+        let status = match raw_st {
+            "completed" | "done" => "done",
+            "in_progress" | "inProgress" | "active" => "in_progress",
+            "failed" => "failed",
+            "cancelled" | "skipped" => "skipped",
+            _ => "pending",
+        };
+        if let Some(t) = title {
+            out.push(TaskStep {
+                title: t.to_owned(),
+                status: status.to_owned(),
+            });
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn parse_cb_file_change(
+    id: &str,
+    name: &str,
+    raw_args: Option<&Value>,
+    ts: Option<i64>,
+    model: Option<String>,
+) -> Option<TranscriptEntry> {
+    let lower = name.to_ascii_lowercase();
+    if !matches!(lower.as_str(), "edit" | "write" | "replace_in_file") {
+        return None;
+    }
+    let parsed = raw_args.map(|a| {
+        if let Some(s) = a.as_str() {
+            serde_json::from_str::<Value>(s).unwrap_or_else(|_| a.clone())
+        } else {
+            a.clone()
+        }
+    })?;
+    let path = parsed
+        .get("file_path")
+        .or_else(|| parsed.get("path"))
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let short_name = path.replace('\\', "/");
+    let display = short_name
+        .rsplit('/')
+        .take(2)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("/");
+
+    if lower == "write" {
+        let content = parsed.get("content").and_then(|x| x.as_str()).unwrap_or("");
+        let lines = content.lines().count();
+        let mut diff = format!("--- /dev/null\n+++ {path}\n@@ -0,0 +1,{lines} @@\n");
+        for l in content.lines().take(80) {
+            diff.push('+');
+            diff.push_str(l);
+            diff.push('\n');
+        }
+        return Some(TranscriptEntry {
+            id: id.to_owned(),
+            kind: EntryKind::FileChange,
+            text: format!("[write] {display} (+{lines})"),
+            tool_name: Some("Write".into()),
+            tool_args: Some(path),
+            tool_output: Some(truncate_str(&diff, 4000)),
+            status: Some("completed".into()),
+            timestamp_ms: ts,
+            model,
+            interaction: None,
+        });
+    }
+
+    let old = parsed
+        .get("old_string")
+        .or_else(|| parsed.get("old_str"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    let new = parsed
+        .get("new_string")
+        .or_else(|| parsed.get("new_str"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let mut diff = format!("--- {path}\n+++ {path}\n@@ edit @@\n");
+    for l in old.lines() {
+        removed += 1;
+        if diff.len() < 3500 {
+            diff.push('-');
+            diff.push_str(l);
+            diff.push('\n');
+        }
+    }
+    for l in new.lines() {
+        added += 1;
+        if diff.len() < 3800 {
+            diff.push('+');
+            diff.push_str(l);
+            diff.push('\n');
+        }
+    }
+    Some(TranscriptEntry {
+        id: id.to_owned(),
+        kind: EntryKind::FileChange,
+        text: format!("[edit] {display} (+{added} -{removed})"),
+        tool_name: Some("Edit".into()),
+        tool_args: Some(path),
+        tool_output: Some(truncate_str(&diff, 4000)),
+        status: Some("completed".into()),
+        timestamp_ms: ts,
+        model,
+        interaction: None,
+    })
+}
+
 pub fn spawn_run(
     session_id: Option<&str>,
     cwd: &str,
     model: Option<&str>,
+    effort: Option<&str>,
+    permission_mode: Option<&str>,
     extra_dirs: &[PathBuf],
 ) -> Result<SpawnedCodebuddyRun> {
     let bin = resolve_binary("codebuddy").context("codebuddy CLI not found in PATH")?;
@@ -1507,6 +1681,16 @@ pub fn spawn_run(
     {
         cmd.args(["--model", &m]);
     }
+    if let Some(eff) = effort
+        && !eff.trim().is_empty()
+    {
+        cmd.args(["--effort", eff.trim()]);
+    }
+    if let Some(pm) = permission_mode
+        && !pm.trim().is_empty()
+    {
+        cmd.args(["--permission-mode", pm.trim()]);
+    }
     if let Some(id) = session_id {
         cmd.args(["--resume", id]);
     }
@@ -1579,6 +1763,9 @@ pub async fn stream_child(
         error: None,
         context_usage: None,
         queued_prompts: None,
+        pending_interaction: None,
+        live_focus: None,
+        task_steps: None,
     });
 
     let stderr_handle = tokio::spawn(async move {
@@ -1639,6 +1826,9 @@ pub async fn stream_child(
                                     error: None,
                                     context_usage: None,
                                     queued_prompts: None,
+                                    pending_interaction: None,
+                                    live_focus: None,
+                                    task_steps: None,
                                 });
                             }
 
@@ -1655,6 +1845,9 @@ pub async fn stream_child(
                                     error: None,
                                     context_usage: Some(ctx),
                                     queued_prompts: None,
+                                    pending_interaction: None,
+                                    live_focus: None,
+                                    task_steps: None,
                                 });
                             }
 
@@ -1676,6 +1869,9 @@ pub async fn stream_child(
                                     error: Some(err_msg.to_owned()),
                                     context_usage: latest_context.clone(),
                                     queued_prompts: None,
+                                    pending_interaction: None,
+                                    live_focus: None,
+                                    task_steps: None,
                                 });
                                 child_stdin = None;
                                 continue;
@@ -1722,6 +1918,9 @@ pub async fn stream_child(
                                         error: Some(err_msg),
                                         context_usage: latest_context.clone(),
                                         queued_prompts: None,
+                                        pending_interaction: None,
+                                        live_focus: None,
+                                        task_steps: None,
                                     });
                                     child_stdin = None;
                                     continue;
@@ -1739,6 +1938,9 @@ pub async fn stream_child(
                                         error: None,
                                         context_usage: latest_context.clone(),
                                         queued_prompts: None,
+                                        pending_interaction: None,
+                                        live_focus: None,
+                                        task_steps: None,
                                     });
                                 }
 
@@ -1761,6 +1963,9 @@ pub async fn stream_child(
                                         error: None,
                                         context_usage: latest_context.clone(),
                                         queued_prompts: Some(remaining),
+                                        pending_interaction: None,
+                                        live_focus: None,
+                                        task_steps: None,
                                     });
                                     if let Some(next_item) = popped {
                                         let _ = tx.send(SessionStreamEvent {
@@ -1774,6 +1979,9 @@ pub async fn stream_child(
                                             error: None,
                                             context_usage: latest_context.clone(),
                                             queued_prompts: None,
+                                            pending_interaction: None,
+                                            live_focus: None,
+                                            task_steps: None,
                                         });
                                     }
                                     last_assistant_text.clear();
@@ -1796,6 +2004,9 @@ pub async fn stream_child(
                                     error: None,
                                     context_usage: latest_context.clone(),
                                     queued_prompts: None,
+                                    pending_interaction: None,
+                                    live_focus: None,
+                                    task_steps: None,
                                 });
                             }
                         } else {
@@ -1810,6 +2021,9 @@ pub async fn stream_child(
                                 error: None,
                                 context_usage: None,
                                 queued_prompts: None,
+                                pending_interaction: None,
+                                live_focus: None,
+                                task_steps: None,
                             });
                         }
                     }
@@ -1846,6 +2060,9 @@ pub async fn stream_child(
             error: None,
             context_usage: latest_context,
             queued_prompts: None,
+            pending_interaction: None,
+            live_focus: None,
+            task_steps: None,
         });
     } else if reported_error {
         // Error event already sent from structured stream-json `result`.
@@ -1861,6 +2078,9 @@ pub async fn stream_child(
             error: None,
             context_usage: latest_context,
             queued_prompts: None,
+            pending_interaction: None,
+            live_focus: None,
+            task_steps: None,
         });
     } else {
         let err_msg = if stderr_text.trim().is_empty() {
@@ -1879,6 +2099,9 @@ pub async fn stream_child(
             error: Some(err_msg),
             context_usage: latest_context,
             queued_prompts: None,
+            pending_interaction: None,
+            live_focus: None,
+            task_steps: None,
         });
     }
     Ok(cancelled)

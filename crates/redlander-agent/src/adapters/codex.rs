@@ -512,12 +512,24 @@ pub fn list_sessions(limit: usize, include_archived: bool) -> Result<Vec<AgentSe
             source: Some("codex".into()),
             queued_count,
             archived,
+            live_focus: None,
         })
     })?;
 
     let mut out = Vec::new();
     for r in rows {
         out.push(r?);
+    }
+    // Enrich currently-running Codex threads with their live latest action (<1ms).
+    let history_db = home.join("thread_history_1.sqlite");
+    if out.iter().any(|s| s.status == SessionStatus::Running)
+        && let Ok(hconn) = open_ro(&history_db)
+    {
+        for s in &mut out {
+            if s.status == SessionStatus::Running {
+                s.live_focus = fetch_latest_thread_action(&hconn, &s.id);
+            }
+        }
     }
     Ok(out)
 }
@@ -617,6 +629,7 @@ fn list_sessions_from_index(path: &Path, limit: usize) -> Result<Vec<AgentSessio
             source: Some("codex".into()),
             queued_count: 0,
             archived: false,
+            live_focus: None,
         });
     }
     Ok(sessions)
@@ -1223,6 +1236,7 @@ fn get_session_meta(home: &Path, session_id: &str) -> Option<AgentSession> {
             source: Some("codex".into()),
             queued_count: 0,
             archived,
+            live_focus: None,
         })
     })
     .ok()
@@ -1246,6 +1260,7 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
         source: Some("codex".into()),
         queued_count: 0,
         archived: false,
+        live_focus: None,
     });
 
     let history_db = home.join("thread_history_1.sqlite");
@@ -1277,7 +1292,9 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
                            'subAgentActivity', 'sub_agent_activity',
                            'imageGeneration', 'image_generation',
                            'imageView', 'image_view',
-                           'plan'
+                           'plan',
+                           'contextCompaction', 'context_compaction',
+                           'sleep'
                        )
                    )
                  ORDER BY rollout_ordinal DESC
@@ -1346,6 +1363,24 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
     let native_queued = list_native_queue_prompts(session_id);
     session.queued_count = native_queued.len();
     session.message_count = entries.len();
+    let live_focus = if session.status == SessionStatus::Running {
+        entries
+            .iter()
+            .rev()
+            .find(|e| {
+                matches!(
+                    e.kind,
+                    EntryKind::ToolCall | EntryKind::FileChange | EntryKind::Thinking
+                )
+            })
+            .map(|e| match e.tool_name.as_deref() {
+                Some(t) if !t.is_empty() => format!("{t}: {}", compact_title(&e.text, 64)),
+                _ => compact_title(&e.text, 72),
+            })
+    } else {
+        None
+    };
+    session.live_focus = live_focus.clone();
     Ok(SessionDetail {
         session,
         entries,
@@ -1353,6 +1388,8 @@ pub fn get_session(session_id: &str, limit: usize) -> Result<SessionDetail> {
         subscribed: false,
         has_more,
         pending_interaction,
+        live_focus,
+        task_steps: Vec::new(),
     })
 }
 
@@ -1643,18 +1680,36 @@ fn parse_codex_item(
         "fileChange" | "file_change" => {
             let mut summary = Vec::new();
             let mut diffs = Vec::new();
+            let mut first_path: Option<String> = None;
             if let Some(changes) = v.get("changes").and_then(|x| x.as_array()) {
                 for ch in changes {
                     let path = ch.get("path").and_then(|x| x.as_str()).unwrap_or("file");
+                    if first_path.is_none() && path != "file" {
+                        first_path = Some(path.to_owned());
+                    }
                     let kind = ch
                         .get("kind")
                         .and_then(|k| k.get("type").or(Some(k)))
                         .and_then(|x| x.as_str())
                         .unwrap_or("edit");
-                    summary.push(format!("[{kind}] {path}"));
+                    let mut added = 0usize;
+                    let mut removed = 0usize;
                     if let Some(diff) = ch.get("diff").and_then(|x| x.as_str()) {
+                        for l in diff.lines() {
+                            if l.starts_with('+') && !l.starts_with("+++") {
+                                added += 1;
+                            } else if l.starts_with('-') && !l.starts_with("---") {
+                                removed += 1;
+                            }
+                        }
                         diffs.push(format!("--- {path}\n{}", truncate_str(diff, 1500)));
                     }
+                    let stat = if added > 0 || removed > 0 {
+                        format!(" (+{added} -{removed})")
+                    } else {
+                        String::new()
+                    };
+                    summary.push(format!("[{kind}] {path}{stat}"));
                 }
             }
             Some(TranscriptEntry {
@@ -1666,7 +1721,7 @@ fn parse_codex_item(
                     summary.join("\n")
                 },
                 tool_name: Some("FileChange".into()),
-                tool_args: None,
+                tool_args: first_path,
                 tool_output: if diffs.is_empty() {
                     None
                 } else {
@@ -1894,6 +1949,39 @@ fn parse_codex_item(
                 interaction: None,
             })
         }
+        "contextCompaction" | "context_compaction" => Some(TranscriptEntry {
+            id: item_id.to_owned(),
+            kind: EntryKind::System,
+            text: "Context compacted".into(),
+            tool_name: None,
+            tool_args: None,
+            tool_output: None,
+            status: Some("completed".into()),
+            timestamp_ms: Some(created_at_ms),
+            model: None,
+            interaction: None,
+        }),
+        "sleep" => {
+            let reason = v
+                .get("reason")
+                .or_else(|| v.get("message"))
+                .and_then(|x| x.as_str())
+                .map(|s| compact_title(s, 80))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Waiting for background task".into());
+            Some(TranscriptEntry {
+                id: item_id.to_owned(),
+                kind: EntryKind::ToolCall,
+                text: reason,
+                tool_name: Some("Wait".into()),
+                tool_args: None,
+                tool_output: None,
+                status: v.get("status").and_then(|x| x.as_str()).map(str::to_owned),
+                timestamp_ms: Some(created_at_ms),
+                model: None,
+                interaction: None,
+            })
+        }
         _ => None,
     }
 }
@@ -1975,6 +2063,7 @@ pub fn spawn_run(
     cwd: &str,
     prompt: &str,
     model: Option<&str>,
+    effort: Option<&str>,
     image_paths: &[PathBuf],
 ) -> Result<Child> {
     let bin = resolve_binary("codex").context("codex CLI not found in PATH")?;
@@ -1994,6 +2083,11 @@ pub fn spawn_run(
         {
             cmd.args(["-m", m]);
         }
+        if let Some(eff) = effort
+            && !eff.trim().is_empty()
+        {
+            cmd.args(["-c", &format!("model_reasoning_effort=\"{}\"", eff.trim())]);
+        }
         for img in image_paths {
             cmd.arg("-i").arg(img);
         }
@@ -2010,6 +2104,11 @@ pub fn spawn_run(
             && !m.trim().is_empty()
         {
             cmd.args(["-m", m]);
+        }
+        if let Some(eff) = effort
+            && !eff.trim().is_empty()
+        {
+            cmd.args(["-c", &format!("model_reasoning_effort=\"{}\"", eff.trim())]);
         }
         for img in image_paths {
             cmd.arg("-i").arg(img);
@@ -2051,6 +2150,9 @@ pub async fn stream_child(
         error: None,
         context_usage: None,
         queued_prompts: None,
+        pending_interaction: None,
+        live_focus: None,
+        task_steps: None,
     });
 
     // Drain stderr in background so child never blocks on pipe buffer.
@@ -2102,6 +2204,9 @@ pub async fn stream_child(
                                     error: None,
                                     context_usage: None,
                                     queued_prompts: None,
+                                    pending_interaction: None,
+                                    live_focus: None,
+                                    task_steps: None,
                                 });
                                 continue;
                             }
@@ -2133,6 +2238,9 @@ pub async fn stream_child(
                                         error: None,
                                         context_usage: Some(ctx),
                                         queued_prompts: None,
+                                        pending_interaction: None,
+                                        live_focus: None,
+                                        task_steps: None,
                                     });
                                 }
                                 continue;
@@ -2169,6 +2277,9 @@ pub async fn stream_child(
                                         error: None,
                                         context_usage: latest_context.clone(),
                                         queued_prompts: None,
+                                        pending_interaction: None,
+                                        live_focus: None,
+                                        task_steps: None,
                                     });
                                 }
                                 continue;
@@ -2199,6 +2310,9 @@ pub async fn stream_child(
                                     error: Some(msg),
                                     context_usage: latest_context.clone(),
                                     queued_prompts: None,
+                                    pending_interaction: None,
+                                    live_focus: None,
+                                    task_steps: None,
                                 });
                             }
                         } else {
@@ -2213,6 +2327,9 @@ pub async fn stream_child(
                                 error: None,
                                 context_usage: None,
                                 queued_prompts: None,
+                                pending_interaction: None,
+                                live_focus: None,
+                                task_steps: None,
                             });
                         }
                     }
@@ -2249,6 +2366,9 @@ pub async fn stream_child(
             error: None,
             context_usage: latest_context,
             queued_prompts: None,
+            pending_interaction: None,
+            live_focus: None,
+            task_steps: None,
         });
     } else if status.success() {
         let _ = tx.send(SessionStreamEvent {
@@ -2262,6 +2382,9 @@ pub async fn stream_child(
             error: None,
             context_usage: latest_context,
             queued_prompts: None,
+            pending_interaction: None,
+            live_focus: None,
+            task_steps: None,
         });
     } else {
         let lower_err = stderr_text.to_ascii_lowercase();
@@ -2287,6 +2410,9 @@ pub async fn stream_child(
                         error: None,
                         context_usage: latest_context,
                         queued_prompts: None,
+                        pending_interaction: None,
+                        live_focus: None,
+                        task_steps: None,
                     });
                     return Ok(false);
                 }
@@ -2314,6 +2440,9 @@ pub async fn stream_child(
             error: Some(err_msg),
             context_usage: latest_context,
             queued_prompts: None,
+            pending_interaction: None,
+            live_focus: None,
+            task_steps: None,
         });
     }
     Ok(cancelled)

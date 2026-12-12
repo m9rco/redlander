@@ -177,6 +177,8 @@ pub struct AgentSession {
     pub queued_count: usize,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_focus: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,7 +194,7 @@ pub enum EntryKind {
     Error,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InteractionOption {
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -201,7 +203,7 @@ pub struct InteractionOption {
     pub recommended: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InteractionQuestion {
     pub question: String,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -211,7 +213,7 @@ pub struct InteractionQuestion {
 }
 
 /// Interactive feedback / choice / plan-review / desktop-approval prompt from an agent.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentInteraction {
     /// `"question"` | `"plan_review"` | `"desktop_approval"`
     pub kind: String,
@@ -230,6 +232,14 @@ pub struct AgentInteraction {
     pub requires_desktop: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub pending: bool,
+}
+
+/// Live task progress step emitted by AGV (`update_steps`), Codex plans, or CodeBuddy tasks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskStep {
+    pub title: String,
+    /// `"done"` | `"in_progress"` | `"pending"` | `"failed"` | `"skipped"`
+    pub status: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -269,6 +279,10 @@ pub struct SessionDetail {
     pub has_more: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_interaction: Option<AgentInteraction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_focus: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_steps: Vec<TaskStep>,
 }
 
 /// Top-level message transmitted inside an E2E encrypted frame.
@@ -371,6 +385,10 @@ pub struct SessionCreateParams {
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub permission_mode: Option<String>,
+    #[serde(default)]
     pub attachments: Vec<AttachmentPayload>,
 }
 
@@ -383,6 +401,10 @@ pub struct SessionSendParams {
     pub cwd: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub permission_mode: Option<String>,
     #[serde(default)]
     pub queue_if_busy: bool,
     #[serde(default)]
@@ -562,4 +584,34 @@ pub struct SessionStreamEvent {
     pub context_usage: Option<ContextUsageInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_prompts: Option<Vec<QueuedPrompt>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_interaction: Option<AgentInteraction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_focus: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_steps: Option<Vec<TaskStep>>,
+}
+
+impl SessionStreamEvent {
+    pub fn simple(
+        agent: AgentKind,
+        session_id: impl Into<String>,
+        event_type: impl Into<String>,
+    ) -> Self {
+        Self {
+            agent,
+            session_id: session_id.into(),
+            run_id: None,
+            event_type: event_type.into(),
+            entry: None,
+            delta_text: None,
+            status: None,
+            error: None,
+            context_usage: None,
+            queued_prompts: None,
+            pending_interaction: None,
+            live_focus: None,
+            task_steps: None,
+        }
+    }
 }

@@ -43,8 +43,12 @@ final class AppStore: ObservableObject {
     @Published var activeSession: AgentSession?
     @Published var entries: [TranscriptEntry] = []
     @Published var pendingInteraction: AgentInteraction?
+    @Published var liveFocus: String?
+    @Published var taskSteps: [TaskStep] = []
     @Published var queuedPrompts: [QueuedPrompt] = []
     @Published var selectedModelOverrides: [String: String] = [:]
+    @Published var selectedEffortOverrides: [String: String] = [:]
+    @Published var selectedPermissionModeOverrides: [String: String] = [:]
     @Published var isLoadingConversation = false
     @Published var loadedEntryLimit: Int = 150
     @Published var isLoadingEarlierEntries = false
@@ -321,6 +325,8 @@ final class AppStore: ObservableObject {
                 self.activeSession = nil
                 self.entries = []
                 self.pendingInteraction = nil
+                self.liveFocus = nil
+                self.taskSteps = []
                 self.queuedPrompts = []
                 self.streamingBuffer = ""
                 self.activeSubscribedKey = nil
@@ -394,6 +400,8 @@ final class AppStore: ObservableObject {
                             self.cachedEntriesBySession[self.modelKey(for: current)] = detail.entries
                             self.queuedPrompts = detail.queuedPrompts
                             self.pendingInteraction = detail.pendingInteraction
+                            self.liveFocus = detail.liveFocus
+                            self.taskSteps = detail.taskSteps
                             self.conversationError = nil
                             if !detail.subscribed {
                                 try? await self.client.subscribe(agent: current.agent, sessionId: current.id)
@@ -452,6 +460,25 @@ final class AppStore: ObservableObject {
             do {
                 let latency = try await client.pingLatencyMs(timeoutSeconds: 3.0)
                 connectionState = .connected(latencyMs: latency, route: route)
+                // Always silently catch up sessions and the open conversation on foreground return!
+                await refreshSessionsSilently()
+                if let current = activeSession {
+                    if let detail = try? await client.getSession(
+                        agent: current.agent,
+                        sessionId: current.id,
+                        limit: loadedEntryLimit,
+                        subscribe: true
+                    ), activeSession?.id == current.id, activeSession?.agent == current.agent {
+                        activeSession = detail.session
+                        entries = detail.entries
+                        cachedEntriesBySession[modelKey(for: current)] = detail.entries
+                        queuedPrompts = detail.queuedPrompts
+                        pendingInteraction = detail.pendingInteraction
+                        liveFocus = detail.liveFocus
+                        taskSteps = detail.taskSteps
+                        updateSessionInList(detail.session)
+                    }
+                }
                 return
             } catch {
                 // Socket went stale while backgrounded or after network switch; fall through to reconnect cleanly.
@@ -470,6 +497,8 @@ final class AppStore: ObservableObject {
         activeSession = nil
         entries = []
         pendingInteraction = nil
+        liveFocus = nil
+        taskSteps = []
         queuedPrompts = []
         streamingBuffer = ""
         connectionState = .disconnected
@@ -817,6 +846,53 @@ final class AppStore: ObservableObject {
         )
     }
 
+    func resolveSubagentSession(agent: AgentKind, threadId: String, title: String, cwd: String) -> AgentSession {
+        if let existing = sessions.first(where: { $0.id == threadId && $0.agent == agent })
+            ?? archivedSessions.first(where: { $0.id == threadId && $0.agent == agent })
+        {
+            return existing
+        }
+        return AgentSession(
+            id: threadId,
+            agent: agent,
+            title: title.isEmpty ? "Subagent \(String(threadId.prefix(8)))" : title,
+            preview: "",
+            cwd: cwd,
+            status: .idle,
+            model: nil,
+            updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
+            messageCount: 0,
+            controllable: false,
+            controlHint: "Subagent thread (read-only view)"
+        )
+    }
+
+    func effectiveEffort(for session: AgentSession) -> String? {
+        selectedEffortOverrides[modelKey(for: session)]
+    }
+
+    func setEffortOverride(_ effort: String?, for session: AgentSession) {
+        let key = modelKey(for: session)
+        if let effort, !effort.isEmpty {
+            selectedEffortOverrides[key] = effort
+        } else {
+            selectedEffortOverrides.removeValue(forKey: key)
+        }
+    }
+
+    func effectivePermissionMode(for session: AgentSession) -> String? {
+        selectedPermissionModeOverrides[modelKey(for: session)]
+    }
+
+    func setPermissionModeOverride(_ mode: String?, for session: AgentSession) {
+        let key = modelKey(for: session)
+        if let mode, !mode.isEmpty {
+            selectedPermissionModeOverrides[key] = mode
+        } else {
+            selectedPermissionModeOverrides.removeValue(forKey: key)
+        }
+    }
+
     // MARK: - Runtime Models & Quota Helpers
 
     func runtimeInfo(for agent: AgentKind) -> AgentRuntimeInfo? {
@@ -864,6 +940,8 @@ final class AppStore: ObservableObject {
         activeSession = session
         entries = cachedEntriesBySession[cacheKey] ?? []
         pendingInteraction = nil
+        liveFocus = session.liveFocus
+        taskSteps = []
         queuedPrompts = []
         loadedEntryLimit = 150
         isLoadingEarlierEntries = false
@@ -886,6 +964,8 @@ final class AppStore: ObservableObject {
             cachedEntriesBySession[cacheKey] = detail.entries
             queuedPrompts = detail.queuedPrompts
             pendingInteraction = detail.pendingInteraction
+            liveFocus = detail.liveFocus
+            taskSteps = detail.taskSteps
             if !detail.subscribed {
                 try? await client.subscribe(agent: session.agent, sessionId: session.id)
             }
@@ -923,6 +1003,8 @@ final class AppStore: ObservableObject {
             cachedEntriesBySession[modelKey(for: session)] = detail.entries
             queuedPrompts = detail.queuedPrompts
             pendingInteraction = detail.pendingInteraction
+            liveFocus = detail.liveFocus
+            taskSteps = detail.taskSteps
             let more = detail.hasMore ?? (detail.entries.count >= nextLimit)
             if !more || detail.entries.count <= oldCount || nextLimit >= 2000 {
                 hasReachedHistoryStart = true
@@ -938,6 +1020,8 @@ final class AppStore: ObservableObject {
         activeSession = nil
         entries = []
         pendingInteraction = nil
+        liveFocus = nil
+        taskSteps = []
         queuedPrompts = []
         loadedEntryLimit = 150
         isLoadingEarlierEntries = false
@@ -971,6 +1055,8 @@ final class AppStore: ObservableObject {
         }()
 
         let chosenModel = model ?? selectedModelOverrides[modelKey(for: session)]
+        let chosenEffort = selectedEffortOverrides[modelKey(for: session)]
+        let chosenMode = selectedPermissionModeOverrides[modelKey(for: session)]
         let willLikelyQueue = queueIfBusy && session.status == .running
         let optimisticId = "local-optimistic-\(UUID().uuidString)"
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
@@ -1001,6 +1087,8 @@ final class AppStore: ObservableObject {
                 prompt: trimmed,
                 cwd: session.cwd,
                 model: chosenModel,
+                effort: chosenEffort,
+                permissionMode: chosenMode,
                 queueIfBusy: queueIfBusy,
                 attachments: payloads
             )
@@ -1271,6 +1359,30 @@ final class AppStore: ObservableObject {
             current.contextUsage = ctx
             activeSession = current
             updateSessionInList(current)
+        }
+
+        if event.eventType == "interaction.updated" {
+            pendingInteraction = event.pendingInteraction
+            if let st = event.status {
+                current.status = st
+                activeSession = current
+                updateSessionInList(current)
+            }
+            return
+        }
+
+        if event.eventType == "progress.updated" {
+            liveFocus = event.liveFocus
+            if let steps = event.taskSteps {
+                taskSteps = steps
+            }
+            current.liveFocus = event.liveFocus
+            if let st = event.status {
+                current.status = st
+            }
+            activeSession = current
+            updateSessionInList(current)
+            return
         }
 
         if event.eventType == "queue.updated", let qp = event.queuedPrompts {
