@@ -132,10 +132,11 @@ package_app() {
   rm -rf "$work"
   mkdir -p "$work/Payload"
   ditto "$app_path" "$work/Payload/$(basename "$app_path")"
+  # Strip signing artifacts and PlugIns/*.appex (SideStore 0.7.0 has a continuation
+  # leak in selectAppExtensionsToRemove when an IPA contains app extensions).
   rm -rf "$work/Payload/$(basename "$app_path")/_CodeSignature" \
-         "$work/Payload/$(basename "$app_path")/embedded.mobileprovision"
-  find "$work/Payload/$(basename "$app_path")/PlugIns" -maxdepth 2 \
-    \( -name "_CodeSignature" -o -name "embedded.mobileprovision" \) -exec rm -rf {} + 2>/dev/null || true
+         "$work/Payload/$(basename "$app_path")/embedded.mobileprovision" \
+         "$work/Payload/$(basename "$app_path")/PlugIns"
   local out_ipa="$STAGE_DIR/out/${name}-${ver}.ipa"
   rm -f "$out_ipa"
   (cd "$work" && zip -qry "$out_ipa" Payload)
