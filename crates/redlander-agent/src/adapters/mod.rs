@@ -1016,8 +1016,6 @@ impl AgentManager {
                     let items = self
                         .merged_queue(AgentKind::Codex, &params.session_id)
                         .await;
-                    self.broadcast_queue(AgentKind::Codex, &params.session_id)
-                        .await;
 
                     let still_in_queue = native_id
                         .as_deref()
@@ -1028,6 +1026,8 @@ impl AgentManager {
                                 .await);
 
                     if still_in_queue {
+                        self.broadcast_queue(AgentKind::Codex, &params.session_id)
+                            .await;
                         let qid = native_id.unwrap_or_else(|| run_id.clone());
                         return Ok(SessionRunResult {
                             session_id: params.session_id,
@@ -1036,6 +1036,10 @@ impl AgentManager {
                             queue_id: Some(qid),
                             queue_length: items.len(),
                         });
+                    }
+                    if !items.is_empty() {
+                        self.broadcast_queue(AgentKind::Codex, &params.session_id)
+                            .await;
                     }
 
                     // Codex Desktop was idle and dequeued the submission instantaneously!
@@ -1091,22 +1095,28 @@ impl AgentManager {
                 )
                 .await?;
 
-                let items = self.merged_queue(AgentKind::Agv, &params.session_id).await;
-                self.broadcast_queue(AgentKind::Agv, &params.session_id)
-                    .await;
-
-                if was_busy && !items.is_empty() {
-                    let qid = items
-                        .last()
-                        .map(|it| it.id.clone())
-                        .unwrap_or_else(|| run_id.clone());
-                    return Ok(SessionRunResult {
-                        session_id: params.session_id,
-                        run_id: qid.clone(),
-                        queued: true,
-                        queue_id: Some(qid),
-                        queue_length: items.len(),
-                    });
+                // Only treat the newly delivered message as queued when AGV was already mid-turn.
+                // When the session was idle/waiting, `agentapi send-message` writes to
+                // `.system_generated/messages/` for ~100-300ms before AGV wakes up and marks
+                // `read.json`; broadcasting that transient inbox file as a queue item causes
+                // normal chat messages to erroneously appear in the queue drawer.
+                if was_busy {
+                    let items = self.merged_queue(AgentKind::Agv, &params.session_id).await;
+                    if !items.is_empty() {
+                        self.broadcast_queue(AgentKind::Agv, &params.session_id)
+                            .await;
+                        let qid = items
+                            .last()
+                            .map(|it| it.id.clone())
+                            .unwrap_or_else(|| run_id.clone());
+                        return Ok(SessionRunResult {
+                            session_id: params.session_id,
+                            run_id: qid.clone(),
+                            queued: true,
+                            queue_id: Some(qid),
+                            queue_length: items.len(),
+                        });
+                    }
                 }
 
                 let _ = self.events_tx.send(SessionStreamEvent {
@@ -1129,7 +1139,7 @@ impl AgentManager {
                     run_id,
                     queued: false,
                     queue_id: None,
-                    queue_length: items.len(),
+                    queue_length: 0,
                 })
             }
 

@@ -398,7 +398,7 @@ final class AppStore: ObservableObject {
                             let more = detail.hasMore ?? (detail.entries.count >= self.loadedEntryLimit)
                             self.hasReachedHistoryStart = !more || self.loadedEntryLimit >= 2000
                             self.cachedEntriesBySession[self.modelKey(for: current)] = detail.entries
-                            self.queuedPrompts = detail.queuedPrompts
+                            self.applyQueuedPrompts(detail.queuedPrompts)
                             self.pendingInteraction = detail.pendingInteraction
                             self.liveFocus = detail.liveFocus
                             self.taskSteps = detail.taskSteps
@@ -472,11 +472,11 @@ final class AppStore: ObservableObject {
                         activeSession = detail.session
                         entries = detail.entries
                         cachedEntriesBySession[modelKey(for: current)] = detail.entries
-                        queuedPrompts = detail.queuedPrompts
+                        applyQueuedPrompts(detail.queuedPrompts)
                         pendingInteraction = detail.pendingInteraction
                         liveFocus = detail.liveFocus
                         taskSteps = detail.taskSteps
-                        updateSessionInList(detail.session)
+                        updateSessionInList(activeSession ?? detail.session)
                     }
                 }
                 return
@@ -962,7 +962,7 @@ final class AppStore: ObservableObject {
             let more = detail.hasMore ?? (detail.entries.count >= loadedEntryLimit)
             hasReachedHistoryStart = !more
             cachedEntriesBySession[cacheKey] = detail.entries
-            queuedPrompts = detail.queuedPrompts
+            applyQueuedPrompts(detail.queuedPrompts)
             pendingInteraction = detail.pendingInteraction
             liveFocus = detail.liveFocus
             taskSteps = detail.taskSteps
@@ -1001,7 +1001,7 @@ final class AppStore: ObservableObject {
             activeSession = detail.session
             entries = detail.entries
             cachedEntriesBySession[modelKey(for: session)] = detail.entries
-            queuedPrompts = detail.queuedPrompts
+            applyQueuedPrompts(detail.queuedPrompts)
             pendingInteraction = detail.pendingInteraction
             liveFocus = detail.liveFocus
             taskSteps = detail.taskSteps
@@ -1059,6 +1059,7 @@ final class AppStore: ObservableObject {
         let chosenMode = selectedPermissionModeOverrides[modelKey(for: session)]
         let willLikelyQueue = queueIfBusy && session.status == .running
         let optimisticId = "local-optimistic-\(UUID().uuidString)"
+        let optimisticQueueId = "local-queued-\(UUID().uuidString)"
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
 
         if !willLikelyQueue {
@@ -1078,6 +1079,24 @@ final class AppStore: ObservableObject {
             session.status = .running
             activeSession = session
             updateSessionInList(session)
+        } else {
+            // Immediately render an inline queued chat bubble so follow-up messages
+            // feel instantaneous in the conversation timeline with zero send lag.
+            queuedPrompts.append(
+                QueuedPrompt(
+                    id: optimisticQueueId,
+                    prompt: displayText,
+                    model: chosenModel,
+                    createdAtMs: nowMs,
+                    attachments: payloads,
+                    source: session.agent.rawValue,
+                    removable: false,
+                    canSendNow: false
+                )
+            )
+            session.queuedCount = queuedPrompts.count
+            activeSession = session
+            updateSessionInList(session)
         }
 
         do {
@@ -1094,6 +1113,7 @@ final class AppStore: ObservableObject {
             )
             if res.queued {
                 entries.removeAll { $0.id == optimisticId }
+                queuedPrompts.removeAll { $0.id == optimisticQueueId }
                 if let qid = res.queueId, !queuedPrompts.contains(where: { $0.id == qid }) {
                     queuedPrompts.append(
                         QueuedPrompt(
@@ -1108,34 +1128,61 @@ final class AppStore: ObservableObject {
                         )
                     )
                 }
-                session.queuedCount = max(res.queueLength, queuedPrompts.count)
-                activeSession = session
-                updateSessionInList(session)
+                applyQueuedPrompts(queuedPrompts)
                 Haptics.impact(.light)
-            } else if willLikelyQueue {
-                entries.append(
-                    TranscriptEntry(
-                        id: optimisticId,
-                        kind: .user,
-                        text: displayText,
-                        toolName: nil,
-                        toolArgs: nil,
-                        toolOutput: nil,
+            } else {
+                queuedPrompts.removeAll { $0.id == optimisticQueueId }
+                if let idx = entries.firstIndex(where: { $0.id == optimisticId }) {
+                    let old = entries[idx]
+                    entries[idx] = TranscriptEntry(
+                        id: old.id,
+                        kind: old.kind,
+                        text: old.text,
+                        toolName: old.toolName,
+                        toolArgs: old.toolArgs,
+                        toolOutput: old.toolOutput,
                         status: "sent",
-                        timestampMs: nowMs,
-                        model: chosenModel
+                        timestampMs: old.timestampMs,
+                        model: old.model
                     )
-                )
-                session.status = .running
-                activeSession = session
-                updateSessionInList(session)
+                } else if willLikelyQueue {
+                    let normDisplay = Self.normalizePromptForMatch(displayText)
+                    let alreadyLanded = entries.suffix(4).contains { e in
+                        e.kind == .user && Self.normalizePromptForMatch(e.text) == normDisplay
+                    }
+                    if !alreadyLanded {
+                        entries.append(
+                            TranscriptEntry(
+                                id: optimisticId,
+                                kind: .user,
+                                text: displayText,
+                                toolName: nil,
+                                toolArgs: nil,
+                                toolOutput: nil,
+                                status: "sent",
+                                timestampMs: nowMs,
+                                model: chosenModel
+                            )
+                        )
+                    }
+                }
+                if var latest = activeSession, latest.id == session.id, latest.agent == session.agent {
+                    latest.status = .running
+                    activeSession = latest
+                    updateSessionInList(latest)
+                }
+                applyQueuedPrompts(queuedPrompts)
             }
         } catch {
             entries.removeAll { $0.id == optimisticId }
-            if !willLikelyQueue {
-                session.status = .error
-                activeSession = session
-                updateSessionInList(session)
+            queuedPrompts.removeAll { $0.id == optimisticQueueId }
+            if var latest = activeSession, latest.id == session.id, latest.agent == session.agent {
+                latest.queuedCount = queuedPrompts.count
+                if !willLikelyQueue {
+                    latest.status = .error
+                }
+                activeSession = latest
+                updateSessionInList(latest)
             }
             conversationError = error.localizedDescription
         }
@@ -1386,13 +1433,15 @@ final class AppStore: ObservableObject {
         }
 
         if event.eventType == "queue.updated", let qp = event.queuedPrompts {
-            queuedPrompts = qp
-            current.queuedCount = qp.count
+            let incomingNorms = Set(qp.map { Self.normalizePromptForMatch($0.prompt) })
+            let inFlightLocal = queuedPrompts.filter {
+                $0.id.hasPrefix("local-queued-") && !incomingNorms.contains(Self.normalizePromptForMatch($0.prompt))
+            }
             if let st = event.status {
                 current.status = st
+                activeSession = current
             }
-            activeSession = current
-            updateSessionInList(current)
+            applyQueuedPrompts(qp + inFlightLocal)
             return
         }
 
@@ -1463,6 +1512,9 @@ final class AppStore: ObservableObject {
             current.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
             activeSession = current
             updateSessionInList(current)
+            if entry.kind == .user {
+                applyQueuedPrompts(queuedPrompts)
+            }
         }
 
         if event.eventType == "completed" {
@@ -1490,12 +1542,73 @@ final class AppStore: ObservableObject {
             }
             activeSession = current
             updateSessionInList(current)
+            applyQueuedPrompts(queuedPrompts)
         }
 
         if event.eventType == "error", let err = event.error {
             Haptics.notify(.error)
             conversationError = err
             current.status = .error
+            activeSession = current
+            updateSessionInList(current)
+        }
+    }
+
+    private static func normalizePromptForMatch(_ text: String) -> String {
+        var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let range = s.range(of: "\n\n[Attached files saved on host:") {
+            s = String(s[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let range = s.range(of: "\n\n📎 ") {
+            s = String(s[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return s.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    /// Reconciles server/local queue items against already-delivered user turns in `entries`
+    /// so an already-sent message never lingers as a ghost queued bubble (even against older host agents).
+    private static func reconcileQueuedPrompts(
+        _ candidates: [QueuedPrompt],
+        against entries: [TranscriptEntry]
+    ) -> [QueuedPrompt] {
+        guard !candidates.isEmpty else { return [] }
+        let deliveredUsers: [(norm: String, ts: Int64?)] = entries
+            .reversed()
+            .filter { $0.kind == .user }
+            .prefix(8)
+            .compactMap { entry in
+                let norm = normalizePromptForMatch(entry.text)
+                return norm.isEmpty ? nil : (norm, entry.timestampMs)
+            }
+
+        var seenIds = Set<String>()
+        var out: [QueuedPrompt] = []
+        for item in candidates {
+            guard seenIds.insert(item.id).inserted else { continue }
+            let norm = normalizePromptForMatch(item.prompt)
+            if !norm.isEmpty {
+                let toleranceMs: Int64 = item.id.hasPrefix("local-queued-") ? 2_000 : 5_000
+                let alreadyDelivered = deliveredUsers.contains { user in
+                    guard user.norm == norm else { return false }
+                    if let uts = user.ts {
+                        return uts >= item.createdAtMs - toleranceMs
+                    }
+                    return !item.id.hasPrefix("local-queued-")
+                }
+                if alreadyDelivered { continue }
+            }
+            out.append(item)
+        }
+        return out
+    }
+
+    private func applyQueuedPrompts(_ candidates: [QueuedPrompt]) {
+        let reconciled = Self.reconcileQueuedPrompts(candidates, against: entries)
+        if queuedPrompts != reconciled {
+            queuedPrompts = reconciled
+        }
+        if var current = activeSession, current.queuedCount != reconciled.count {
+            current.queuedCount = reconciled.count
             activeSession = current
             updateSessionInList(current)
         }

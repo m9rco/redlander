@@ -972,7 +972,7 @@ pub fn list_native_queue(session_id: &str) -> Vec<QueuedPrompt> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
 
-    // 1. Always inspect messages/undelivered/
+    // 1. Always inspect messages/undelivered/ (still respecting read.json if already marked read)
     let undelivered_dir = msg_dir.join("undelivered");
     if let Ok(entries) = std::fs::read_dir(&undelivered_dir) {
         for entry in entries.flatten() {
@@ -980,7 +980,13 @@ pub fn list_native_queue(session_id: &str) -> Vec<QueuedPrompt> {
             if p.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                && read_ids.contains(stem)
+            {
+                continue;
+            }
             if let Some(qp) = parse_agv_native_queue_file(&p)
+                && !read_ids.contains(&qp.id)
                 && seen.insert(qp.id.clone())
             {
                 out.push(qp);
@@ -1012,6 +1018,45 @@ pub fn list_native_queue(session_id: &str) -> Vec<QueuedPrompt> {
 
     out.sort_by_key(|q| q.created_at_ms);
     out
+}
+
+fn normalize_prompt_for_match(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(idx) = s.find("\n\n[Attached files saved on host:") {
+        s = s[..idx].trim();
+    }
+    if let Some(idx) = s.find("\n\n📎 ") {
+        s = s[..idx].trim();
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Drop any AGV native inbox item that has already landed in `transcript.jsonl` as a
+/// `User` entry (e.g. while `read.json` lags slightly behind transcript writes).
+fn filter_delivered_queue_items(queued: &mut Vec<QueuedPrompt>, entries: &[TranscriptEntry]) {
+    if queued.is_empty() || entries.is_empty() {
+        return;
+    }
+    let recent_users: Vec<(String, Option<i64>)> = entries
+        .iter()
+        .rev()
+        .filter(|e| e.kind == EntryKind::User)
+        .take(8)
+        .map(|e| (normalize_prompt_for_match(&e.text), e.timestamp_ms))
+        .filter(|(t, _)| !t.is_empty())
+        .collect();
+    if recent_users.is_empty() {
+        return;
+    }
+    queued.retain(|qp| {
+        let q_norm = normalize_prompt_for_match(&qp.prompt);
+        if q_norm.is_empty() {
+            return true;
+        }
+        !recent_users.iter().any(|(u_norm, u_ts)| {
+            *u_norm == q_norm && u_ts.is_none_or(|ts| ts >= qp.created_at_ms.saturating_sub(2_000))
+        })
+    });
 }
 
 fn get_session_meta(
@@ -1379,7 +1424,8 @@ pub fn get_session(
         let start = entries.len() - limit;
         entries = entries.split_off(start);
     }
-    let native_queued = list_native_queue(session_id);
+    let mut native_queued = list_native_queue(session_id);
+    filter_delivered_queue_items(&mut native_queued, &entries);
     session.queued_count = native_queued.len();
     session.message_count = entries.len();
     let effective_focus = if session.status == SessionStatus::Running
@@ -2436,4 +2482,58 @@ pub async fn send_message(
         task_steps: None,
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_queue(id: &str, prompt: &str, created_at_ms: i64) -> QueuedPrompt {
+        QueuedPrompt {
+            id: id.into(),
+            prompt: prompt.into(),
+            model: None,
+            created_at_ms,
+            attachments: Vec::new(),
+            source: Some("agv".into()),
+            removable: false,
+            can_send_now: false,
+        }
+    }
+
+    fn mk_user_entry(id: &str, text: &str, ts_ms: i64) -> TranscriptEntry {
+        TranscriptEntry {
+            id: id.into(),
+            kind: EntryKind::User,
+            text: text.into(),
+            tool_name: None,
+            tool_args: None,
+            tool_output: None,
+            status: Some("sent".into()),
+            timestamp_ms: Some(ts_ms),
+            model: None,
+            interaction: None,
+        }
+    }
+
+    #[test]
+    fn delivered_queue_item_is_filtered_when_user_entry_appears() {
+        let mut queued = vec![
+            mk_queue("q1", "同塔再试的时候就触摸不到弹弓了", 10_000),
+            mk_queue("q2", "第二条真正排队中的消息", 12_000),
+        ];
+        let entries = vec![mk_user_entry("u1", "同塔再试的时候就触摸不到弹弓了", 10_250)];
+        filter_delivered_queue_items(&mut queued, &entries);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].id, "q2");
+    }
+
+    #[test]
+    fn repeated_prompt_sent_later_is_not_filtered_by_earlier_turn() {
+        let mut queued = vec![mk_queue("q2", "proceed", 20_000)];
+        let entries = vec![mk_user_entry("u1", "proceed", 10_000)];
+        filter_delivered_queue_items(&mut queued, &entries);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].id, "q2");
+    }
 }

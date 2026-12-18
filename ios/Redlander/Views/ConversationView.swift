@@ -28,6 +28,7 @@ struct ConversationView: View {
     @State private var openedWebMedia: InlineMediaRef? = nil
     @State private var openedFileLink: RemoteFileTarget? = nil
     @State private var selectableText: String? = nil
+    @State private var scrollToBottomTrigger: Int = 0
     @FocusState private var composerFocused: Bool
 
     private var session: AgentSession {
@@ -162,6 +163,7 @@ struct ConversationView: View {
                     tint: session.agent.tint,
                     isDocked: true,
                     onSubmitReply: { reply in
+                        scrollToBottomTrigger += 1
                         Task {
                             await store.sendPrompt(
                                 reply,
@@ -184,26 +186,6 @@ struct ConversationView: View {
                 .padding(.vertical, 8)
                 .background(Color(.systemBackground))
                 .overlay(alignment: .top) { Divider() }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-
-            if !store.queuedPrompts.isEmpty {
-                MessageQueueDrawer(
-                    items: store.queuedPrompts,
-                    isAgentRunning: session.status == .running,
-                    tint: session.agent.tint,
-                    onSendNow: { item in
-                        Task { await store.sendQueuedPromptNow(item) }
-                    },
-                    onRemove: { item in
-                        Haptics.impact(.light)
-                        Task { await store.removeQueuedPrompt(item) }
-                    },
-                    onClearAll: {
-                        Haptics.notify(.warning)
-                        Task { await store.clearQueuedPrompts() }
-                    }
-                )
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
@@ -703,7 +685,7 @@ struct ConversationView: View {
             let short = detail.count > 44 ? String(detail.prefix(44)) + "…" : detail
             return "\(tool): \(short)"
         }
-        return "\(session.agent.displayName) is working… (type below to queue)"
+        return "\(session.agent.displayName) is thinking…"
     }
 
     private var transcriptScrollArea: some View {
@@ -770,6 +752,7 @@ struct ConversationView: View {
                                         agent: session.agent,
                                         onSelectText: { text in selectableText = text },
                                         onSubmitInteraction: { reply in
+                                            scrollToBottomTrigger += 1
                                             Task {
                                                 await store.sendPrompt(
                                                     reply,
@@ -846,6 +829,34 @@ struct ConversationView: View {
                             .id("typing-tail")
                         }
 
+                        if !store.queuedPrompts.isEmpty {
+                            ForEach(Array(store.queuedPrompts.enumerated()), id: \.element.id) { idx, item in
+                                InlineQueuedBubbleView(
+                                    item: item,
+                                    position: idx + 1,
+                                    totalCount: store.queuedPrompts.count,
+                                    agent: session.agent,
+                                    isAgentRunning: session.status == .running,
+                                    onSendNow: {
+                                        scrollToBottomTrigger += 1
+                                        Task { await store.sendQueuedPromptNow(item) }
+                                    },
+                                    onRemove: {
+                                        Haptics.impact(.light)
+                                        Task { await store.removeQueuedPrompt(item) }
+                                    },
+                                    onSelectText: { text in
+                                        selectableText = text
+                                    }
+                                )
+                                .id("queued-\(item.id)")
+                                .transition(.asymmetric(
+                                    insertion: .move(edge: .bottom).combined(with: .opacity),
+                                    removal: .opacity
+                                ))
+                            }
+                        }
+
                         if let err = store.conversationError {
                             HStack(alignment: .top, spacing: 8) {
                                 Image(systemName: "exclamationmark.triangle.fill")
@@ -897,19 +908,44 @@ struct ConversationView: View {
                 .onChange(of: store.streamingBuffer) { _, _ in
                     proxy.scrollTo("bottom-anchor", anchor: .bottom)
                 }
+                .onChange(of: scrollToBottomTrigger) { _, _ in
+                    didInitialScroll = true
+                    DispatchQueue.main.async {
+                        withAnimation(.easeOut(duration: 0.22)) {
+                            proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                        }
+                    }
+                }
+                .onChange(of: store.queuedPrompts.count) { oldCount, newCount in
+                    guard didInitialScroll, newCount > oldCount, !showJumpToBottom else { return }
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                    }
+                }
                 .overlay(alignment: .bottomTrailing) {
-                    if showJumpToBottom && !store.entries.isEmpty {
+                    if showJumpToBottom && (!store.entries.isEmpty || !store.queuedPrompts.isEmpty) {
                         Button {
                             Haptics.impact(.light)
                             withAnimation(.spring(duration: 0.25)) {
                                 proxy.scrollTo("bottom-anchor", anchor: .bottom)
                             }
                         } label: {
-                            Image(systemName: "arrow.down.circle.fill")
-                                .font(.title2)
-                                .symbolRenderingMode(.palette)
-                                .foregroundStyle(.white, session.agent.tint)
-                                .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+                            ZStack(alignment: .topTrailing) {
+                                Image(systemName: "arrow.down.circle.fill")
+                                    .font(.title2)
+                                    .symbolRenderingMode(.palette)
+                                    .foregroundStyle(.white, session.agent.tint)
+                                    .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+                                if !store.queuedPrompts.isEmpty {
+                                    Text("\(store.queuedPrompts.count)")
+                                        .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 4)
+                                        .frame(minWidth: 16, minHeight: 16)
+                                        .background(Color.orange, in: Capsule())
+                                        .offset(x: 4, y: -4)
+                                }
+                            }
                         }
                         .padding(.trailing, 14)
                         .padding(.bottom, 12)
@@ -1216,7 +1252,7 @@ struct ConversationView: View {
                 .accessibilityLabel("Attach Files or Photos")
 
                 TextField(
-                    isRunning ? "Queue next instruction for \(session.agent.shortBadge)…" : "Message \(session.agent.displayName)…",
+                    isRunning ? "Send follow-up to \(session.agent.shortBadge)…" : "Message \(session.agent.displayName)…",
                     text: $draft,
                     axis: .vertical
                 )
@@ -1227,8 +1263,8 @@ struct ConversationView: View {
                 .overlay(
                     RoundedRectangle(cornerRadius: 20)
                         .stroke(
-                            isRunning && hasPayload
-                                ? Color.blue.opacity(0.45)
+                            hasPayload
+                                ? session.agent.tint.opacity(0.45)
                                 : Color.primary.opacity(0.08),
                             lineWidth: 1
                         )
@@ -1236,20 +1272,19 @@ struct ConversationView: View {
                 .focused($composerFocused)
 
                 if isRunning {
-                    // Always allow stopping active run
+                    // Compact stop control alongside the live chat Send button
                     Button {
                         Haptics.notify(.warning)
                         Task { await store.cancelActiveRun() }
                     } label: {
                         Image(systemName: "stop.fill")
-                            .font(.subheadline.weight(.semibold))
+                            .font(.caption.weight(.bold))
                             .foregroundStyle(.white)
-                            .frame(width: 36, height: 36)
+                            .frame(width: hasPayload ? 32 : 36, height: hasPayload ? 32 : 36)
                             .background(.red, in: Circle())
                     }
                     .accessibilityLabel("Stop Run")
 
-                    // When user types or attaches files while running, offer 1-tap Enqueue!
                     if hasPayload {
                         Button {
                             Haptics.impact(.medium)
@@ -1258,15 +1293,16 @@ struct ConversationView: View {
                             draft = ""
                             pendingAttachments = []
                             composerFocused = false
+                            scrollToBottomTrigger += 1
                             Task { await store.sendPrompt(text, queueIfBusy: true, attachments: files) }
                         } label: {
-                            Image(systemName: "text.badge.plus")
-                                .font(.subheadline.weight(.bold))
+                            Image(systemName: "arrow.up")
+                                .font(.body.weight(.bold))
                                 .foregroundStyle(.white)
                                 .frame(width: 38, height: 38)
-                                .background(Color.blue.gradient, in: Circle())
+                                .background(session.agent.tint.gradient, in: Circle())
                         }
-                        .accessibilityLabel("Add to Queue")
+                        .accessibilityLabel("Send Follow-up")
                         .transition(.scale.combined(with: .opacity))
                     }
                 } else {
@@ -1277,6 +1313,7 @@ struct ConversationView: View {
                         draft = ""
                         pendingAttachments = []
                         composerFocused = false
+                        scrollToBottomTrigger += 1
                         Task { await store.sendPrompt(text, queueIfBusy: true, attachments: files) }
                     } label: {
                         Image(systemName: "arrow.up")
@@ -1284,7 +1321,7 @@ struct ConversationView: View {
                             .foregroundStyle(.white)
                             .frame(width: 38, height: 38)
                             .background(
-                                hasPayload ? session.agent.tint : Color.gray.opacity(0.35),
+                                hasPayload ? AnyShapeStyle(session.agent.tint.gradient) : AnyShapeStyle(Color.gray.opacity(0.35)),
                                 in: Circle()
                             )
                     }
@@ -1318,129 +1355,127 @@ private struct ContextRingIcon: View {
     }
 }
 
-// MARK: - Message Queue Drawer
+// MARK: - Inline Queued Chat Bubble (Native Chatbox Feel)
 
-private struct MessageQueueDrawer: View {
-    let items: [QueuedPrompt]
+private struct InlineQueuedBubbleView: View {
+    let item: QueuedPrompt
+    let position: Int
+    let totalCount: Int
+    let agent: AgentKind
     let isAgentRunning: Bool
-    let tint: Color
-    let onSendNow: (QueuedPrompt) -> Void
-    let onRemove: (QueuedPrompt) -> Void
-    let onClearAll: () -> Void
+    let onSendNow: () -> Void
+    let onRemove: () -> Void
+    let onSelectText: (String) -> Void
 
-    private var primaryBadge: String? {
-        items.first(where: { $0.sourceBadgeLabel != nil })?.sourceBadgeLabel
+    private var isLocalSending: Bool {
+        item.id.hasPrefix("local-queued-")
     }
 
-    private var hasNativeItems: Bool {
-        items.contains(where: \.isNative)
-    }
-
-    private var hasRemovableItems: Bool {
-        items.contains(where: \.removable)
+    private var bubbleShape: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(
+            topLeadingRadius: 18,
+            bottomLeadingRadius: 18,
+            bottomTrailingRadius: 5,
+            topTrailingRadius: 18
+        )
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Image(systemName: hasNativeItems ? "tray.full.fill" : "clock.arrow.circlepath")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(hasNativeItems ? tint : .blue)
-                Text("Queue (\(items.count))")
-                    .font(.caption.weight(.bold))
-                if let badge = primaryBadge {
-                    Text(badge)
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(hasNativeItems ? tint : .secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            (hasNativeItems ? tint : Color.secondary).opacity(0.14),
-                            in: Capsule()
-                        )
-                }
-                Text(
-                    hasNativeItems
-                        ? (isAgentRunning ? "· Synced natively" : "· Queued in agent")
-                        : (isAgentRunning ? "· Auto-sends when idle" : "· Ready to send")
-                )
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                Spacer()
-                if hasRemovableItems {
-                    Button("Clear", role: .destructive, action: onClearAll)
-                        .font(.caption2.weight(.semibold))
-                }
-            }
-            .padding(.horizontal, 12)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
-                        HStack(spacing: 8) {
-                            Text("#\(idx + 1)")
-                                .font(.caption2.weight(.bold).monospacedDigit())
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(item.isNative ? tint : Color.blue, in: Capsule())
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(item.prompt)
-                                    .font(.caption.weight(.medium))
-                                    .lineLimit(1)
-                                    .frame(maxWidth: 195, alignment: .leading)
-                                if let m = item.model, !m.isEmpty {
-                                    Text(m)
-                                        .font(.system(size: 10, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-
-                            if item.canSendNow {
-                                Button {
-                                    Haptics.impact(.medium)
-                                    onSendNow(item)
-                                } label: {
-                                    Image(systemName: "paperplane.fill")
-                                        .font(.caption2)
-                                        .foregroundStyle(tint)
-                                        .padding(4)
-                                        .background(tint.opacity(0.12), in: Circle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Send Queued Prompt Now")
-                            }
-
-                            if item.removable {
-                                Button {
-                                    onRemove(item)
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Remove Queued Prompt")
+        HStack {
+            Spacer(minLength: 42)
+            VStack(alignment: .trailing, spacing: 4) {
+                RichMessageView(text: item.prompt, isUserBubble: true)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(agent.tint.opacity(isLocalSending ? 0.85 : 0.72), in: bubbleShape)
+                    .overlay(
+                        bubbleShape
+                            .stroke(
+                                agent.tint.opacity(0.9),
+                                style: StrokeStyle(lineWidth: 1, dash: isLocalSending ? [] : [5, 3])
+                            )
+                    )
+                    .contextMenu {
+                        Button {
+                            UIPasteboard.general.string = item.prompt
+                            Haptics.notify(.success)
+                        } label: {
+                            Label("Copy", systemImage: "doc.on.doc")
+                        }
+                        Button {
+                            onSelectText(item.prompt)
+                        } label: {
+                            Label("Select Text", systemImage: "text.cursor")
+                        }
+                        if item.canSendNow {
+                            Button {
+                                onSendNow()
+                            } label: {
+                                Label("Send Now", systemImage: "paperplane.fill")
                             }
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12)
-                                .stroke((item.isNative ? tint : Color.blue).opacity(0.24), lineWidth: 1)
+                        if item.removable {
+                            Button(role: .destructive) {
+                                onRemove()
+                            } label: {
+                                Label("Cancel Queued Message", systemImage: "trash")
+                            }
+                        }
+                    }
+
+                HStack(spacing: 6) {
+                    if let m = item.model, !m.isEmpty {
+                        Text(m)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.tertiary)
+                    }
+                    if isLocalSending {
+                        ProgressView().scaleEffect(0.55)
+                        Text("Sending…")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Image(systemName: "clock")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(agent.tint.opacity(0.85))
+                        Text(
+                            totalCount > 1
+                                ? "Queued #\(position)"
+                                : (isAgentRunning ? "Queued · next turn" : "Queued")
                         )
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+
+                        if item.canSendNow {
+                            Button {
+                                Haptics.impact(.medium)
+                                onSendNow()
+                            } label: {
+                                Label("Send Now", systemImage: "paperplane.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(agent.tint)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2.5)
+                                    .background(agent.tint.opacity(0.14), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if item.removable {
+                            Button {
+                                onRemove()
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Cancel Queued Message")
+                        }
                     }
                 }
-                .padding(.horizontal, 12)
+                .padding(.trailing, 4)
             }
-        }
-        .padding(.vertical, 8)
-        .background((hasNativeItems ? tint : Color.blue).opacity(0.06))
-        .overlay(alignment: .top) {
-            Divider()
         }
     }
 }
@@ -1678,13 +1713,34 @@ private struct EntryBubbleView: View {
     var body: some View {
         switch entry.kind {
         case .user:
+            let userBubbleShape = UnevenRoundedRectangle(
+                topLeadingRadius: 18,
+                bottomLeadingRadius: 18,
+                bottomTrailingRadius: 5,
+                topTrailingRadius: 18
+            )
             HStack {
                 Spacer(minLength: 42)
                 VStack(alignment: .trailing, spacing: 4) {
                     RichMessageView(text: entry.text, isUserBubble: true)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
-                        .background(agent.tint.gradient, in: RoundedRectangle(cornerRadius: 18))
+                        .background(agent.tint.gradient, in: userBubbleShape)
+                        .contextMenu {
+                            Button {
+                                UIPasteboard.general.string = entry.text
+                                Haptics.notify(.success)
+                            } label: {
+                                Label("Copy", systemImage: "doc.on.doc")
+                            }
+                            if let onSelectText {
+                                Button {
+                                    onSelectText(entry.text)
+                                } label: {
+                                    Label("Select Text", systemImage: "text.cursor")
+                                }
+                            }
+                        }
 
                     HStack(spacing: 4) {
                         if let m = entry.model, !m.isEmpty {
@@ -1697,9 +1753,14 @@ private struct EntryBubbleView: View {
                             Text("Sending…")
                                 .font(.caption2)
                                 .foregroundStyle(.tertiary)
-                        } else if let formattedTime {
-                            Text(formattedTime)
-                                .font(.caption2)
+                        } else {
+                            if let formattedTime {
+                                Text(formattedTime)
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 9, weight: .semibold))
                                 .foregroundStyle(.tertiary)
                         }
                     }

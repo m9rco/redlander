@@ -114,6 +114,7 @@ where
     let mut events_rx = manager.subscribe_events();
     let writer_ev = writer.clone();
     let subs_ev = subscriptions.clone();
+    let seen_ev = poll_seen.clone();
     let forward_task = tokio::spawn(async move {
         while let Ok(ev) = events_rx.recv().await {
             let should_send = {
@@ -129,6 +130,28 @@ where
                 let mut w = writer_ev.lock().await;
                 if w.write_json(&env).await.is_err() {
                     break;
+                }
+                drop(w);
+                // Keep `watch_task`'s `poll_seen` synchronized with any queue/status events
+                // pushed directly via `events_tx`, so when an agent drains a native queue
+                // within <500ms, the watcher sees `prev_state.queued_ids != next_state.queued_ids`
+                // and reliably emits `queue.updated([])` to clear the client UI.
+                if ev.queued_prompts.is_some() || ev.status.is_some() {
+                    let mut map = seen_ev.lock().await;
+                    if let Some(st) = map.get_mut(&(ev.agent, ev.session_id.clone())) {
+                        if let Some(ref qp) = ev.queued_prompts {
+                            st.queued_ids = qp.iter().map(|q| q.id.clone()).collect();
+                            st.change_sig = 0;
+                        }
+                        if let Some(status) = ev.status
+                            && matches!(
+                                ev.event_type.as_str(),
+                                "status" | "completed" | "queue.updated"
+                            )
+                        {
+                            st.status = status;
+                        }
+                    }
                 }
             }
         }
@@ -491,10 +514,10 @@ async fn dispatch(
                 let target_key = (p.agent, p.session_id.clone());
                 subscriptions.lock().await.insert(target_key.clone());
                 let res = manager.send_message(p).await?;
-                if !res.queued
-                    && let Some(st) = poll_seen.lock().await.get_mut(&target_key)
-                {
-                    st.status = SessionStatus::Running;
+                if let Some(st) = poll_seen.lock().await.get_mut(&target_key) {
+                    if !res.queued {
+                        st.status = SessionStatus::Running;
+                    }
                     st.change_sig = 0;
                 }
                 Ok(serde_json::to_value(res)?)
@@ -509,11 +532,12 @@ async fn dispatch(
             "session.queue.add" => {
                 let mut p: SessionSendParams = serde_json::from_value(params)?;
                 p.queue_if_busy = true;
-                subscriptions
-                    .lock()
-                    .await
-                    .insert((p.agent, p.session_id.clone()));
+                let target_key = (p.agent, p.session_id.clone());
+                subscriptions.lock().await.insert(target_key.clone());
                 let res = manager.send_message(p).await?;
+                if let Some(st) = poll_seen.lock().await.get_mut(&target_key) {
+                    st.change_sig = 0;
+                }
                 Ok(serde_json::to_value(res)?)
             }
 
