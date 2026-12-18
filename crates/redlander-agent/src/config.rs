@@ -322,19 +322,182 @@ pub fn augmented_path() -> String {
     parts.join(sep)
 }
 
+/// Tokenize a single Windows batch command line into unquoted tokens.
+#[cfg(any(windows, test))]
+fn split_windows_bat_tokens(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    for ch in line.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+#[cfg(any(windows, test))]
+fn expand_bat_dp0(token: &str, bat_dir: &Path) -> String {
+    let mut base = bat_dir.to_string_lossy().into_owned();
+    if !base.ends_with('\\') && !base.ends_with('/') {
+        base.push('\\');
+    }
+    let trimmed_base = base.trim_end_matches(['\\', '/']);
+    token
+        .replace("%~dp0", &base)
+        .replace("%~DP0", &base)
+        .replace("%dp0%\\", &base)
+        .replace("%DP0%\\", &base)
+        .replace("%dp0%", trimmed_base)
+        .replace("%DP0%", trimmed_base)
+}
+
+/// Unwrap simple Windows `.bat` / `.cmd` shims (such as Antigravity's `agentapi.bat`
+/// or npm-generated `codex.cmd` / `codebuddy.cmd`) into the underlying native executable
+/// and fixed prefix arguments so callers can invoke `CreateProcessW` directly instead of
+/// `cmd.exe /C`, which truncates command lines at the first newline (`\n`) and mangles
+/// shell metacharacters (`&`, `|`, `<`, `>`, `%`, `^`, `"`).
+#[cfg(any(windows, test))]
+pub(crate) fn parse_windows_bat_shim_content(
+    content: &str,
+    bat_dir: &Path,
+) -> Option<(PathBuf, Vec<String>)> {
+    for raw_line in content.lines().rev() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(without_splat_raw) = line.strip_suffix("%*") else {
+            continue;
+        };
+        // Standard npm `cmd-shim` lines look like:
+        //   endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\...\cli.js" %*
+        let candidate = without_splat_raw
+            .rsplit(" & ")
+            .next()
+            .unwrap_or(without_splat_raw)
+            .trim();
+        let lower = candidate.to_ascii_lowercase();
+        if candidate.is_empty()
+            || lower.starts_with("@echo")
+            || lower.starts_with("echo ")
+            || lower.starts_with("rem ")
+            || lower.starts_with("::")
+            || lower.starts_with("setlocal")
+            || lower.starts_with("endlocal")
+            || lower.starts_with("goto ")
+            || lower.starts_with("if ")
+            || lower.starts_with("set ")
+            || lower.starts_with('@')
+        {
+            continue;
+        }
+        let mut tokens = split_windows_bat_tokens(candidate);
+        if tokens.is_empty() {
+            continue;
+        }
+        if tokens[0].eq_ignore_ascii_case("call") {
+            tokens.remove(0);
+            if tokens.is_empty() {
+                continue;
+            }
+        }
+        let first = expand_bat_dp0(&tokens[0], bat_dir);
+        let first_lower = first.to_ascii_lowercase();
+
+        // 1. Direct `.exe` wrapper (e.g. `"C:\...\language_server.exe" agentapi %*`).
+        if first_lower.ends_with(".exe") {
+            let prefix_args = tokens[1..]
+                .iter()
+                .map(|t| expand_bat_dp0(t, bat_dir))
+                .collect();
+            return Some((PathBuf::from(first), prefix_args));
+        }
+
+        // 2. Standard npm `.cmd` shim (e.g. `"%_prog%" "%dp0%\node_modules\...\codex.js" %*`).
+        if (first_lower == "%_prog%" || first_lower == "node" || first_lower == "node.exe")
+            && tokens.len() >= 2
+        {
+            let prefix_args: Vec<String> = tokens[1..]
+                .iter()
+                .map(|t| expand_bat_dp0(t, bat_dir))
+                .collect();
+            if prefix_args
+                .last()
+                .map(|s| {
+                    let sl = s.to_ascii_lowercase();
+                    sl.ends_with(".js") || sl.ends_with(".cjs") || sl.ends_with(".mjs")
+                })
+                .unwrap_or(false)
+            {
+                let local_node = bat_dir.join("node.exe");
+                let node_exe = if local_node.is_file() {
+                    local_node
+                } else {
+                    resolve_binary("node").unwrap_or_else(|| PathBuf::from("node.exe"))
+                };
+                return Some((node_exe, prefix_args));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn resolve_windows_bat_shim(bin: &Path) -> Option<(PathBuf, Vec<String>)> {
+    let content = fs::read_to_string(bin).ok()?;
+    let bat_dir = bin.parent()?;
+    let (exe, prefix_args) = parse_windows_bat_shim_content(&content, bat_dir)?;
+    let exe_ok = exe.is_file()
+        || (exe.components().count() == 1 && resolve_binary(&exe.to_string_lossy()).is_some());
+    if !exe_ok {
+        return None;
+    }
+    if let Some(script) = prefix_args.last() {
+        let sl = script.to_ascii_lowercase();
+        if (sl.ends_with(".js") || sl.ends_with(".cjs") || sl.ends_with(".mjs"))
+            && !Path::new(script).is_file()
+        {
+            return None;
+        }
+    }
+    Some((exe, prefix_args))
+}
+
 #[cfg(windows)]
 pub fn std_command(bin: &Path) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let ext = bin
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
-    if matches!(ext.as_deref(), Some("cmd" | "bat")) {
-        let mut cmd = std::process::Command::new("cmd.exe");
-        cmd.arg("/C").arg(bin);
-        cmd
+    let mut cmd = if matches!(ext.as_deref(), Some("cmd" | "bat")) {
+        if let Some((exe, prefix_args)) = resolve_windows_bat_shim(bin) {
+            let mut c = std::process::Command::new(exe);
+            c.args(prefix_args);
+            c
+        } else {
+            let mut c = std::process::Command::new("cmd.exe");
+            c.arg("/C").arg(bin);
+            c
+        }
     } else {
         std::process::Command::new(bin)
-    }
+    };
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
 }
 
 #[cfg(not(windows))]
@@ -344,17 +507,26 @@ pub fn std_command(bin: &Path) -> std::process::Command {
 
 #[cfg(windows)]
 pub fn tokio_command(bin: &Path) -> tokio::process::Command {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let ext = bin
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
-    if matches!(ext.as_deref(), Some("cmd" | "bat")) {
-        let mut cmd = tokio::process::Command::new("cmd.exe");
-        cmd.arg("/C").arg(bin);
-        cmd
+    let mut cmd = if matches!(ext.as_deref(), Some("cmd" | "bat")) {
+        if let Some((exe, prefix_args)) = resolve_windows_bat_shim(bin) {
+            let mut c = tokio::process::Command::new(exe);
+            c.args(prefix_args);
+            c
+        } else {
+            let mut c = tokio::process::Command::new("cmd.exe");
+            c.arg("/C").arg(bin);
+            c
+        }
     } else {
         tokio::process::Command::new(bin)
-    }
+    };
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
 }
 
 #[cfg(not(windows))]
@@ -611,5 +783,33 @@ pub fn apply_proxy_env(cmd: &mut tokio::process::Command) {
                 cmd.env(var, "localhost,127.0.0.1,::1,*.local");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unwraps_antigravity_agentapi_bat() {
+        let bat = "@echo off\r\n\"C:\\Users\\local_wnh8t7z\\AppData\\Local\\Programs\\antigravity\\resources\\bin\\language_server.exe\" agentapi %*\r\n";
+        let (exe, args) = parse_windows_bat_shim_content(bat, Path::new("C:\\Users\\u\\.gemini\\antigravity\\bin"))
+            .expect("should unwrap agentapi.bat");
+        assert_eq!(
+            exe,
+            PathBuf::from("C:\\Users\\local_wnh8t7z\\AppData\\Local\\Programs\\antigravity\\resources\\bin\\language_server.exe")
+        );
+        assert_eq!(args, vec!["agentapi"]);
+    }
+
+    #[test]
+    fn unwraps_npm_cmd_shim() {
+        let cmd = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n";
+        let (_exe, args) = parse_windows_bat_shim_content(cmd, Path::new("C:\\Users\\u\\AppData\\Roaming\\npm"))
+            .expect("should unwrap npm cmd shim");
+        assert_eq!(
+            args,
+            vec!["C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js"]
+        );
     }
 }

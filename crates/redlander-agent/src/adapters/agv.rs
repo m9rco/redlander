@@ -2429,30 +2429,55 @@ pub async fn send_message(
 
     let bin_dir = agv_home()?.join("bin");
     #[cfg(windows)]
-    let agentapi = {
+    let mut cmd = {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let exe = bin_dir.join("agentapi.exe");
         let bat = bin_dir.join("agentapi.bat");
-        if bat.is_file() {
-            bat
+        if exe.is_file() {
+            crate::config::tokio_command(&exe)
+        } else if bat.is_file() {
+            // `tokio_command` unwraps `agentapi.bat` directly into `language_server.exe agentapi`
+            // so Windows `CreateProcessW` passes multi-line prompts verbatim without `cmd.exe` truncation.
+            crate::config::tokio_command(&bat)
+        } else if let Some(ls_exe) = std::env::var("LOCALAPPDATA")
+            .ok()
+            .into_iter()
+            .flat_map(|d| {
+                let base = PathBuf::from(d).join("Programs");
+                [
+                    base.join("antigravity")
+                        .join("resources")
+                        .join("bin")
+                        .join("language_server.exe"),
+                    base.join("Antigravity")
+                        .join("resources")
+                        .join("bin")
+                        .join("language_server.exe"),
+                ]
+            })
+            .find(|p| p.is_file())
+        {
+            let mut c = Command::new(ls_exe);
+            c.arg("agentapi");
+            c.creation_flags(CREATE_NO_WINDOW);
+            c
         } else {
-            bin_dir.join("agentapi.exe")
+            bail!(
+                "Antigravity agentapi helper not found at {}",
+                bat.display()
+            );
         }
     };
     #[cfg(not(windows))]
-    let agentapi = bin_dir.join("agentapi");
-    anyhow::ensure!(
-        agentapi.is_file(),
-        "Antigravity agentapi helper not found at {}",
-        agentapi.display()
-    );
-
-    #[cfg(windows)]
     let mut cmd = {
-        let mut c = Command::new("cmd.exe");
-        c.arg("/C").arg(&agentapi);
-        c
+        let agentapi = bin_dir.join("agentapi");
+        anyhow::ensure!(
+            agentapi.is_file(),
+            "Antigravity agentapi helper not found at {}",
+            agentapi.display()
+        );
+        Command::new(&agentapi)
     };
-    #[cfg(not(windows))]
-    let mut cmd = Command::new(&agentapi);
     cmd.env("ANTIGRAVITY_LS_ADDRESS", &bridge.ls_address)
         .env("ANTIGRAVITY_CSRF_TOKEN", &bridge.csrf_token)
         .arg("send-message")
