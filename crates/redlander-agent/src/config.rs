@@ -793,11 +793,16 @@ mod tests {
     #[test]
     fn unwraps_antigravity_agentapi_bat() {
         let bat = "@echo off\r\n\"C:\\Users\\local_wnh8t7z\\AppData\\Local\\Programs\\antigravity\\resources\\bin\\language_server.exe\" agentapi %*\r\n";
-        let (exe, args) = parse_windows_bat_shim_content(bat, Path::new("C:\\Users\\u\\.gemini\\antigravity\\bin"))
-            .expect("should unwrap agentapi.bat");
+        let (exe, args) = parse_windows_bat_shim_content(
+            bat,
+            Path::new("C:\\Users\\u\\.gemini\\antigravity\\bin"),
+        )
+        .expect("should unwrap agentapi.bat");
         assert_eq!(
             exe,
-            PathBuf::from("C:\\Users\\local_wnh8t7z\\AppData\\Local\\Programs\\antigravity\\resources\\bin\\language_server.exe")
+            PathBuf::from(
+                "C:\\Users\\local_wnh8t7z\\AppData\\Local\\Programs\\antigravity\\resources\\bin\\language_server.exe"
+            )
         );
         assert_eq!(args, vec!["agentapi"]);
     }
@@ -805,11 +810,14 @@ mod tests {
     #[test]
     fn unwraps_npm_cmd_shim() {
         let cmd = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n";
-        let (_exe, args) = parse_windows_bat_shim_content(cmd, Path::new("C:\\Users\\u\\AppData\\Roaming\\npm"))
-            .expect("should unwrap npm cmd shim");
+        let (_exe, args) =
+            parse_windows_bat_shim_content(cmd, Path::new("C:\\Users\\u\\AppData\\Roaming\\npm"))
+                .expect("should unwrap npm cmd shim");
         assert_eq!(
             args,
-            vec!["C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js"]
+            vec![
+                "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js"
+            ]
         );
     }
 }

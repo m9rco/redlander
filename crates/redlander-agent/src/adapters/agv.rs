@@ -2462,10 +2462,7 @@ pub async fn send_message(
             c.creation_flags(CREATE_NO_WINDOW);
             c
         } else {
-            bail!(
-                "Antigravity agentapi helper not found at {}",
-                bat.display()
-            );
+            bail!("Antigravity agentapi helper not found at {}", bat.display());
         }
     };
     #[cfg(not(windows))]
@@ -2547,7 +2544,11 @@ mod tests {
             mk_queue("q1", "同塔再试的时候就触摸不到弹弓了", 10_000),
             mk_queue("q2", "第二条真正排队中的消息", 12_000),
         ];
-        let entries = vec![mk_user_entry("u1", "同塔再试的时候就触摸不到弹弓了", 10_250)];
+        let entries = vec![mk_user_entry(
+            "u1",
+            "同塔再试的时候就触摸不到弹弓了",
+            10_250,
+        )];
         filter_delivered_queue_items(&mut queued, &entries);
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].id, "q2");
