@@ -1393,11 +1393,12 @@ pub fn get_session(
                     || session.status == SessionStatus::WaitingInput;
                 inter.pending = true;
                 inter.requires_desktop = blocks_desktop;
-                if let Some(entry) = entries.iter_mut().rev().take(6).find(|e| {
-                    e.interaction
-                        .as_ref()
-                        .is_some_and(|i| i.kind == "question")
-                }) && let Some(ref mut e_inter) = entry.interaction
+                if let Some(entry) = entries
+                    .iter_mut()
+                    .rev()
+                    .take(6)
+                    .find(|e| e.interaction.as_ref().is_some_and(|i| i.kind == "question"))
+                    && let Some(ref mut e_inter) = entry.interaction
                 {
                     e_inter.pending = true;
                     e_inter.requires_desktop = blocks_desktop;
