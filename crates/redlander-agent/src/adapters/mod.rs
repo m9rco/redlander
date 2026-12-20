@@ -490,7 +490,11 @@ impl AgentManager {
                     return meta.running;
                 }
                 if let Ok(detail) = self.get_session(agent, session_id, 1).await {
-                    return detail.session.status == SessionStatus::Running;
+                    return detail.session.status == SessionStatus::Running
+                        || detail
+                            .pending_interaction
+                            .as_ref()
+                            .is_some_and(|i| i.requires_desktop);
                 }
                 false
             }
@@ -1577,6 +1581,29 @@ impl AgentManager {
 
     pub async fn cancel_run(&self, agent: AgentKind, session_id: &str) -> Result<bool> {
         let mut stopped = false;
+        if agent == AgentKind::Agv {
+            // Antigravity's ConversationService/agentapi does not expose a remote turn-cancel RPC.
+            // If the desktop conversation is genuinely still running/waiting approval, report that
+            // truthfully instead of emitting a fake Idle event that snaps back 500ms later.
+            let agv_still_running = match agv::fetch_conversation_meta(session_id).await {
+                Some(meta) => meta.running,
+                None => self
+                    .get_session(AgentKind::Agv, session_id, 1)
+                    .await
+                    .map(|d| {
+                        matches!(
+                            d.session.status,
+                            SessionStatus::Running | SessionStatus::WaitingInput
+                        )
+                    })
+                    .unwrap_or(false),
+            };
+            if agv_still_running {
+                bail!(
+                    "Antigravity runs cannot be stopped remotely; please Allow, Deny, or Stop in Antigravity Desktop UI."
+                );
+            }
+        }
         self.cancelled_runs.lock().await.insert(
             (agent, session_id.to_owned()),
             chrono::Utc::now().timestamp_millis(),

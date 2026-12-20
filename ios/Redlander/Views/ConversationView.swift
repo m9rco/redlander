@@ -162,6 +162,7 @@ struct ConversationView: View {
                     interaction: pending,
                     tint: session.agent.tint,
                     isDocked: true,
+                    canCancelRun: session.agent != .agv,
                     onSubmitReply: { reply in
                         scrollToBottomTrigger += 1
                         Task {
@@ -180,6 +181,9 @@ struct ConversationView: View {
                     },
                     onCancelRun: {
                         Task { await store.cancelActiveRun() }
+                    },
+                    onRefresh: {
+                        Task { await store.refreshActiveSession() }
                     }
                 )
                 .padding(.horizontal, 12)
@@ -830,6 +834,8 @@ struct ConversationView: View {
                         }
 
                         if !store.queuedPrompts.isEmpty {
+                            let waitingDesktop = session.status == .waitingInput
+                                && store.pendingInteraction?.requiresDesktop == true
                             ForEach(Array(store.queuedPrompts.enumerated()), id: \.element.id) { idx, item in
                                 InlineQueuedBubbleView(
                                     item: item,
@@ -837,6 +843,7 @@ struct ConversationView: View {
                                     totalCount: store.queuedPrompts.count,
                                     agent: session.agent,
                                     isAgentRunning: session.status == .running,
+                                    isWaitingApproval: waitingDesktop,
                                     onSendNow: {
                                         scrollToBottomTrigger += 1
                                         Task { await store.sendQueuedPromptNow(item) }
@@ -981,6 +988,9 @@ struct ConversationView: View {
         let trimmedDraft = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasPayload = !trimmedDraft.isEmpty || !pendingAttachments.isEmpty
         let isRunning = session.status == .running
+        let isWaitingDesktop = session.status == .waitingInput
+            && store.pendingInteraction?.requiresDesktop == true
+        let canStopRun = isRunning && session.agent != .agv
 
         return VStack(spacing: 8) {
             // Pending file/image attachment strip
@@ -1252,7 +1262,9 @@ struct ConversationView: View {
                 .accessibilityLabel("Attach Files or Photos")
 
                 TextField(
-                    isRunning ? "Send follow-up to \(session.agent.shortBadge)…" : "Message \(session.agent.displayName)…",
+                    isWaitingDesktop
+                        ? "Queue message (waiting desktop approval)…"
+                        : (isRunning ? "Send follow-up to \(session.agent.shortBadge)…" : "Message \(session.agent.displayName)…"),
                     text: $draft,
                     axis: .vertical
                 )
@@ -1271,7 +1283,7 @@ struct ConversationView: View {
                 )
                 .focused($composerFocused)
 
-                if isRunning {
+                if canStopRun {
                     // Compact stop control alongside the live chat Send button
                     Button {
                         Haptics.notify(.warning)
@@ -1363,9 +1375,22 @@ private struct InlineQueuedBubbleView: View {
     let totalCount: Int
     let agent: AgentKind
     let isAgentRunning: Bool
+    var isWaitingApproval: Bool = false
     let onSendNow: () -> Void
     let onRemove: () -> Void
     let onSelectText: (String) -> Void
+
+    private var queueStatusLabel: String {
+        if isWaitingApproval {
+            return totalCount > 1
+                ? "Queued #\(position) · waiting desktop"
+                : "Queued · waiting desktop"
+        }
+        if totalCount > 1 {
+            return "Queued #\(position)"
+        }
+        return isAgentRunning ? "Queued · next turn" : "Queued"
+    }
 
     private var isLocalSending: Bool {
         item.id.hasPrefix("local-queued-")
@@ -1438,11 +1463,7 @@ private struct InlineQueuedBubbleView: View {
                         Image(systemName: "clock")
                             .font(.system(size: 9, weight: .semibold))
                             .foregroundStyle(agent.tint.opacity(0.85))
-                        Text(
-                            totalCount > 1
-                                ? "Queued #\(position)"
-                                : (isAgentRunning ? "Queued · next turn" : "Queued")
-                        )
+                        Text(queueStatusLabel)
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.secondary)
 
@@ -1835,6 +1856,7 @@ private struct EntryBubbleView: View {
                         interaction: interaction,
                         tint: agent.tint,
                         isDocked: false,
+                        canCancelRun: agent != .agv,
                         onSubmitReply: { reply in
                             onSubmitInteraction?(reply)
                         },
@@ -2095,20 +2117,24 @@ private struct AgentInteractionCardView: View {
     let interaction: AgentInteraction
     let tint: Color
     let isDocked: Bool
+    var canCancelRun: Bool = true
     let onSubmitReply: (String) -> Void
     let onOpenArtifact: (String) -> Void
     let onFocusComposer: () -> Void
     let onCancelRun: () -> Void
+    var onRefresh: (() -> Void)? = nil
 
     @State private var selections: [Int: Set<String>] = [:]
     @State private var isExpanded = true
     @State private var copiedDetail = false
+    @State private var hasSubmitted = false
+    @State private var isRefreshing = false
 
     private var accentColor: Color {
         switch interaction.kind {
         case "desktop_approval": return .orange
         case "plan_review": return .green
-        default: return tint
+        default: return interaction.requiresDesktop ? .orange : tint
         }
     }
 
@@ -2116,12 +2142,25 @@ private struct AgentInteractionCardView: View {
         switch interaction.kind {
         case "desktop_approval": return "hand.raised.fill"
         case "plan_review": return "checkmark.seal.fill"
-        default: return "questionmark.bubble.fill"
+        default: return interaction.requiresDesktop ? "desktopcomputer" : "questionmark.bubble.fill"
         }
     }
 
     private var isSingleOneTapQuestion: Bool {
         interaction.questions.count == 1 && !(interaction.questions[0].multiSelect)
+    }
+
+    private var desktopNoticeText: String {
+        if interaction.kind == "question" {
+            return "Waiting for your selection in Desktop UI. Messages sent here will queue until resolved."
+        }
+        return "Waiting for Allow / Deny in Desktop UI. Messages sent here will queue until resolved."
+    }
+
+    private func submitOnce(_ reply: String) {
+        guard !hasSubmitted, !interaction.requiresDesktop else { return }
+        hasSubmitted = true
+        onSubmitReply(reply)
     }
 
     var body: some View {
@@ -2218,13 +2257,15 @@ private struct AgentInteractionCardView: View {
                 }
 
                 if interaction.requiresDesktop {
-                    HStack(spacing: 6) {
+                    HStack(alignment: .top, spacing: 6) {
                         Image(systemName: "desktopcomputer")
                             .font(.caption2)
                             .foregroundStyle(.orange)
-                        Text("Permission prompt requires Allow/Deny in Desktop UI, or choose an action below.")
+                            .padding(.top, 1)
+                        Text(desktopNoticeText)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
 
@@ -2238,7 +2279,24 @@ private struct AgentInteractionCardView: View {
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(.primary)
                                 }
-                                if q.options.isEmpty {
+                                if interaction.requiresDesktop {
+                                    // Read-only preview when the agent blocks on Desktop UI modal
+                                    ForEach(q.options) { opt in
+                                        HStack(spacing: 8) {
+                                            Image(systemName: opt.recommended ? "star.fill" : "circle")
+                                                .font(.caption2)
+                                                .foregroundStyle(opt.recommended ? .orange : .secondary)
+                                            Text(opt.label)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .multilineTextAlignment(.leading)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(Color(.systemBackground).opacity(0.7), in: RoundedRectangle(cornerRadius: 8))
+                                    }
+                                } else if q.options.isEmpty {
                                     Button {
                                         Haptics.selection()
                                         onFocusComposer()
@@ -2254,7 +2312,7 @@ private struct AgentInteractionCardView: View {
                                         Button {
                                             Haptics.impact(.light)
                                             if isSingleOneTapQuestion {
-                                                onSubmitReply(opt.submitValue)
+                                                submitOnce(opt.submitValue)
                                             } else {
                                                 var set = selections[qIdx] ?? []
                                                 if q.multiSelect {
@@ -2307,28 +2365,29 @@ private struct AgentInteractionCardView: View {
                                             )
                                         }
                                         .buttonStyle(.plain)
+                                        .disabled(hasSubmitted)
                                     }
                                 }
                             }
                         }
 
-                        if !isSingleOneTapQuestion {
+                        if !interaction.requiresDesktop && !isSingleOneTapQuestion {
                             HStack(spacing: 8) {
                                 Button {
                                     Haptics.notify(.success)
                                     let formatted = formatMultiQuestionReply()
                                     if !formatted.isEmpty {
-                                        onSubmitReply(formatted)
+                                        submitOnce(formatted)
                                     }
                                 } label: {
-                                    Label("Submit Selected", systemImage: "paperplane.fill")
+                                    Label(hasSubmitted ? "Sent" : "Submit Selected", systemImage: hasSubmitted ? "checkmark" : "paperplane.fill")
                                         .font(.caption.weight(.semibold))
                                         .frame(maxWidth: .infinity)
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .tint(accentColor)
                                 .controlSize(.small)
-                                .disabled(selections.values.allSatisfy(\.isEmpty))
+                                .disabled(hasSubmitted || selections.values.allSatisfy(\.isEmpty))
 
                                 Button {
                                     Haptics.selection()
@@ -2339,56 +2398,85 @@ private struct AgentInteractionCardView: View {
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
+                                .disabled(hasSubmitted)
                             }
                         }
                     }
                 }
 
-                // Quick 1-tap action buttons (Proceed / Request Changes / Skip / Stop)
-                if !interaction.actions.isEmpty || interaction.requiresDesktop {
+                // Quick 1-tap action buttons:
+                // - Interactive cards (`!requiresDesktop`): Proceed / Request Changes with double-tap protection.
+                // - Desktop-gated cards (`requiresDesktop`): Refresh status (plus Stop only on agents that support remote cancel).
+                //   Never render chat-reply actions on desktop-gated cards (prevents queue spam even against older host agents).
+                let showInteractiveActions = !interaction.requiresDesktop && !interaction.actions.isEmpty
+                let showDesktopControls = interaction.requiresDesktop && (onRefresh != nil || canCancelRun)
+                if showInteractiveActions || showDesktopControls {
                     HStack(spacing: 8) {
-                        ForEach(interaction.actions) { action in
-                            if action.recommended {
+                        if showInteractiveActions {
+                            ForEach(interaction.actions) { action in
+                                if action.recommended {
+                                    Button {
+                                        Haptics.notify(.success)
+                                        if action.submitValue.isEmpty {
+                                            onFocusComposer()
+                                        } else {
+                                            submitOnce(action.submitValue)
+                                        }
+                                    } label: {
+                                        Label(hasSubmitted ? "Sent" : action.label, systemImage: "checkmark.circle.fill")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(accentColor)
+                                    .controlSize(.small)
+                                    .disabled(hasSubmitted)
+                                } else {
+                                    Button {
+                                        Haptics.impact(.light)
+                                        if action.submitValue.isEmpty {
+                                            onFocusComposer()
+                                        } else {
+                                            submitOnce(action.submitValue)
+                                        }
+                                    } label: {
+                                        Text(action.label)
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .disabled(hasSubmitted)
+                                }
+                            }
+                        }
+                        if interaction.requiresDesktop {
+                            if let onRefresh {
                                 Button {
-                                    Haptics.notify(.success)
-                                    if action.submitValue.isEmpty {
-                                        onFocusComposer()
-                                    } else {
-                                        onSubmitReply(action.submitValue)
+                                    guard !isRefreshing else { return }
+                                    isRefreshing = true
+                                    Haptics.selection()
+                                    onRefresh()
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                                        isRefreshing = false
                                     }
                                 } label: {
-                                    Label(action.label, systemImage: "checkmark.circle.fill")
+                                    Label(isRefreshing ? "Checking…" : "Refresh Status", systemImage: "arrow.clockwise")
                                         .font(.caption.weight(.semibold))
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .tint(accentColor)
+                                .buttonStyle(.bordered)
                                 .controlSize(.small)
-                            } else {
-                                Button {
-                                    Haptics.impact(.light)
-                                    if action.submitValue.isEmpty {
-                                        onFocusComposer()
-                                    } else {
-                                        onSubmitReply(action.submitValue)
-                                    }
+                                .disabled(isRefreshing)
+                            }
+                            if canCancelRun {
+                                Button(role: .destructive) {
+                                    Haptics.notify(.warning)
+                                    onCancelRun()
                                 } label: {
-                                    Text(action.label)
+                                    Label("Stop", systemImage: "stop.fill")
                                         .font(.caption.weight(.semibold))
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                             }
-                        }
-                        if interaction.requiresDesktop {
-                            Button(role: .destructive) {
-                                Haptics.notify(.warning)
-                                onCancelRun()
-                            } label: {
-                                Label("Stop", systemImage: "stop.fill")
-                                    .font(.caption.weight(.semibold))
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
                         }
                     }
                 }
@@ -2401,6 +2489,10 @@ private struct AgentInteractionCardView: View {
             RoundedRectangle(cornerRadius: 14)
                 .stroke(accentColor.opacity(0.28), lineWidth: 1)
         )
+        .onChange(of: interaction) { _, _ in
+            hasSubmitted = false
+            selections = [:]
+        }
     }
 
     private func formatMultiQuestionReply() -> String {

@@ -524,7 +524,7 @@ struct SessionListView: View {
             )
         }
         .contextMenu {
-            if session.status == .running {
+            if session.status == .running && session.agent != .agv {
                 Button(role: .destructive) {
                     Haptics.notify(.warning)
                     Task { await store.cancelRun(for: session) }

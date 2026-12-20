@@ -1389,7 +1389,19 @@ pub fn get_session(
         let unreturned = &last_planner_calls[results_after_last_planner..];
         if let Some((_, q_args)) = unreturned.iter().find(|(n, _)| n == "ask_question") {
             if let Some(mut inter) = build_agv_question_interaction(q_args) {
+                let blocks_desktop = session.status == SessionStatus::Running
+                    || session.status == SessionStatus::WaitingInput;
                 inter.pending = true;
+                inter.requires_desktop = blocks_desktop;
+                if let Some(entry) = entries.iter_mut().rev().take(6).find(|e| {
+                    e.interaction
+                        .as_ref()
+                        .is_some_and(|i| i.kind == "question")
+                }) && let Some(ref mut e_inter) = entry.interaction
+                {
+                    e_inter.pending = true;
+                    e_inter.requires_desktop = blocks_desktop;
+                }
                 pending_interaction = Some(inter);
                 session.status = SessionStatus::WaitingInput;
             }
@@ -1404,15 +1416,25 @@ pub fn get_session(
     }
 
     // Also surface unanswered RequestFeedback plan/artifact reviews at the tail of an idle turn.
+    // (`ask_question` is already surfaced above while unreturned; do not resurface answered questions.)
     if pending_interaction.is_none()
         && !user_after_last_planner
         && session.status != SessionStatus::Running
-        && let Some(last_inter_entry) = entries.iter_mut().rev().take(6).find(|e| {
-            e.interaction
-                .as_ref()
-                .is_some_and(|i| i.kind == "plan_review" || i.kind == "question")
-        })
-        && let Some(ref mut inter) = last_inter_entry.interaction
+        && let Some(last_inter_idx) = entries
+            .iter()
+            .enumerate()
+            .rev()
+            .take(6)
+            .find(|(_, e)| {
+                e.interaction
+                    .as_ref()
+                    .is_some_and(|i| i.kind == "plan_review")
+            })
+            .map(|(idx, _)| idx)
+        && !entries[(last_inter_idx + 1)..]
+            .iter()
+            .any(|e| e.kind == EntryKind::User)
+        && let Some(ref mut inter) = entries[last_inter_idx].interaction
     {
         inter.pending = true;
         pending_interaction = Some(inter.clone());
@@ -1583,6 +1605,17 @@ fn describe_agv_tool_call(name: &str, args: &Value) -> String {
         "read_file" | "write_file" | "edit_file" => {
             arg_str(args, "Path").unwrap_or_else(|| name.to_owned())
         }
+        "search_web" => arg_str(args, "query")
+            .map(|q| compact_title(&q, 96))
+            .unwrap_or_else(|| "web search".into()),
+        "call_mcp_tool" => match (arg_str(args, "ServerName"), arg_str(args, "ToolName")) {
+            (Some(s), Some(t)) => format!("{s} / {t}"),
+            (None, Some(t)) => t,
+            (Some(s), None) => s,
+            (None, None) => "mcp tool".into(),
+        },
+        "read_resource" => arg_str(args, "Uri").unwrap_or_else(|| "read_resource".into()),
+        "list_resources" => arg_str(args, "ServerName").unwrap_or_else(|| "list_resources".into()),
         "update_focus" => arg_str(args, "focus").unwrap_or_else(|| "update_focus".into()),
         "update_steps" => {
             if let Some(raw) = args.get("steps")
@@ -1637,30 +1670,21 @@ fn build_agv_desktop_approval_interaction(unreturned: &[(String, Value)]) -> Age
         artifact_path: first_path,
         command_detail: first_cmd,
         questions: Vec::new(),
-        actions: vec![
-            InteractionOption {
-                label: "Skip & Try Alternative".into(),
-                value: Some(
-                    "请跳过当前等待桌面权限授权的步骤，改用无需额外授权的替代方案继续。".into(),
-                ),
-                recommended: false,
-            },
-            InteractionOption {
-                label: "Send Proceed".into(),
-                value: Some("proceed".into()),
-                recommended: false,
-            },
-        ],
+        // Antigravity blocks mid-tool-call until Allow/Deny is clicked in Desktop UI;
+        // sending chat messages (`proceed` / `skip`) via `agentapi send-message` only
+        // appends unremovable entries into `.system_generated/messages/undelivered/`.
+        actions: Vec::new(),
         requires_desktop: true,
         pending: true,
     }
 }
 
 /// Minimum quiet duration before an unreturned AGV tool call is surfaced as waiting for desktop approval.
-/// Fast file I/O or explicit sandbox-bypass calls trip quickly (6s); regular shell commands & subagents get 25s
-/// so ordinary builds/tests do not flash false approval prompts.
+/// Explicit sandbox-bypass commands and pure fast local I/O batches trip quickly (6s);
+/// mixed batches containing slow network/shell tools (e.g. `read_file` + `search_web`) wait 15s
+/// to avoid flashing false approval prompts during ordinary searches; pure shell/subagent calls get 25s.
 fn agv_stall_threshold_ms(unreturned: &[(String, Value)]) -> i64 {
-    let any_fast_gate = unreturned.iter().any(|(name, args)| {
+    let is_fast_local_gate = |(name, _args): &(String, Value)| {
         matches!(
             name.as_str(),
             "read_file"
@@ -1670,10 +1694,22 @@ fn agv_stall_threshold_ms(unreturned: &[(String, Value)]) -> i64 {
                 | "multi_replace_file_content"
                 | "delete_file"
                 | "browser"
-        ) || (name == "run_command"
-            && arg_str(args, "BypassSandbox").is_some_and(|v| v.eq_ignore_ascii_case("true")))
+        )
+    };
+    let any_bypass_cmd = unreturned.iter().any(|(name, args)| {
+        name == "run_command"
+            && arg_str(args, "BypassSandbox").is_some_and(|v| v.eq_ignore_ascii_case("true"))
     });
-    if any_fast_gate { 6_000 } else { 25_000 }
+    if any_bypass_cmd {
+        return 6_000;
+    }
+    if !unreturned.is_empty() && unreturned.iter().all(is_fast_local_gate) {
+        return 6_000;
+    }
+    if unreturned.iter().any(is_fast_local_gate) {
+        return 15_000;
+    }
+    25_000
 }
 
 /// Fast tail check used by `list_sessions` to flag WaitingInput AGV sessions in <0.1ms.
@@ -2488,21 +2524,12 @@ pub async fn send_message(
         bail!("agentapi send-message failed: {stderr} {stdout}");
     }
 
-    let _ = tx.send(SessionStreamEvent {
-        agent: AgentKind::Agv,
-        session_id: session_id.to_owned(),
-        run_id: Some(run_id),
-        event_type: "status".into(),
-        entry: None,
-        delta_text: None,
-        status: Some(SessionStatus::Running),
-        error: None,
-        context_usage: None,
-        queued_prompts: None,
-        pending_interaction: None,
-        live_focus: None,
-        task_steps: None,
-    });
+    // Do NOT unconditionally broadcast `status: Running` here: if the conversation is already
+    // busy or blocked on a desktop approval (`WaitingInput`), `agentapi send-message` only queues
+    // the message into `.system_generated/messages/undelivered/` and must not overwrite `WaitingInput`.
+    // Callers (`AgentManager::send_message` / `dispatch_send_now`) emit `entry` + `Running` when idle
+    // or `queue.updated` when queued.
+    let _ = (tx, run_id);
     Ok(())
 }
 
@@ -2561,5 +2588,53 @@ mod tests {
         filter_delivered_queue_items(&mut queued, &entries);
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].id, "q2");
+    }
+
+    #[test]
+    fn desktop_approval_has_no_queue_spam_actions_and_describes_search_web() {
+        let unreturned = vec![
+            (
+                "read_file".to_owned(),
+                json!({"Path": "/Users/marcopu/.agents/skills/aihot/SKILL.md"}),
+            ),
+            (
+                "search_web".to_owned(),
+                json!({"query": "OpenAI Skydive release 2026"}),
+            ),
+        ];
+        let inter = build_agv_desktop_approval_interaction(&unreturned);
+        assert_eq!(inter.kind, "desktop_approval");
+        assert!(inter.requires_desktop);
+        assert!(inter.pending);
+        assert!(inter.actions.is_empty());
+        assert_eq!(
+            inter.artifact_path.as_deref(),
+            Some("/Users/marcopu/.agents/skills/aihot/SKILL.md")
+        );
+        let summary = inter.summary.unwrap_or_default();
+        assert!(summary.contains("read_file: /Users/marcopu/.agents/skills/aihot/SKILL.md"));
+        assert!(summary.contains("search_web: OpenAI Skydive release 2026"));
+        assert!(!summary.contains("search_web: search_web"));
+    }
+
+    #[test]
+    fn stall_thresholds_distinguish_fast_mixed_and_slow_batches() {
+        let pure_read = vec![("read_file".to_owned(), json!({"Path": "/tmp/a"}))];
+        assert_eq!(agv_stall_threshold_ms(&pure_read), 6_000);
+
+        let bypass_cmd = vec![(
+            "run_command".to_owned(),
+            json!({"CommandLine": "sudo true", "BypassSandbox": true}),
+        )];
+        assert_eq!(agv_stall_threshold_ms(&bypass_cmd), 6_000);
+
+        let mixed_batch = vec![
+            ("read_file".to_owned(), json!({"Path": "/tmp/a"})),
+            ("search_web".to_owned(), json!({"query": "rust"})),
+        ];
+        assert_eq!(agv_stall_threshold_ms(&mixed_batch), 15_000);
+
+        let pure_search = vec![("search_web".to_owned(), json!({"query": "rust"}))];
+        assert_eq!(agv_stall_threshold_ms(&pure_search), 25_000);
     }
 }

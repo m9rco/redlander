@@ -1036,6 +1036,32 @@ final class AppStore: ObservableObject {
         try? await client.unsubscribe(agent: agent, sessionId: sid)
     }
 
+    /// Lightweight in-place refresh of the active conversation without tearing down subscription or flashing loaders.
+    func refreshActiveSession() async {
+        guard let session = activeSession else { return }
+        do {
+            let detail = try await client.getSession(
+                agent: session.agent,
+                sessionId: session.id,
+                limit: loadedEntryLimit,
+                subscribe: false
+            )
+            guard activeSession?.id == session.id, activeSession?.agent == session.agent else { return }
+            activeSession = detail.session
+            entries = detail.entries
+            cachedEntriesBySession[modelKey(for: session)] = detail.entries
+            applyQueuedPrompts(detail.queuedPrompts)
+            pendingInteraction = detail.pendingInteraction
+            liveFocus = detail.liveFocus
+            taskSteps = detail.taskSteps
+            conversationError = nil
+            updateSessionInList(detail.session)
+            Haptics.selection()
+        } catch {
+            conversationError = error.localizedDescription
+        }
+    }
+
     func sendPrompt(
         _ prompt: String,
         model: String? = nil,
@@ -1045,7 +1071,11 @@ final class AppStore: ObservableObject {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (!trimmed.isEmpty || !attachments.isEmpty), var session = activeSession else { return }
         conversationError = nil
-        pendingInteraction = nil
+        let isWaitingDesktop = session.status == .waitingInput && pendingInteraction?.requiresDesktop == true
+        let originalStatus = session.status
+        if !isWaitingDesktop {
+            pendingInteraction = nil
+        }
 
         let payloads = attachments.map { $0.toPayload() }
         let displayText: String = {
@@ -1057,7 +1087,8 @@ final class AppStore: ObservableObject {
         let chosenModel = model ?? selectedModelOverrides[modelKey(for: session)]
         let chosenEffort = selectedEffortOverrides[modelKey(for: session)]
         let chosenMode = selectedPermissionModeOverrides[modelKey(for: session)]
-        let willLikelyQueue = queueIfBusy && session.status == .running
+        let willLikelyQueue = (queueIfBusy && session.status == .running)
+            || (session.agent == .agv && isWaitingDesktop)
         let optimisticId = "local-optimistic-\(UUID().uuidString)"
         let optimisticQueueId = "local-queued-\(UUID().uuidString)"
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
@@ -1127,6 +1158,13 @@ final class AppStore: ObservableObject {
                             canSendNow: false
                         )
                     )
+                }
+                if var latest = activeSession, latest.id == session.id, latest.agent == session.agent {
+                    if originalStatus == .waitingInput {
+                        latest.status = .waitingInput
+                    }
+                    activeSession = latest
+                    updateSessionInList(latest)
                 }
                 applyQueuedPrompts(queuedPrompts)
                 Haptics.impact(.light)
